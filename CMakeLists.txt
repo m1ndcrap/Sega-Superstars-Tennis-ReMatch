@@ -8,6 +8,42 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(REXSDK_DIR "" CACHE PATH "ReXGlue SDK v0.12.0 source tree")
+
+# macOS cross-compilation uses host-native rexglue, SPIR-V packs (SST_SPIRV_PACK_DIR)
+# and Metal shader conversion tools, like the iOS build
+set(SST_MAC_CROSS OFF)
+
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CMAKE_OSX_ARCHITECTURES)
+  string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" _sst_host_cpu)
+
+  if(_sst_host_cpu STREQUAL "amd64")
+    set(_sst_host_cpu "x86_64")
+  elseif(_sst_host_cpu STREQUAL "aarch64")
+    set(_sst_host_cpu "arm64")
+  endif()
+
+  if(NOT _sst_host_cpu IN_LIST CMAKE_OSX_ARCHITECTURES)
+    set(SST_MAC_CROSS ON)
+    message(STATUS "sst_rematch: macOS ${CMAKE_OSX_ARCHITECTURES} built on ${_sst_host_cpu}: the build machine's own build supplies codegen and the SPIR-V packs")
+
+    # Find rexglue from an existing host-native SDK build
+    if(NOT REXGLUE_HOST_REXGLUE)
+      if(_sst_host_cpu STREQUAL "x86_64")
+        set(_sst_host_platform "mac-amd64")
+      else()
+        set(_sst_host_platform "mac-${_sst_host_cpu}")
+      endif()
+
+      file(GLOB _sst_host_rexglue "${CMAKE_CURRENT_SOURCE_DIR}/out/build/*/rexglue-sdk-sst/out/${_sst_host_platform}/rexglue" "${REXSDK_DIR}/out/${_sst_host_platform}/rexglue")
+
+      if(_sst_host_rexglue)
+        list(GET _sst_host_rexglue 0 _sst_host_rexglue)
+        set(REXGLUE_HOST_REXGLUE "${_sst_host_rexglue}" CACHE FILEPATH "iOS / macOS for another CPU: a macOS / Linux build of the rexglue tool for the build machine, run for codegen during the build")
+        message(STATUS "sst_rematch: codegen with the build machine's ${_sst_host_rexglue}")
+      endif()
+    endif()
+  endif()
+endif()
 include(cmake/sdk_copy.cmake)
 
 if(REXSDK_DIR)
@@ -19,11 +55,11 @@ endif()
 # Runs codegen (generated/default) as part of the build
 rexglue_project(sst_rematch OUTPUT_DIR generated/default)
 
-# iOS can't run codegen without a host rexglue tool, so it needs generated/ from a desktop build
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
+# iOS (and a macOS build for another CPU) can't run codegen without a host rexglue tool, so it needs generated/ from a desktop build
+if((CMAKE_SYSTEM_NAME STREQUAL "iOS" OR SST_MAC_CROSS) AND NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
   get_target_property(_sst_codegen_tool rex::rexglue IMPORTED_LOCATION)
   if(_sst_codegen_tool STREQUAL "/usr/bin/true")
-    message(FATAL_ERROR "sst_rematch: generated/default has no recompiled code, and this iOS build has no host rexglue tool to make it. "
+    message(FATAL_ERROR "sst_rematch: generated/default has no recompiled code, and this build has no host rexglue tool to make it. "
                         "Copy the generated folder from a Windows, Linux or macOS build of this tree, or set REXGLUE_HOST_REXGLUE to a Linux / macOS rexglue")
   endif()
 endif()
@@ -119,7 +155,7 @@ set(SSTREMATCH_SOURCES
 # Where the recomp keeps its files
 list(APPEND SSTREMATCH_SOURCES src/platform/paths.cpp src/platform/cvars.cpp)
 
-# The native renderer uses D3D12 or Vulkan on Windows, Vulkan on Linux and macOS (MoltenVK), Metal on iOS. SST_NATIVE_POSIX covers all but Windows...
+# The native renderer uses D3D12 or Vulkan on Windows, Vulkan on Linux, Metal on iOS, Metal or Vulkan (MoltenVK) on macOS. SST_NATIVE_POSIX covers all but Windows...
 # SST_NATIVE_LINUX / SST_NATIVE_MAC the parts that differ (iOS takes the macOS paths, plus SST_NATIVE_IOS)
 if(UNIX)
   set(SST_NATIVE_POSIX ON)
@@ -211,8 +247,9 @@ if(WIN32 OR SST_NATIVE_POSIX)
     set(SST_VULKAN_RENDERER OFF)
   endif()
 
-  # iOS only has the Metal backend and the graphics driver's Metal provider (src/gpu/driver/metal_presenter.cpp)
-  if(SST_NATIVE_IOS)
+  # Metal backend and the graphics driver's Metal provider (src/gpu/driver/metal_presenter.cpp): iOS's only one; macOS's on Apple silicon with macOS 15
+  # The driver picks Vulkan / MoltenVK on other Macs, or with sst.gpu_api = vulkan
+  if(SST_NATIVE_MAC)
     list(APPEND SSTREMATCH_SOURCES
       src/gpu/native/gfx/metal/metal_gfx.cpp
       src/gpu/native/gfx/metal/metal_shaders.cpp
@@ -257,6 +294,11 @@ if(SST_METAL)
   target_compile_definitions(sst_rematch PRIVATE SST_HAS_METAL=1)
   set_source_files_properties(src/gpu/native/gfx/metal/metal_gfx.cpp src/gpu/native/gfx/metal/metal_cpp.cpp src/gpu/driver/metal_presenter.cpp PROPERTIES COMPILE_OPTIONS "-fblocks")
   target_link_libraries(sst_rematch PRIVATE "-framework Foundation")
+
+  # iOS adds these with its other frameworks below
+  if(NOT SST_NATIVE_IOS)
+    target_link_libraries(sst_rematch PRIVATE "-framework Metal" objc)
+  endif()
 endif()
 
 # The converted movies' hardware decoder using VideoToolbox's C API
@@ -314,6 +356,7 @@ if(WIN32 OR SST_NATIVE_POSIX)
       ${_sdk_host}/vulkan/vulkan_objects.cpp
     )
     target_link_libraries(sst_rematch PRIVATE rex-vma rex-vulkan-headers)
+    target_compile_definitions(sst_rematch PRIVATE SST_DRIVER_VULKAN=1)
   endif()
 
   if(WIN32)
@@ -340,8 +383,8 @@ if(WIN32 OR SST_NATIVE_POSIX)
   target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/src ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/renderdoc ${REXSDK_DIR})
   target_link_libraries(sst_rematch PRIVATE rexgpu-xenos-base rexgpu xxHash::xxhash)
 
-  # iOS driver's Metal provider and presenter
-  if(SST_NATIVE_IOS)
+  # The driver's Metal provider and presenter (iOS; macOS next to the Vulkan one)
+  if(SST_NATIVE_MAC)
     target_sources(sst_rematch PRIVATE src/gpu/driver/metal_presenter.cpp)
     target_compile_definitions(sst_rematch PRIVATE SST_DRIVER_METAL=1)
     target_link_libraries(sst_rematch PRIVATE "-framework QuartzCore" "-framework CoreGraphics")
@@ -573,114 +616,70 @@ if(SST_NATIVE_IOS)
   target_compile_definitions(sst_rematch PRIVATE SST_PREBUILT_RENDERER_SPIRV=1)
   set_source_files_properties(src/gpu/native/renderer.cpp PROPERTIES OBJECT_DEPENDS "${_xr_gen}/renderer_shaders_spirv.inc")
 
-  # Pre-converts SPIR-V shaders to Metal source at build time using the host-compiled msl_bake tool. Includes recorded shader requests from SST_SPIRV_PACK_DIR and pixel shaders with standard options. Missing shaders fall back to runtime conversion on the device.
-  option(SST_MSL_PACK "iOS: convert the shader packs' SPIR-V to Metal source at build time (shaders/msl.pack)" ON)
-  set(SST_HOST_CXX "" CACHE FILEPATH "iOS: the build machine's C++ compiler, for tools run during the build (default: c++ / g++ / clang++ on PATH)")
-  set(_sst_msl_pack_file "")
-
-  if(SST_MSL_PACK AND _sst_ios_packs)
-    set(_host_cxx "${SST_HOST_CXX}")
-
-    if(NOT _host_cxx)
-      find_program(_sst_host_cxx_found NAMES c++ g++ clang++${SST_LLVM_SUFFIX} clang++ NO_CMAKE_FIND_ROOT_PATH)
-      set(_host_cxx "${_sst_host_cxx_found}")
-    endif()
-
-    if(NOT _host_cxx)
-      message(WARNING "sst_rematch: no C++ compiler for the build machine (SST_HOST_CXX): no MSL pack - the phone converts every shader itself")
-    else()
-      set(_mb_dir "${CMAKE_BINARY_DIR}/host_tools/msl_bake")
-      file(MAKE_DIRECTORY "${_mb_dir}")
-      set(_mb_headers
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/gfx/metal/metal_shaders.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/gfx/metal/msl_pack.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/shader_pack.h")
-      set(_mb_objs "")
-
-      foreach(_src IN ITEMS
-          thirdparty/spirv-cross/spirv_cfg.cpp thirdparty/spirv-cross/spirv_cross.cpp thirdparty/spirv-cross/spirv_cross_parsed_ir.cpp
-          thirdparty/spirv-cross/spirv_glsl.cpp thirdparty/spirv-cross/spirv_msl.cpp thirdparty/spirv-cross/spirv_parser.cpp
-          src/gpu/native/gfx/metal/metal_shaders.cpp tools/msl_bake/msl_bake.cpp)
-        get_filename_component(_n "${_src}" NAME_WE)
-        add_custom_command(
-          OUTPUT "${_mb_dir}/${_n}.o"
-          COMMAND "${_host_cxx}" -std=c++17 -O2 -w -DSST_MSL_FOR_IOS=1 "-I${CMAKE_CURRENT_SOURCE_DIR}/src" "-I${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/spirv-cross"
-                  -c "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" -o "${_mb_dir}/${_n}.o"
-          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" ${_mb_headers}
-          COMMENT "Compiling ${_n} for the build machine (sst_msl_bake)"
-          VERBATIM
-        )
-        list(APPEND _mb_objs "${_mb_dir}/${_n}.o")
-      endforeach()
-
-      add_custom_command(
-        OUTPUT "${_mb_dir}/sst_msl_bake"
-        COMMAND "${_host_cxx}" ${_mb_objs} -o "${_mb_dir}/sst_msl_bake" -pthread
-        DEPENDS ${_mb_objs}
-        COMMENT "Linking sst_msl_bake (build machine)"
-        VERBATIM
-      )
-
-      file(GLOB _msl_requests CONFIGURE_DEPENDS "${SST_SPIRV_PACK_DIR}/msl_requests*.txt")
-      set(_mb_args --out "${_xr_gen}/msl.pack")
-
-      foreach(_p IN LISTS _sst_ios_packs)
-        list(APPEND _mb_args --pack "${_p}")
-      endforeach()
-
-      foreach(_p IN LISTS _rs_spvs)
-        list(APPEND _mb_args --spv "${_p}")
-      endforeach()
-
-      foreach(_p IN LISTS _msl_requests)
-        list(APPEND _mb_args --requests "${_p}")
-      endforeach()
-
-      if(EXISTS "${SST_SPIRV_PACK_DIR}/spirv_fast.pack")
-        list(APPEND _mb_args --pixel-defaults "${SST_SPIRV_PACK_DIR}/spirv_fast.pack")
-      else()
-        list(APPEND _mb_args --pixel-defaults "${SST_SPIRV_PACK_DIR}/spirv.pack")
-      endif()
-
-      list(LENGTH _msl_requests _msl_request_files)
-      message(STATUS "sst_rematch: MSL pack made at build time (${_host_cxx}; ${_msl_request_files} msl_requests*.txt in ${SST_SPIRV_PACK_DIR})")
-
-      add_custom_command(
-        OUTPUT "${_xr_gen}/msl.pack"
-        COMMAND "${_mb_dir}/sst_msl_bake" ${_mb_args}
-        DEPENDS "${_mb_dir}/sst_msl_bake" ${_sst_ios_packs} ${_rs_spvs} ${_msl_requests}
-        COMMENT "Converting the shaders to Metal source (msl.pack)"
-        VERBATIM
-      )
-      add_custom_target(sst_msl_pack DEPENDS "${_xr_gen}/msl.pack")
-      set(_sst_msl_pack_file "${_xr_gen}/msl.pack")
-    endif()
-  endif()
+  # The Metal shader pack's inputs (made in the "Metal shader pack" section, shared with macOS)
+  set(_sst_msl_packs ${_sst_ios_packs})
+  set(_sst_msl_spvs ${_rs_spvs})
+  set(_sst_msl_pack_dir "${SST_SPIRV_PACK_DIR}")
+  set(_sst_msl_define SST_MSL_FOR_IOS=1)
 endif()
 
 if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
   target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/thirdparty/renderdoc)
-  set(SST_DXC_SPIRV_DIR "" CACHE PATH "Folder with lib/libdxcompiler.dylib and include/dxc (SPIR-V back end) for the Vulkan renderer (default: the Vulkan SDK's, else built from source into the build folder)")
+  set(SST_DXC_SPIRV_DIR "" CACHE PATH "Folder with lib/libdxcompiler.dylib and include/dxc (SPIR-V back end) for the native renderer (default: the Vulkan SDK's, else built from source into the build folder)")
   option(SST_DXC_BUILD "macOS: build DXC from source when no copy is found (once, ~15-30 min)" ON)
+  set(SST_DXC_NATIVE_BUILD "" CACHE PATH "macOS built for another CPU: a DXC build folder of the build machine's own (its bin/ has llvm-tblgen and clang-tblgen), so the DXC source build needn't make its own (default: the mac-amd64-release build's)")
+
+  # The CPU(s) the app is for: the dylib must have them (lipo -archs)
+  if(CMAKE_OSX_ARCHITECTURES)
+    set(_dxs_archs ${CMAKE_OSX_ARCHITECTURES})
+  else()
+    string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" _dxs_archs)
+  endif()
+
   set(_dxs "")
 
   foreach(_dxs_try IN ITEMS "${SST_DXC_SPIRV_DIR}" "${CMAKE_BINARY_DIR}/dxc-spirv" "$ENV{VULKAN_SDK}")
     if(_dxs_try AND EXISTS "${_dxs_try}/lib/libdxcompiler.dylib" AND EXISTS "${_dxs_try}/include/dxc/dxcapi.h")
-      set(_dxs "${_dxs_try}")
-      break()
+      execute_process(COMMAND lipo -archs "${_dxs_try}/lib/libdxcompiler.dylib" OUTPUT_VARIABLE _dxs_has ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+      string(REPLACE " " ";" _dxs_has "${_dxs_has}")
+      set(_dxs_ok ON)
+
+      foreach(_a IN LISTS _dxs_archs)
+        if(_dxs_has AND NOT _a IN_LIST _dxs_has)
+          set(_dxs_ok OFF)
+        endif()
+      endforeach()
+
+      if(_dxs_ok)
+        set(_dxs "${_dxs_try}")
+        break()
+      endif()
+
+      message(STATUS "sst_rematch: ${_dxs_try}/lib/libdxcompiler.dylib is for ${_dxs_has}, not ${_dxs_archs}: not used")
     endif()
   endforeach()
 
   if(NOT _dxs AND SST_DXC_BUILD)
-    if(CMAKE_OSX_ARCHITECTURES)
-      set(_dxs_arch "${CMAKE_OSX_ARCHITECTURES}")
-    else()
-      set(_dxs_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    string(REPLACE ";" "," _dxs_arch "${_dxs_archs}")
+    set(_dxs_native "")
+
+    # Another CPU: DXC's build runs its own tablegen tools, so they come from the build machine's DXC build
+    if(SST_MAC_CROSS)
+      set(_dxs_native "${SST_DXC_NATIVE_BUILD}")
+
+      if(NOT _dxs_native)
+        set(_dxs_native "${CMAKE_CURRENT_SOURCE_DIR}/out/build/mac-amd64-release/dxc-spirv/_build")
+      endif()
+
+      if(NOT EXISTS "${_dxs_native}/bin/llvm-tblgen" OR NOT EXISTS "${_dxs_native}/bin/clang-tblgen")
+        message(STATUS "sst_rematch: no build-machine DXC tablegen in ${_dxs_native}/bin: the DXC build makes its own first")
+        set(_dxs_native "")
+      endif()
     endif()
 
-    message(STATUS "sst_rematch: no libdxcompiler.dylib found: building DXC v1.8.2505 from source into ${CMAKE_BINARY_DIR}/dxc-spirv (once; ~15-30 min)")
+    message(STATUS "sst_rematch: no libdxcompiler.dylib for ${_dxs_arch} found: building DXC v1.8.2505 from source into ${CMAKE_BINARY_DIR}/dxc-spirv (once; ~15-30 min)")
     execute_process(
-      COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_dxc_macos.sh" "${CMAKE_BINARY_DIR}/dxc-spirv" "${_dxs_arch}"
+      COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_dxc_macos.sh" "${CMAKE_BINARY_DIR}/dxc-spirv" "${_dxs_arch}" "${_dxs_native}"
       RESULT_VARIABLE _dxs_result
     )
 
@@ -698,7 +697,30 @@ if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
       VERBATIM
     )
   else()
-    message(FATAL_ERROR "sst_rematch: no DXC (libdxcompiler.dylib) for the Vulkan renderer. Install the LunarG Vulkan SDK (VULKAN_SDK set), run tools/build_dxc_macos.sh <folder> and set SST_DXC_SPIRV_DIR to that folder, or leave SST_DXC_BUILD on")
+    message(FATAL_ERROR "sst_rematch: no DXC (libdxcompiler.dylib) for ${_dxs_archs}. Install the LunarG Vulkan SDK (VULKAN_SDK set), run tools/build_dxc_macos.sh <folder> <arch> and set SST_DXC_SPIRV_DIR to that folder, or leave SST_DXC_BUILD on")
+  endif()
+
+  # Another CPU: the build can't bake the SPIR-V packs (the bake tool would be for the other CPU), so they come from the build machine's own build, as for iOS
+  if(SST_MAC_CROSS)
+    set(SST_SPIRV_PACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/out/build/mac-amd64-release/shaders" CACHE PATH "macOS built for another CPU: folder with spirv.pack / spirv_fast.pack from the build machine's own macOS build (or a Linux / Windows Vulkan build) of the same game files")
+    set(_sst_cross_packs "")
+
+    foreach(_p IN ITEMS spirv.pack spirv_fast.pack)
+      if(EXISTS "${SST_SPIRV_PACK_DIR}/${_p}")
+        list(APPEND _sst_cross_packs "${SST_SPIRV_PACK_DIR}/${_p}")
+      endif()
+    endforeach()
+
+    if(_sst_cross_packs)
+      message(STATUS "sst_rematch: SPIR-V shader packs from ${SST_SPIRV_PACK_DIR}")
+      add_custom_command(TARGET sst_rematch POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_sst_cross_packs} "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+        VERBATIM
+      )
+    else()
+      message(WARNING "sst_rematch: no spirv.pack in ${SST_SPIRV_PACK_DIR} (SST_SPIRV_PACK_DIR): build mac-amd64-release first, or point SST_SPIRV_PACK_DIR at its shaders folder. Without packs every shader compiles on first use")
+    endif()
   endif()
 endif()
 
@@ -875,7 +897,7 @@ if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS))
   endif()
 
   # SPIR-V packs (Vulkan): the same shaders for the Vulkan renderer, one module per shader (variants are specialization constants), as files next to the exe (shaders/spirv.pack, shaders/spirv_fast.pack). Without them the Vulkan renderer compiles shaders on first use
-  if(NOT SST_NATIVE_IOS AND SST_SHADER_BAKE AND _bake_inputs AND _dxs_bin)
+  if(NOT SST_NATIVE_IOS AND NOT SST_MAC_CROSS AND SST_SHADER_BAKE AND _bake_inputs AND _dxs_bin)
     set(_spv_packs "${_xr_gen}/spirv.pack")
     add_custom_command(
       OUTPUT "${_xr_gen}/spirv.pack"
@@ -904,6 +926,131 @@ if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS))
       VERBATIM
     )
     message(STATUS "sst_rematch: baking SPIR-V shader packs for the Vulkan renderer (next to the exe, in shaders/)")
+  endif()
+endif()
+
+# Build the Metal shader pack (shaders/msl.pack) for iOS and macOS using host-native sst_msl_bake.
+# Includes recorded conversions and standard pixel shaders. Missing shaders are converted at runtime.
+if(SST_NATIVE_MAC)
+  if(NOT SST_NATIVE_IOS)
+    # Use local SPIR-V packs or host build packs when cross-compiling
+    if(SST_MAC_CROSS)
+      set(_sst_msl_packs ${_sst_cross_packs})
+      set(_sst_msl_pack_dir "${SST_SPIRV_PACK_DIR}")
+    else()
+      set(_sst_msl_packs ${_spv_packs})
+      set(_sst_msl_pack_dir "${CMAKE_BINARY_DIR}/cache")
+    endif()
+
+    set(_sst_msl_spvs "")
+    set(_sst_msl_define SST_MSL_FOR_MAC=1)
+  endif()
+
+  option(SST_MSL_PACK "Metal (iOS, macOS): convert the shader packs' SPIR-V to Metal source at build time (shaders/msl.pack)" ON)
+  set(SST_HOST_CXX "" CACHE FILEPATH "iOS / macOS for another CPU: the build machine's C++ compiler, for tools run during the build (default: c++ / g++ / clang++ on PATH)")
+  set(SST_MSL_REQUESTS_DIR "" CACHE PATH "Metal: one more folder with msl_requests*.txt for the MSL pack (a run's cache folder: the shaders it converted itself, e.g. a Mac's ~/Library/Application Support/SST Rematch/cache)")
+  set(_sst_msl_pack_file "")
+
+  if(SST_MSL_PACK AND _sst_msl_packs)
+    set(_host_cxx "${SST_HOST_CXX}")
+
+    if(NOT _host_cxx)
+      find_program(_sst_host_cxx_found NAMES c++ g++ clang++${SST_LLVM_SUFFIX} clang++ NO_CMAKE_FIND_ROOT_PATH)
+      set(_host_cxx "${_sst_host_cxx_found}")
+    endif()
+
+    if(NOT _host_cxx)
+      message(WARNING "sst_rematch: no C++ compiler for the build machine (SST_HOST_CXX): no MSL pack - the app converts every shader itself")
+    else()
+      set(_mb_dir "${CMAKE_BINARY_DIR}/host_tools/msl_bake")
+      file(MAKE_DIRECTORY "${_mb_dir}")
+      set(_mb_headers
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/gfx/metal/metal_shaders.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/gfx/metal/msl_pack.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/shader_pack.h")
+      set(_mb_objs "")
+
+      foreach(_src IN ITEMS
+          thirdparty/spirv-cross/spirv_cfg.cpp thirdparty/spirv-cross/spirv_cross.cpp thirdparty/spirv-cross/spirv_cross_parsed_ir.cpp
+          thirdparty/spirv-cross/spirv_glsl.cpp thirdparty/spirv-cross/spirv_msl.cpp thirdparty/spirv-cross/spirv_parser.cpp
+          src/gpu/native/gfx/metal/metal_shaders.cpp tools/msl_bake/msl_bake.cpp)
+        get_filename_component(_n "${_src}" NAME_WE)
+        add_custom_command(
+          OUTPUT "${_mb_dir}/${_n}.o"
+          COMMAND "${_host_cxx}" -std=c++17 -O2 -w -D${_sst_msl_define} "-I${CMAKE_CURRENT_SOURCE_DIR}/src" "-I${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/spirv-cross"
+                  -c "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" -o "${_mb_dir}/${_n}.o"
+          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" ${_mb_headers}
+          COMMENT "Compiling ${_n} for the build machine (sst_msl_bake)"
+          VERBATIM
+        )
+        list(APPEND _mb_objs "${_mb_dir}/${_n}.o")
+      endforeach()
+
+      add_custom_command(
+        OUTPUT "${_mb_dir}/sst_msl_bake"
+        COMMAND "${_host_cxx}" ${_mb_objs} -o "${_mb_dir}/sst_msl_bake" -pthread
+        DEPENDS ${_mb_objs}
+        COMMENT "Linking sst_msl_bake (build machine)"
+        VERBATIM
+      )
+
+      file(GLOB _msl_requests CONFIGURE_DEPENDS "${_sst_msl_pack_dir}/msl_requests*.txt")
+
+      if(SST_MSL_REQUESTS_DIR)
+        file(GLOB _msl_requests_more CONFIGURE_DEPENDS "${SST_MSL_REQUESTS_DIR}/msl_requests*.txt")
+        list(APPEND _msl_requests ${_msl_requests_more})
+      endif()
+
+      set(_mb_args --out "${_xr_gen}/msl.pack")
+
+      foreach(_p IN LISTS _sst_msl_packs)
+        list(APPEND _mb_args --pack "${_p}")
+      endforeach()
+
+      foreach(_p IN LISTS _sst_msl_spvs)
+        list(APPEND _mb_args --spv "${_p}")
+      endforeach()
+
+      foreach(_p IN LISTS _msl_requests)
+        list(APPEND _mb_args --requests "${_p}")
+      endforeach()
+
+      # Prefer the FAST pack for standard pixel shader conversions
+      list(GET _sst_msl_packs 0 _mb_pixel_pack)
+
+      foreach(_p IN LISTS _sst_msl_packs)
+        get_filename_component(_pn "${_p}" NAME)
+
+        if(_pn STREQUAL "spirv_fast.pack")
+          set(_mb_pixel_pack "${_p}")
+        endif()
+      endforeach()
+
+      list(APPEND _mb_args --pixel-defaults "${_mb_pixel_pack}")
+
+      list(LENGTH _msl_requests _msl_request_files)
+      message(STATUS "sst_rematch: MSL pack made at build time (${_host_cxx}; ${_msl_request_files} msl_requests*.txt)")
+
+      add_custom_command(
+        OUTPUT "${_xr_gen}/msl.pack"
+        COMMAND "${_mb_dir}/sst_msl_bake" ${_mb_args}
+        DEPENDS "${_mb_dir}/sst_msl_bake" ${_sst_msl_packs} ${_sst_msl_spvs} ${_msl_requests}
+        COMMENT "Converting the shaders to Metal source (msl.pack)"
+        VERBATIM
+      )
+      add_custom_target(sst_msl_pack DEPENDS "${_xr_gen}/msl.pack")
+      set(_sst_msl_pack_file "${_xr_gen}/msl.pack")
+
+      # macOS: copy beside the executable; iOS handles this during packaging
+      if(NOT SST_NATIVE_IOS)
+        add_dependencies(sst_rematch sst_msl_pack)
+        add_custom_command(TARGET sst_rematch POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_xr_gen}/msl.pack" "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+          VERBATIM
+        )
+      endif()
+    endif()
   endif()
 endif()
 
@@ -936,7 +1083,7 @@ if(WIN32)
   )
 endif()
 
-# macOS package: 'cmake --build <build> --target sst_package_macos' stages <build>/package/sst_rematch_macos/SST Rematch.app (the exe, its libraries, MoltenVK, the shader packs) and zips it as sst_rematch_macos.zip next to it
+# macOS package: 'cmake --build <build> --target sst_package_macos' stages <build>/package/sst_rematch_macos_<cpu>/SST Rematch.app (the exe, its libraries, MoltenVK, the SPIR-V and Metal shader packs) and zips it as sst_rematch_macos_<cpu>.zip next to it
 if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
   if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(_sst_min_macos "13.3")
@@ -944,9 +1091,16 @@ if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
     set(_sst_min_macos "${CMAKE_OSX_DEPLOYMENT_TARGET}")
   endif()
 
+  # The CPU in the name: the Intel and Apple silicon packages are separate builds
+  if(CMAKE_OSX_ARCHITECTURES)
+    list(GET CMAKE_OSX_ARCHITECTURES 0 _sst_mac_arch)
+  else()
+    string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" _sst_mac_arch)
+  endif()
+
   add_custom_target(sst_package_macos
     COMMAND ${CMAKE_COMMAND} -DEXE_DIR=$<TARGET_FILE_DIR:sst_rematch> -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos
-            -DOUT_DIR=${CMAKE_BINARY_DIR}/package -DNAME=sst_rematch_macos -DMIN_MACOS=${_sst_min_macos} -DVERSION=${sst_rematch_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/package.cmake
+            -DOUT_DIR=${CMAKE_BINARY_DIR}/package -DNAME=sst_rematch_macos_${_sst_mac_arch} -DMIN_MACOS=${_sst_min_macos} -DVERSION=${sst_rematch_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/package.cmake
     DEPENDS sst_rematch
     COMMENT "Packaging the macOS build"
     VERBATIM

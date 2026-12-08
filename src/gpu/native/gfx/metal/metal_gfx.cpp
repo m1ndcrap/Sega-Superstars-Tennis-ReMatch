@@ -60,6 +60,13 @@
 #include "debug/address_space.h"
 #endif
 
+// Defaults that differ between iPhones and Apple silicon Macs
+#if defined(SST_METAL_IOS)
+static constexpr bool kMetalPhone = true;
+#else
+static constexpr bool kMetalPhone = false;
+#endif
+
 SST_CVAR(bool, metal_deferred_clears, true, "Metal: a whole-target clear is done by the next render pass's load action on the target (no pass of its own)");
 SST_CVAR(bool, metal_fragment_waits, true, "Metal: a render pass waits for earlier passes' texture writes before its fragment stage, not its vertex stage, so its vertex work (binning) overlaps theirs; buffer writes and draws whose vertex shader samples textures still wait before the vertex stage");
 SST_CVAR(bool, metal_format_probe, false, "Metal: on the frames the renderer samples (1 in 32), time a frame-sized pass in each of a few render-target formats (RGB10A2, BGR10A2, RGBA8, RGBA16, RG11B10F, R32Uint), for the GPU-by-encoder log");
@@ -68,7 +75,7 @@ SST_CVAR(bool, metal_archive_check, false, "Metal: write each new pipeline out i
 SST_CVAR(bool, metal_fast_math_blits, true, "Metal: the renderer's own blit-layout shaders (present copy, FXAA, touch controls, fps counter) compiled with fast math (the game's translated shaders stay IEEE)");
 SST_CVAR(std::string, metal_game_math, "relaxed", "Metal: the math mode of the game's translated shaders - relaxed (fast functions and reordering, infinities / NaNs kept) or precise (IEEE-safe; renderer.txt can say \"precise\")");
 SST_CVAR(bool, metal_pipeline_archive, false, "Metal: keep compiled pipelines in MTLBinaryArchive files too (off: Metal's own shader cache only; run 180 crashed inside Metal writing one)");
-SST_CVAR(bool, metal_lossy_textures, true, "Metal: lossy compression for sampled textures on A15 and later (about half the memory and sampling bandwidth); renderer.txt \"lossless\" turns it off");
+SST_CVAR(bool, metal_lossy_textures, kMetalPhone, "Metal: lossy compression for sampled textures on A15 / M2 and later (about half the memory and sampling bandwidth); on by default on iPhones only - Macs sample BC textures as they are and have the memory; renderer.txt \"lossless\" turns it off");
 SST_CVAR(bool, metal_carry_clears, true, "Metal: whole-target clears no render pass used by the end of a frame are kept for the next frame (done by the pass that uses the target, or by a barrier before it's read) instead of run as passes of their own");
 SST_CVAR(bool, metal_discard_loads, true, "Metal: a render pass that starts by overwriting its whole target doesn't load the old contents into tile memory");
 SST_CVAR(bool, metal_timestamps, true, "Metal: GPU timestamps for the profile log (per-pass GPU times; a sample at each encoder's start and end)");
@@ -77,7 +84,7 @@ SST_CVAR(bool, metal_constant_space, true, "Metal: the game's shader constants (
 SST_CVAR(bool, metal_trim_varyings, true, "Metal: a game pipeline's vertex shader writes only the interpolators its pixel shader reads (XenosRecomp's vertex shaders declare 22 - 352 bytes a vertex for the tiler to store); a pipeline that doesn't build that way is made with them all. renderer.txt \"varyings\" turns it off");
 SST_CVAR(bool, metal_constant_dynamic, false, "Metal: with sst_metal_constant_space, constants read at an offset computed in the shader (a bone index from the vertex) through constant-space pointers too; false: those stay device pointers (the constant cache serves differing addresses one at a time). renderer.txt \"dynamic\"");
 SST_CVAR(bool, metal_vertex_probe, false, "Metal: on 1 frame in 32 (for 240 of them) the frame starts with 4 small passes of 150k synthetic vertices each - positions from the vertex index only; + 3 attributes fetched; + skinning from constant-space matrices; + from device ones - labelled \"vertex probe\" in the GPU-by-encoder log: the phone's own vertex rate to set the game's 9-15 ns a vertex against");
-SST_CVAR(int32_t, metal_compile_jobs, 2, "Metal: how many pipeline workers may be inside Apple's shader compiler at once (0: no limit). The render thread's own compiles (menus, HUD) never wait. Runs 184-188: the compiler aborted the app while 3 compiles ran, some taking 8-18 s");
+SST_CVAR(int32_t, metal_compile_jobs, kMetalPhone ? 2 : 4, "Metal: how many pipeline workers may be inside Apple's shader compiler at once (0: no limit; default 2 on iPhones, 4 on Macs). The render thread's own compiles (menus, HUD) never wait. Runs 184-188: the compiler aborted the app while 3 compiles ran, some taking 8-18 s");
 SST_CVAR(int32_t, metal_big_shader_kb, 256, "Metal: a pipeline worker's compile whose Metal source is at least this many KB (a few of the game's shaders make 600-770 KB) takes every sst_metal_compile_jobs slot - runs alone (0: off)");
 SST_CVAR(int32_t, metal_slow_compile_ms, 2000, "Metal: a shader / pipeline compile still running after this many ms has its Metal source written to cache/metal_slow and is logged (0: off)");
 
@@ -926,6 +933,7 @@ namespace sst::gfx::metal
       void Footprints(const D3D12_RESOURCE_DESC &desc, uint32_t first, uint32_t count, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprints, uint32_t *rows, uint64_t *row_bytes, uint64_t *total) override;
       bool SupportsSamples(DXGI_FORMAT format, uint32_t samples) override;
       bool SupportsSampling(DXGI_FORMAT format) override;
+      uint32_t MaxVolumeSize() const override { return 2048; }
 
       bool CreateTables(TableSizes &sizes) override;
       void WriteSrv(uint32_t slot, Texture &texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &desc) override;
@@ -3588,6 +3596,16 @@ fragment half4 probe_ps() { return half4(1.0h); }
       bc_ = device_->supportsBCTextureCompression();
       lossy_ = sst::cvars::metal_lossy_textures.Get() && device_->supportsFamily(MTL::GPUFamilyApple8);
 
+#if !defined(SST_METAL_IOS)
+      // macOS GPU memory limit: half of Metal's recommended working set, clamped to 1-4 GB
+      {
+        const uint64_t working_set = device_->recommendedMaxWorkingSetSize();
+        const uint64_t high = std::clamp<uint64_t>(working_set / 2, 1024ull << 20, 4096ull << 20);
+        sst::native::SetGpuMemoryHigh(high);
+        REXLOG_INFO("[sst-native] Metal: GPU memory ceiling {} MB (Metal's recommended working set {} MB); BC textures {}", high >> 20, working_set >> 20, bc_ ? "sampled as they are" : "decoded on the CPU");
+      }
+#endif
+
       // Preallocate texture heaps; later iOS allocations can fail despite free memory.
       for (uint32_t i = 0; i < kStartHeaps; ++i)
       {
@@ -3690,10 +3708,10 @@ fragment half4 probe_ps() { return half4(1.0h); }
         return nullptr;
 
       // Keep Metal below renderer memory limit (driver aborts at 820-910 MB); defer textures until space is freed.
-      if (device_->currentAllocatedSize() + kHeapBytes > sst::native::kGpuMemoryHigh)
+      if (device_->currentAllocatedSize() + kHeapBytes > sst::native::GpuMemoryHigh())
       {
         heap_full_ms_.store(now);
-        REXLOG_WARN("[sst-native] Metal: no new texture heap: Metal's total would pass {} MB - freeing textures not used lately", sst::native::kGpuMemoryHigh >> 20);
+        REXLOG_WARN("[sst-native] Metal: no new texture heap: Metal's total would pass {} MB - freeing textures not used lately", sst::native::GpuMemoryHigh() >> 20);
         return nullptr;
       }
 
@@ -3864,6 +3882,19 @@ fragment half4 probe_ps() { return half4(1.0h); }
       const uint32_t depth_or_layers = std::max<uint32_t>(desc.DepthOrArraySize, 1);
       const uint32_t samples = std::max(desc.SampleDesc.Count, 1u);
       uint32_t mips = desc.MipLevels;
+
+      // Metal aborts the process (texture descriptor validation) on a texture over its size limits, so fail here like D3D12 does
+      {
+        const uint32_t limit = volume ? 2048u : 16384u;
+
+        if (width > limit || height > limit || (volume && depth_or_layers > limit))
+        {
+          if (WarnOnce(0x1D00000000000000ull ^ (uint64_t(volume) << 48) ^ (uint64_t(width) << 24) ^ height))
+            REXLOG_WARN("[sst-native] Metal: {} texture {}x{}x{} is over Metal's {} limit: not made", volume ? "3D" : "2D", width, height, depth_or_layers, limit);
+
+          return nullptr;
+        }
+      }
 
       {
         uint32_t m = std::max({width, height, volume ? depth_or_layers : 1u});

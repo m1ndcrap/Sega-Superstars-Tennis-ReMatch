@@ -52,7 +52,7 @@
 
 SST_CVAR_DECLARE(int32_t, aspect);
 
-SST_CVAR(std::string, gpu_api, "d3d12", "Graphics API: d3d12 or vulkan (read at startup by the sst graphics driver)", rex::kRequiresRestart);
+SST_CVAR(std::string, gpu_api, "d3d12", "Graphics API: d3d12 or vulkan on Windows; on macOS anything but vulkan means Metal where the renderer can run on it (Apple silicon, macOS 15), vulkan = MoltenVK (read at startup by the sst graphics driver)", rex::kRequiresRestart);
 SST_CVAR(int32_t, native_log_every, 600, "Native renderer: print a status line every N frames (0 = never)");
 SST_CVAR(bool, native_game_thread_priority, true, "Native renderer: raise the game's rendering thread (the one calling Swap) to above-normal priority, so background work (morphs, shader / pipeline compiles) never delays its frame");
 SST_CVAR(bool, native_write_watch, true, "Native renderer: watch the game's writes to vertex buffers that many 3D draws read, so an unchanged buffer's copy is reused without comparing it (false = compare every time)");
@@ -158,7 +158,7 @@ namespace sst::native
 
         if (word == "vulkan" || word == "metal")
         {
-          REXLOG_INFO("[sst-native] renderer.txt: \"{}\" no longer picks a graphics API - iOS draws with Metal only", word);
+          REXLOG_INFO("[sst-native] renderer.txt: \"{}\" no longer picks a graphics API - iOS draws with Metal only; on macOS it's sst.gpu_api", word);
         }
         else if (word == "precise" || word == "relaxed")
         {

@@ -93,7 +93,7 @@ namespace sst::native
     // Keep previous courts' pipelines while memory allows to avoid recompilation.
     constexpr uint64_t kKeepCourtHeadroom = 1500ull << 20;
     constexpr size_t kKeepCourtMax = 450;
-    const bool gpu_high = gfx_->GpuMemoryUsed() > kGpuMemoryHigh;
+    const bool gpu_high = gfx_->GpuMemoryUsed() > GpuMemoryHigh();
     const bool roomy = !gpu_high && AppMemoryHeadroom() >= kKeepCourtHeadroom && pipelines_.size() < kKeepCourtMax;
     const bool loading = !shortage && !roomy && recent < kLoadingSet && pipelines_.size() > recent + 32;
     const bool low = shortage || gpu_high || AppMemoryHeadroom() < kLowHeadroom || PipelineShortRecently();

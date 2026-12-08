@@ -262,6 +262,9 @@ namespace sst::gfx
     // Can a texture of this format be created and sampled? (iPhone GPUs under MoltenVK have no BC formats)
     virtual bool SupportsSampling(DXGI_FORMAT /*format*/) { return true; }
 
+    // Largest width / height / depth of a 3D texture when the renderer must stay under it (Metal: 2048); 0 = no limit to plan for
+    virtual uint32_t MaxVolumeSize() const { return 0; }
+
     // View tables; a backend may lower sizes.srv / sizes.sampler to the GPU's limits - use the sizes returned
     virtual bool CreateTables(TableSizes &sizes) = 0;
     virtual void WriteSrv(uint32_t slot, Texture &texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &desc) = 0;

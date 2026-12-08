@@ -29,7 +29,7 @@ namespace sst::gpu
   // The graphics API of the driver's provider, so the renderer picks the matching backend
   inline constexpr uint32_t kApiD3D12 = 0;
   inline constexpr uint32_t kApiVulkan = 1;
-  inline constexpr uint32_t kApiMetal = 2; // (iOS: src/gpu/driver/metal_presenter.h)
+  inline constexpr uint32_t kApiMetal = 2; // (iOS, Apple silicon Macs: src/gpu/driver/metal_presenter.h)
   uint32_t Api();
 
   // The driver's provider (rex::gpu::d3d12::D3D12Provider, rex::gpu::vulkan::VulkanProvider or metal::MetalProvider by Api()); nullptr until the window has one

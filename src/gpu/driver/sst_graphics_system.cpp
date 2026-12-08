@@ -22,7 +22,7 @@
 #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
 #endif
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
 #include "gpu/xenos/host/vulkan/vulkan_provider.h"
 #endif
 
@@ -213,7 +213,7 @@ namespace sst::gpu
     registry_ = &context.GetSettingsRegistry();
     context_ = &context;
     (void)sst::cvars::Register(*registry_);
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     (void)registry_->Register(vulkan_settings_);
 #endif
 #if defined(_WIN32)
@@ -230,7 +230,7 @@ namespace sst::gpu
     if (!registry_)
       return;
 
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     registry_->Unregister(vulkan_settings_);
 #endif
 #if defined(_WIN32)
@@ -244,22 +244,52 @@ namespace sst::gpu
   void SstGraphicsDriver::CreateProvider(bool with_presentation)
   {
 #if SST_DRIVER_METAL
-    // iOS: share Metal device and queue with the renderer; present to CAMetalLayer
-    (void)with_presentation;
-    auto provider = metal::MetalProvider::Create();
-
-    if (!provider)
-    {
-      REXLOG_ERROR("[sst-gpu] Metal is not available: nothing can be drawn");
-      return;
-    }
-
-    provider_ = std::move(provider);
-    SetProvider(provider_.get(), kApiMetal);
-    metal_ = true;
-    InstallAppEventWatch();
-    REXLOG_INFO("[sst-gpu] graphics API: Metal");
+    // Metal shares the renderer's device and queue and presents through CAMetalLayer
+    // iOS: Metal only. macOS: Metal when supported, otherwise Vulkan (MoltenVK), with a gpu_api override
+#if SST_DRIVER_VULKAN
+    const bool want_metal = sst::cvars::Text("gpu_api") != "vulkan";
 #else
+    const bool want_metal = true;
+#endif
+
+    if (want_metal)
+    {
+      auto provider = metal::MetalProvider::Create();
+#if SST_DRIVER_VULKAN
+      std::string why;
+
+      if (provider && !provider->CanRunRenderer(&why))
+      {
+        REXLOG_INFO("[sst-gpu] Metal can't run the native renderer here ({}): Vulkan (MoltenVK) instead", why);
+        provider.reset();
+      }
+#endif
+
+      if (provider)
+      {
+        provider_ = std::move(provider);
+        SetProvider(provider_.get(), kApiMetal);
+        metal_ = true;
+#if defined(SST_GPU_BACKGROUND_GATE)
+        InstallAppEventWatch();
+#endif
+        REXLOG_INFO("[sst-gpu] graphics API: Metal");
+        (void)with_presentation;
+        return;
+      }
+
+#if !SST_DRIVER_VULKAN
+      REXLOG_ERROR("[sst-gpu] Metal is not available: nothing can be drawn");
+      (void)with_presentation;
+      return;
+#endif
+    }
+    else
+    {
+      REXLOG_INFO("[sst-gpu] sst.gpu_api = vulkan: Vulkan (MoltenVK) instead of Metal");
+    }
+#endif
+#if SST_DRIVER_VULKAN
     // Select sst.gpu_api from video settings; non-Windows desktop uses Vulkan
 #if defined(_WIN32)
     if (sst::cvars::Text("gpu_api") == "vulkan")
@@ -307,7 +337,7 @@ namespace sst::gpu
 #endif
   }
 
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
   void SstGraphicsDriver::SyncPresentMode()
   {
     const int vsync = sst::cvars::vsync.Get() ? 1 : 0;
@@ -614,13 +644,18 @@ namespace sst::gpu
   {
     vulkan_ = driver().vulkan();
     metal_ = driver().metal();
-#if SST_DRIVER_METAL
-    // Metal uses a separate command buffer per swap on the shared queue
-    const bool ok = metal_;
-#elif defined(_WIN32)
+#if defined(_WIN32)
     const bool ok = vulkan_ ? SetupVulkan() : SetupD3D12();
 #else
-    const bool ok = vulkan_ && SetupVulkan();
+    bool ok = false;
+#if SST_DRIVER_METAL
+    // Metal uses a separate command buffer per swap on the shared queue
+    ok = metal_;
+#endif
+#if SST_DRIVER_VULKAN
+    if (!metal_)
+      ok = vulkan_ && SetupVulkan();
+#endif
 #endif
 
     if (!ok)
@@ -634,7 +669,7 @@ namespace sst::gpu
 
   void SstCommandProcessor::ShutdownContext()
   {
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     if (vulkan_)
     {
       ShutdownVulkan();
@@ -763,7 +798,7 @@ namespace sst::gpu
   }
 #endif
 
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
   bool SstCommandProcessor::SetupVulkan()
   {
     const auto *device = static_cast<const rex::gpu::vulkan::VulkanProvider *>(driver().GetProvider())->GetVulkanDevice();
@@ -945,7 +980,7 @@ namespace sst::gpu
     ++frame_;
     const int64_t start = Ticks();
 
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     // Check for VSync setting changes
     if (vulkan_ && frame_ % 30 == 1)
       driver().SyncPresentMode();
@@ -963,9 +998,13 @@ namespace sst::gpu
                                   {
 #if SST_DRIVER_METAL
                                     // Use the native frame from the shared queue, or clear to the placeholder color
-                                    auto &metal_context = static_cast<metal::MetalGuestOutputRefreshContext &>(context);
-                                    return native.image ? metal_context.Copy(native.image) : metal_context.Clear(kClearColor);
-#else
+                                    if (metal_)
+                                    {
+                                      auto &metal_context = static_cast<metal::MetalGuestOutputRefreshContext &>(context);
+                                      return native.image ? metal_context.Copy(native.image) : metal_context.Clear(kClearColor);
+                                    }
+#endif
+#if SST_DRIVER_VULKAN
                                     if (vulkan_)
                                       return RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height);
 #if defined(_WIN32)
@@ -1023,8 +1062,10 @@ namespace sst::gpu
                                     context.SetIs8bpc(true);
                                     return true;
 #else
-                                    return false;
+      return false;
 #endif
+#else
+                                    return false;
 #endif
                                   });
 

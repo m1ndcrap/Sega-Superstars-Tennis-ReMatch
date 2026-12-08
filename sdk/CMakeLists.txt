@@ -201,6 +201,17 @@ elseif (APPLE)
   else ()
     set(REX_PLATFORM "mac-${REX_TARGET_PROCESSOR}")
   endif ()
+  # Built for another CPU than the build machine's (the Apple silicon app from an Intel Mac): its rexglue couldn't run, so codegen uses the build machine's,
+  # as on iOS
+  string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" _rex_host_cpu)
+  if (_rex_host_cpu STREQUAL "amd64")
+    set(_rex_host_cpu "x86_64")
+  elseif (_rex_host_cpu STREQUAL "aarch64")
+    set(_rex_host_cpu "arm64")
+  endif ()
+  if (CMAKE_OSX_ARCHITECTURES AND NOT _rex_host_cpu STREQUAL REX_TARGET_PROCESSOR)
+    set(REXGLUE_MAC_CROSS ON)
+  endif ()
 else ()
   message(FATAL_ERROR "Unsupported platform. ReXGlue supports Windows, Linux, and macOS only.")
 endif ()
@@ -315,15 +326,15 @@ add_subdirectory(src/kernel)
 add_subdirectory(src/xam)
 add_subdirectory(src/xbdm)
 add_subdirectory(src/app)
-if (NOT REXGLUE_IOS)
+if (NOT REXGLUE_IOS AND NOT REXGLUE_MAC_CROSS)
   add_subdirectory(src/codegen)
   add_subdirectory(src/rexglue)
 else ()
-  # Use a host rexglue tool from REXGLUE_HOST_REXGLUE or out/ for iOS codegen.
+  # Use a host rexglue tool from REXGLUE_HOST_REXGLUE or out/ for iOS codegen (and a macOS build for another CPU).
   # If unavailable, reuse the existing generated/ code.
   set(REXGLUE_HOST_REXGLUE
       ""
-      CACHE FILEPATH "iOS: a macOS / Linux build of the rexglue tool, run for codegen during the build"
+      CACHE FILEPATH "iOS / macOS for another CPU: a macOS / Linux build of the rexglue tool for the build machine, run for codegen during the build"
   )
   set(_rexglue_host "${REXGLUE_HOST_REXGLUE}")
   if (NOT _rexglue_host)
@@ -336,9 +347,9 @@ else ()
   endif ()
   if (NOT _rexglue_host)
     set(_rexglue_host "/usr/bin/true")
-    message(STATUS "ReXGlue iOS: no host rexglue tool (REXGLUE_HOST_REXGLUE): codegen is skipped, generated/ is used as it is")
+    message(STATUS "ReXGlue ${REX_PLATFORM}: no host rexglue tool (REXGLUE_HOST_REXGLUE): codegen is skipped, generated/ is used as it is")
   else ()
-    message(STATUS "ReXGlue iOS: codegen runs ${_rexglue_host}")
+    message(STATUS "ReXGlue ${REX_PLATFORM}: codegen runs ${_rexglue_host}")
   endif ()
   add_executable(rex::rexglue IMPORTED GLOBAL)
   set_target_properties(rex::rexglue PROPERTIES IMPORTED_LOCATION "${_rexglue_host}")

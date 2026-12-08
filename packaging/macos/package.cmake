@@ -1,5 +1,5 @@
 # Usage: cmake -DEXE_DIR=<build folder> -DSRC_DIR=<source folder> -DOUT_DIR=<output folder> -DNAME=<package name> [-DVERSION=x.y] [-DMIN_MACOS=13.3] -P package.cmake
-# Packages SST Rematch as a macOS .app bundle and ZIP archive using codesign and ditto. Includes executable, libraries, shaders, icons, and Vulkan/MoltenVK runtime. Game data must be provided separately in ~/Library/Application Support/SST Rematch/assets or beside the .app.
+# Packages SST Rematch as a macOS .app bundle and ZIP archive using codesign and ditto. Includes executable, libraries, shaders (SPIR-V packs and the Metal msl.pack), icons, and the Vulkan/MoltenVK runtime (Intel Macs, macOS 13-14). Game data must be provided separately in ~/Library/Application Support/SST Rematch/assets or beside the .app.
 
 if(NOT VERSION)
   set(VERSION "1.0")

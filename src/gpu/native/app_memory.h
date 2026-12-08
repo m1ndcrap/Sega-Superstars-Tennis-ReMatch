@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #if defined(__APPLE__)
@@ -38,8 +39,11 @@ namespace sst::native
   constexpr uint64_t kLimitedTextureBudget = 384ull << 20; // Texture cache budget (default: 1536 MB)
   constexpr uint64_t kLimitedGeometryCache = 64ull << 20;  // Geometry cache budget (default: 384 MB)
 
-  // Metal memory threshold to avoid driver allocation failures
-  constexpr uint64_t kGpuMemoryHigh = 760ull << 20;
+  // GPU memory threshold for cache eviction and blocking new Metal texture heaps
+  // iOS: 760 MB. Apple silicon Macs: based on the GPU's recommended working set
+  inline std::atomic<uint64_t> g_gpu_memory_high{760ull << 20};
+  inline uint64_t GpuMemoryHigh() { return g_gpu_memory_high.load(std::memory_order_relaxed); }
+  inline void SetGpuMemoryHigh(uint64_t bytes) { g_gpu_memory_high.store(bytes, std::memory_order_relaxed); }
   constexpr uint64_t kLowHeadroom = 1000ull << 20;       // Evict unused textures below this threshold
   constexpr uint64_t kLimitedFrameUploads = 16ull << 20; // Texture uploads per frame (64 MB elsewhere)
 }

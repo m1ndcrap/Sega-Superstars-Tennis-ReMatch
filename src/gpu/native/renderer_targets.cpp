@@ -637,7 +637,17 @@ namespace sst::native
     }
 
     // Reduce scene depth copy to reader size (DepthCopyShift)
-    const uint32_t depth_shift = depth && !stacked && dw == width_ && dh == height_ && src.samples == 1 && scene_surfaces_.count(surface) ? DepthCopyShift() : 0;
+    uint32_t depth_shift = depth && !stacked && dw == width_ && dh == height_ && src.samples == 1 && scene_surfaces_.count(surface) ? DepthCopyShift() : 0;
+
+    // Stacked (3D) depth copies over the backend's 3D texture size (Metal: 2048, e.g. the shadow cascades at 4K) keep the farthest of each 2x2 instead
+    if (const uint32_t max3d = gfx_->MaxVolumeSize(); max3d && depth && stacked && src.samples == 1)
+    {
+      while (depth_shift < 3 && (std::max(PxU(dw, src.scale.x), PxU(dh, src.scale.y)) >> depth_shift) > max3d)
+        ++depth_shift;
+
+      if (depth_shift && LogOnce(0x3D5E000000000000ull ^ (uint64_t(page) << 8) ^ depth_shift))
+        REXLOG_INFO("[sst-native] resolve: stacked depth {}x{}x{} into {:08X} stored at 1/{} of {}x{} (3D textures are at most {})", dw, dh, slices, page << 12, 1u << depth_shift, PxU(dw, src.scale.x), PxU(dh, src.scale.y), max3d);
+    }
 
     // Smooth bloom at full or half frame size (sst_native_bloom_smooth_half)
     const float bloom_k = sst::cvars::native_bloom_smooth_half.Get() ? 0.5f : 1.0f;

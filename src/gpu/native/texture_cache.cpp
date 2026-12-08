@@ -229,7 +229,7 @@ namespace sst::native
     budget = std::min(budget, kLimitedTextureBudget);
 
     // Close to the app's limit: down to what's in use (textures not drawn in the last 4 frames go)
-    if (AppMemoryHeadroom() < kLowHeadroom || MemoryShortRecently() || (device_ && device_->GpuMemoryUsed() > kGpuMemoryHigh))
+    if (AppMemoryHeadroom() < kLowHeadroom || MemoryShortRecently() || (device_ && device_->GpuMemoryUsed() > GpuMemoryHigh()))
       budget = std::min(budget, std::max<uint64_t>(total_bytes_ / 2, 64ull << 20));
 #endif
 

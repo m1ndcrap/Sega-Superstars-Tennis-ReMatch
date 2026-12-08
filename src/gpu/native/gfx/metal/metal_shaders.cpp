@@ -17,8 +17,8 @@ namespace sst::gfx::metal
 {
   namespace
   {
-#if defined(__APPLE__) && TARGET_OS_OSX && !defined(SST_MSL_FOR_IOS)
-    constexpr bool kMac = true; // SST_MSL_FOR_IOS targets iOS from the Mac bake tool
+#if defined(SST_MSL_FOR_MAC) || (defined(__APPLE__) && TARGET_OS_OSX && !defined(SST_MSL_FOR_IOS))
+    constexpr bool kMac = true; // SST_MSL_FOR_IOS / SST_MSL_FOR_MAC: the bake tool's target, whatever machine it runs on
 #else
     constexpr bool kMac = false;
 #endif

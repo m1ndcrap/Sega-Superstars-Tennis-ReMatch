@@ -1,21 +1,44 @@
 Building SST Rematch on macOS
 
-Needs macOS 15 Sequoia or newer to build (the result runs on 13.3+), Xcode 16.4 or newer (or its command-line tools), Homebrew with: brew install cmake ninja git python
+The app draws with Metal on Apple silicon Macs with macOS 15 or newer, and with Vulkan (MoltenVK) on Intel Macs and on macOS 13-14.
+Both are in every build; the graphics driver picks at start-up (sst.gpu_api = vulkan forces MoltenVK).
 
-1. The SDK (ReXGlue v0.12.0):
+An Apple silicon build and an Intel build are separate. Both can be made on an Intel Mac (or an Intel macOS VM): build the Intel one first; the Apple silicon build then takes its code generator and SPIR-V shader packs, as the iOS build does.
+
+Needs:
+  - macOS 15 Sequoia or newer to build (the app runs on 13.3+).
+  - Xcode 16.4 or newer, or just its command-line tools:
+      sudo softwareupdate -i "Command Line Tools for Xcode-16.4"   (softwareupdate --list shows the exact name)
+  - CMake 3.25 - 3.31 and Ninja. Homebrew no longer supports Intel Macs, so on an Intel Mac use pip:
+      python3 -m pip install --user "cmake==3.31.*" ninja
+      echo 'export PATH="$HOME/Library/Python/3.9/bin:$PATH"' >> ~/.zprofile
+  - The LunarG Vulkan SDK 1.4.328 or newer (https://vulkan.lunarg.com/sdk/home#mac), which SDK 0.12 needs on macOS for the Vulkan
+    loader and MoltenVK. After installing it, in every shell that builds:
+      source ~/VulkanSDK/<version>/setup-env.sh          (sets VULKAN_SDK)
+
+1. The ReXGlue SDK v0.12.0:
      git clone --recurse-submodules --branch v0.12.0 https://github.com/rexglue/rexglue-sdk.git ~/rexglue-sdk
    The port's SDK edits are the files in 'sdk/'. The configure step copies the checkout into the build folder and puts them over it (cmake/sdk_copy.cmake), so the checkout itself stays as cloned.
 
 2. The extracted game in assets/ at the repo root (default.xex and the rest), as on Windows / Linux.
 
-3. Configure and build (Apple Silicon; on an Intel Mac or VM use mac-amd64-release):
-     cmake --preset mac-arm64-release -DREXSDK_DIR=$HOME/rexglue-sdk -DREXGLUE_USE_VULKAN=ON
+3. The Intel build (on an Intel Mac; on an Apple silicon Mac use mac-arm64-release here and skip step 4):
+     cmake --preset mac-amd64-release -DREXSDK_DIR=$HOME/rexglue-sdk
+     cmake --build out/build/mac-amd64-release
+   The first configure finds the shader compiler (libdxcompiler.dylib) in the Vulkan SDK, or else builds DXC from source into out/build/<preset>/dxc-spirv (15-60 minutes, once). The build bakes the SPIR-V packs (shaders/spirv*.pack) and converts them to Metal source (shaders/msl.pack).
+
+4. The Apple silicon build on the same Intel Mac (after step 3):
+     cmake --preset mac-arm64-release -DREXSDK_DIR=$HOME/rexglue-sdk
      cmake --build out/build/mac-arm64-release
+   The configure log says "macOS arm64 built on x86_64". Codegen runs the Intel build's rexglue, and the SPIR-V packs come from out/build/mac-amd64-release/shaders (SST_SPIRV_PACK_DIR to use another folder). DXC: the Vulkan SDK's when it has arm64 in it, else built from source for arm64, reusing
+   the Intel DXC build's tablegen tools (or building its own first). This build can't run on the Intel Mac: test it on an Apple silicon Mac.
 
-   The first configure builds the shader compiler (DXC) from source into out/build/<preset>/dxc-spirv. May take 10-30 minutes. With the LunarG Vulkan SDK installed (VULKAN_SDK set) its libdxcompiler.dylib is used instead.
-   The SPIR-V shader packs (shaders/spirv*.pack) are the same files as on Linux / Windows Vulkan. They can be copied from another build into out/build/<preset>/shaders/.
-
-4. Test from the build folder: put the game in out/build/<preset>/assets and run ./sst_rematch there
+5. Test from a build folder: put the game in out/build/<preset>/assets and run ./sst_rematch there
    (outside an app bundle everything stays next to the exe, as on Linux).
 
-5. The app can be built with cmake --build out/build/mac-arm64-release --target sst_package_macos -> out/build/<preset>/package/sst_rematch_macos.zip ("SST Rematch.app" + README.txt), ad-hoc signed.
+6. The app:
+     cmake --build out/build/<preset> --target sst_package_macos
+   -> out/build/<preset>/package/sst_rematch_macos_<arm64|x86_64>.zip ("SST Rematch.app" + README.txt), ad-hoc signed.
+
+Shaders the game makes while running aren't in the packs. A run converts them itself and lists them in its cache folder's msl_requests.txt (~/Library/Application Support/SST Rematch/cache for the app). Point SST_MSL_REQUESTS_DIR at a folder with that file and rebuild to put them in the next
+msl.pack.

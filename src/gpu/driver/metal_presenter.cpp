@@ -1,4 +1,4 @@
-// SST Metal provider and presenter (iOS)
+// SST Metal provider and presenter (iOS, Apple silicon Macs)
 
 #include "metal_presenter.h"
 
@@ -16,8 +16,12 @@
 
 #include "platform/cvars.h"
 
+#include <TargetConditionals.h>
+
 #include <algorithm>
 #include <span>
+
+SST_CVAR_DECLARE(bool, vsync);
 
 SST_CVAR(bool, metal_paint_direct, true, "Metal (battery): the presenter paints the renderer's finished frame itself instead of a copy of it made at each swap (one full-screen copy a frame less: ~10 MB read and ~10 MB written at 1080P). The renderer keeps the two frames shown last untouched");
 
@@ -129,8 +133,36 @@ fragment float4 paint_fs(PaintVertex v [[stage_in]], texture2d<float> image [[te
     provider->queue_ = queue;
     provider->device_name_ = device->name() ? device->name()->utf8String() : "Apple GPU";
     pool->release();
-    REXLOG_INFO("[sst-gpu] Metal: {} (no Vulkan, no MoltenVK)", provider->device_name_);
+    REXLOG_INFO("[sst-gpu] Metal: {}", provider->device_name_);
     return provider;
+  }
+
+  bool MetalProvider::CanRunRenderer(std::string *why) const
+  {
+    auto fail = [&](const char *reason)
+    {
+      if (why)
+        *why = reason;
+
+      return false;
+    };
+
+    MTL::Device *device = Dev(device_);
+
+    if (!device)
+      return fail("no Metal device");
+
+    // (The same checks as the renderer's Dev::Initialize, made before the presenter exists so the Mac can still choose Vulkan)
+    if (!device->supportsFamily(MTL::GPUFamilyMetal3))
+      return fail("the GPU isn't Metal 3");
+
+    if (!device->supportsFamily(MTL::GPUFamilyApple7))
+      return fail("not an Apple GPU - the Metal renderer is built for Apple silicon");
+
+    if (!class_respondsToSelector(object_getClass(reinterpret_cast<id>(device)), sel_registerName("newResidencySetWithDescriptor:error:")))
+      return fail("no Metal residency sets - macOS 15 or newer is needed");
+
+    return true;
   }
 
   MetalProvider::~MetalProvider()
@@ -327,6 +359,7 @@ fragment float4 paint_fs(PaintVertex v [[stage_in]], texture2d<float> image [[te
         Send<void>(layer_, "release");
 
       layer_ = Send<void *>(layer, "retain");
+      layer_vsync_ = -1; // (applied to the new layer at the next paint)
       Send<void>(layer_, "setDevice:", device_);
       Send<void>(layer_, "setPixelFormat:", NS::UInteger(kDrawableFormat));
       Send<void>(layer_, "setFramebufferOnly:", true);
@@ -415,6 +448,16 @@ fragment float4 paint_fs(PaintVertex v [[stage_in]], texture2d<float> image [[te
     // No ImGui overlays; overlay drawing is a no-op
     if (!layer_ || background::InBackground())
       return PaintResult::kNotPresented;
+
+#if TARGET_OS_OSX
+    // macOS: VIDEO > VSYNC OFF shows each frame as soon as it's drawn (CAMetalLayer.displaySyncEnabled; iOS layers always wait for the display)
+    if (const int vsync = sst::cvars::vsync.Get() ? 1 : 0; vsync != layer_vsync_)
+    {
+      Send<void>(layer_, "setDisplaySyncEnabled:", vsync != 0);
+      layer_vsync_ = vsync;
+      REXLOG_INFO("[sst-gpu] Metal presenter: VSync {}", vsync ? "on (each frame waits for the display)" : "off (frames shown as soon as they're drawn)");
+    }
+#endif
 
     NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
     void *drawable = Send<void *>(layer_, "nextDrawable"); // Wait for a free drawable at display pace

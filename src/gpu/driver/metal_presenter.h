@@ -1,4 +1,4 @@
-// Metal graphics provider and presenter for iOS.
+// Metal graphics provider and presenter for iOS and Apple silicon Macs.
 // Uses a shared command queue for rendering, copying, and presentation.
 // Presents through CAMetalLayer with bilinear filtering, letterboxing, and no overlays.
 
@@ -33,6 +33,10 @@ namespace sst::gpu::metal
     void *device() const { return device_; } // MTL::Device *
     void *queue() const { return queue_; }   // MTL::CommandQueue *
     const std::string &device_name() const { return device_name_; }
+
+    // Requires Metal 3, Apple silicon and residency sets (macOS 15 / iOS 18).
+    // Otherwise, macOS falls back to MoltenVK; `why` explains why.
+    bool CanRunRenderer(std::string *why) const;
 
   private:
     MetalProvider() = default;
@@ -95,6 +99,7 @@ namespace sst::gpu::metal
     void *pipeline_ = nullptr; // MTL::RenderPipelineState *
     void *sampler_ = nullptr;  // MTL::SamplerState *
     void *layer_ = nullptr;    // CAMetalLayer * (retained while connected)
+    int layer_vsync_ = -1;     // macOS: the layer's displaySyncEnabled as last set (-1: not yet)
     uint32_t layer_width_ = 0, layer_height_ = 0;
 
     // Mailbox locking separates producer and painter access.

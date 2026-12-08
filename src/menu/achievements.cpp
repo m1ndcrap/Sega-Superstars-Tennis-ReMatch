@@ -107,7 +107,10 @@ namespace sst::ach
       std::recursive_mutex mutex; // (scene natives called under it resolve texts through ResolveText)
       rex::kernel::TitleRuntime *title = nullptr;
       rex::xam::IAchievementManager *manager = nullptr;
-      rex::ScopeGuard unlock_callback;
+
+      // Kept alive to avoid locking a destroyed achievement manager mutex at exit (macOS crash)
+      rex::ScopeGuard *unlock_callback = nullptr;
+
       bool loaded = false;
       std::vector<Entry> list;
       std::vector<uint8_t> page; // ARGB, kPageW x kPageH
@@ -761,14 +764,15 @@ namespace sst::ach
     g.manager = &title.GetAchievementManager();
     REXLOG_INFO("[sst-ach] game-styled achievements {}{}", Enabled() ? "on" : "off (SDK overlay and toasts)", sst::cvars::achievement_popup_test.Get() ? ", popup test at the main menu" : "");
 
-    g.unlock_callback = g.manager->RegisterNotificationCallback([](const rex::xam::AchievementEvent &event)
-                                                                {
+    delete g.unlock_callback; // a previous title's registration, if any
+    g.unlock_callback = new rex::ScopeGuard(g.manager->RegisterNotificationCallback([](const rex::xam::AchievementEvent &event)
+                                                                                    {
       if (!Enabled())
         return;
 
       std::lock_guard<std::recursive_mutex> lock(g.mutex);
       g.queue.push_back(event.achievement.id);
-      REXLOG_INFO("[sst-ach] unlocked {} \"{}\"", event.achievement.id, event.achievement.label); });
+      REXLOG_INFO("[sst-ach] unlocked {} \"{}\"", event.achievement.id, event.achievement.label); }));
   }
 
   uint32_t ExtraRoom(const std::string &name)

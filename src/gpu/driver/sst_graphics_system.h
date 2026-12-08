@@ -19,7 +19,7 @@
 #include <wrl/client.h>
 #endif
 
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
 #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
 #include "gpu/xenos/host/vulkan/vulkan_settings.h"
 #endif
@@ -38,7 +38,7 @@ namespace sst::gpu
     rex::Result<void> AttachTitle(const rex::TitleInfo &info, rex::IPhysicalMemory &memory, rex::IPhysicalWriteWatch &watch, rex::IGuestInterrupts &interrupts) override;
     void DetachTitle() override;
 
-    // Active graphics API (D3D12 fallback, Metal only on iOS)
+    // Active graphics API (D3D12 fallback on Windows; Metal only on iOS; Metal or Vulkan on macOS)
     bool vulkan() const { return vulkan_; }
     bool metal() const { return metal_; }
 
@@ -46,7 +46,7 @@ namespace sst::gpu
     uint64_t vblank_ticks() const { return vblank_ticks_.load(std::memory_order_acquire); }
     int64_t last_vblank_time() const { return last_vblank_time_.load(std::memory_order_acquire); }
 
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     const rex::gpu::vulkan::VulkanSettings &vulkan_settings() const { return vulkan_settings_; }
 
     // Update Vulkan present mode on VSync changes (FIFO on, IMMEDIATE off)
@@ -67,7 +67,7 @@ namespace sst::gpu
     rex::ScopeGuard vblank_thread_;
     std::atomic<uint64_t> vblank_ticks_{0};
     std::atomic<int64_t> last_vblank_time_{0};
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     rex::gpu::vulkan::VulkanSettings vulkan_settings_;
     std::atomic<int> present_vsync_{-1}; // Current VSync state (-1 = unset)
 #endif
@@ -114,7 +114,7 @@ namespace sst::gpu
 
     bool vulkan_ = false;
     bool metal_ = false;
-#if !SST_DRIVER_METAL
+#if SST_DRIVER_VULKAN
     // Vulkan frame copying with per-slot command buffers and fences
     bool SetupVulkan();
     void ShutdownVulkan();
