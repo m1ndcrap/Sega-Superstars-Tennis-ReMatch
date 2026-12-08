@@ -2,9 +2,61 @@
 
 #include "gpu/native/renderer_internal.h"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <objc/message.h>
+#include <objc/runtime.h>
+#define SST_DEVICE_STATUS 1
+#endif
+#endif
+
 namespace sst::native
 {
   using namespace renderer_detail;
+
+#if defined(SST_DEVICE_STATUS)
+  namespace
+  {
+    // iOS: thermal state (clocks drop from "serious"), Low Power Mode and battery level for the perf line
+    std::string DeviceStatus()
+    {
+      using Msg = id (*)(id, SEL);
+      const auto send = reinterpret_cast<Msg>(objc_msgSend);
+      id info = send(reinterpret_cast<id>(objc_getClass("NSProcessInfo")), sel_registerName("processInfo"));
+
+      if (!info)
+        return {};
+
+      const long thermal = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("thermalState"));
+      const bool low_power = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled"));
+      static const char *const kThermal[] = {"nominal", "fair", "serious", "critical"};
+      std::string out = std::format("; device: thermal {}, Low Power Mode {}", thermal >= 0 && thermal < 4 ? kThermal[thermal] : "?", low_power ? "ON" : "off");
+
+      if (id device = send(reinterpret_cast<id>(objc_getClass("UIDevice")), sel_registerName("currentDevice")))
+      {
+        static bool s_monitoring = false;
+
+        if (!s_monitoring)
+        {
+          s_monitoring = true;
+          reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(device, sel_registerName("setBatteryMonitoringEnabled:"), YES);
+        }
+
+        const float level = reinterpret_cast<float (*)(id, SEL)>(objc_msgSend)(device, sel_registerName("batteryLevel"));
+        const long state = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(device, sel_registerName("batteryState"));
+
+        if (level >= 0)
+          out += std::format(", battery {:.0f}%{}", level * 100.0f, state == 2 ? " (charging)" : state == 3 ? " (full)"
+                                                                                                            : "");
+      }
+
+      return out;
+    }
+  }
+#else
+  static std::string DeviceStatus() { return {}; }
+#endif
 
   void Renderer::ReadGpuTime(uint32_t slot)
   {
@@ -89,9 +141,13 @@ namespace sst::native
 
   void Renderer::MarkPass(uint32_t rt, uint32_t w, uint32_t h, uint8_t kind)
   {
+    // Every frame: the backend's per-encoder breakdown groups by it
+    static constexpr const char *kLabels[7] = {"game targets", "3D scene", "shadow map", "frame start", "present", "3D scene copies (FXAA)", "touch controls / fps counter"};
+    list_->PassLabel(kind, kind < 7 ? kLabels[kind] : "other");
+
     std::vector<PassMark> &marks = pass_marks_[frame_res_];
 
-    if (!pass_ts_ || marks.size() >= kPassMarks - 1)
+    if (!pass_ts_ || !pass_sample_frame_ || marks.size() >= kPassMarks - 1)
       return;
 
     list_->WriteTimestamp(*pass_ts_, frame_res_ * kPassMarks + uint32_t(marks.size()));
@@ -123,12 +179,12 @@ namespace sst::native
     return f;
   }
 
-  // At every frame end, a frame whose renderer work took longer than --sst_native_slow_frame_ms is logged with its own breakdown (the 10 s profile averages hide one-off frames like a match's first). Running totals can be reset by the periodic log; a total smaller than its snapshot counts from 0.
+  // At each frame end, a frame over --sst_native_slow_frame_ms is logged with its own breakdown (10 s averages hide one-offs). A total smaller than its snapshot (reset) counts from 0.
   void Renderer::CheckSlowFrame(uint64_t frame)
   {
     const FrameSnapshot now = TakeFrameSnapshot();
     const FrameSnapshot &was = frame_prev_;
-    const int32_t threshold = REXCVAR_GET(sst_native_slow_frame_ms);
+    const int32_t threshold = sst::cvars::native_slow_frame_ms.Get();
 
     auto d = [](auto a, auto b)
     { return a >= b ? a - b : a; };
@@ -159,7 +215,7 @@ namespace sst::native
         std::string top;
 
         for (uint32_t i = 0; i < 5 && phase[order[i]] >= 0.5; ++i)
-          top += fmt::format("{}{} {:.1f}", i ? ", " : "", kNames[order[i]], phase[order[i]]);
+          top += std::format("{}{} {:.1f}", i ? ", " : "", kNames[order[i]], phase[order[i]]);
 
         REXLOG_INFO("[sst-native] slow render frame {}: {:.1f} ms in the renderer ({}); {} draws; textures: {} created, {} uploads ({:.1f} MB, {:.1f} ms), {:.1f} MB hashed ({:.1f} ms); memexport: {} run, waited {} times ({:.1f} ms); pipelines: {} ready ({:.1f} ms)", frame, renderer, top,
                     d(now.draws, was.draws), d(now.tex_created, was.tex_created), d(now.tex_uploads, was.tex_uploads), double(d(now.tex_upload_bytes, was.tex_upload_bytes)) / (1 << 20), d(now.tex_upload_ms, was.tex_upload_ms), double(d(now.tex_hashed_bytes, was.tex_hashed_bytes)) / (1 << 20),
@@ -201,7 +257,7 @@ namespace sst::native
       }
 
       const double frame = p.frame_ms_sum / frames;
-      REXLOG_INFO("[sst-native] perf: {:.1f} fps, frame {:.2f} ms avg / {:.1f} max ({:.0f}% over 1/60 s, {:.0f}% over 1/30 s); GPU {:.2f} ms avg / {:.1f} max", 1000.0 / frame, frame, p.frame_ms_max, 100.0 * p.over_60 / frames, 100.0 * p.over_30 / frames, p.gpu_frames ? p.gpu_ms_sum / p.gpu_frames : 0.0, p.gpu_ms_max);
+      REXLOG_INFO("[sst-native] perf: {:.1f} fps, frame {:.2f} ms avg / {:.1f} max ({:.0f}% over 1/60 s, {:.0f}% over 1/30 s); GPU {:.2f} ms avg / {:.1f} max{}", 1000.0 / frame, frame, p.frame_ms_max, 100.0 * p.over_60 / frames, 100.0 * p.over_30 / frames, p.gpu_frames ? p.gpu_ms_sum / p.gpu_frames : 0.0, p.gpu_ms_max, DeviceStatus());
 
       if (pass_frames_ && !pass_costs_.empty())
       {
@@ -211,13 +267,13 @@ namespace sst::native
                   { return x.second.ms > y.second.ms; });
 
         std::string text;
-        static constexpr const char *kKinds[5] = {"", " 3D scene", " shadow map", " frame start", " present / UI blits"};
+        static constexpr const char *kKinds[7] = {"", " 3D scene", " shadow map", " frame start", " present copy", " 3D scene copies (FXAA)", " touch controls / fps counter"};
 
         for (size_t i = 0; i < v.size() && i < 10; ++i)
         {
           const uint64_t k = v[i].first;
           const uint32_t kind = uint32_t(k & 15), w = uint32_t((k >> 18) & 0x3FFF), h = uint32_t((k >> 4) & 0x3FFF);
-          text += fmt::format(" {}{:.2f} ms ({:.1f}/frame);", kind >= 3 ? std::string(kKinds[kind] + 1) + " " : fmt::format("{:08X} {}x{}{} ", uint32_t(k >> 32), w, h, kKinds[kind]), v[i].second.ms / double(pass_frames_), double(v[i].second.passes) / double(pass_frames_));
+          text += std::format(" {}{:.2f} ms ({:.1f}/frame);", kind >= 3 && kind <= 6 ? std::string(kKinds[kind] + 1) + " " : std::format("{:08X} {}x{}{} ", uint32_t(k >> 32), w, h, kKinds[kind]), v[i].second.ms / double(pass_frames_), double(v[i].second.passes) / double(pass_frames_));
         }
 
         REXLOG_INFO("[sst-native] perf: GPU by pass (per frame):{}", text);

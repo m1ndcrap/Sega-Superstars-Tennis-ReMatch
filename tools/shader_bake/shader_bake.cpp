@@ -169,7 +169,11 @@ int main(int argc, char **argv)
   HMODULE dxc = LoadLibraryExW(dxc_path.wstring().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   auto create = dxc ? reinterpret_cast<DxcCreateInstanceProc>(reinterpret_cast<void *>(GetProcAddress(dxc, "DxcCreateInstance"))) : nullptr;
 #else
+#if defined(__APPLE__)
+  const fs::path dxc_path = opt.dxc / "libdxcompiler.dylib";
+#else
   const fs::path dxc_path = opt.dxc / "libdxcompiler.so";
+#endif
   void *dxc = dlopen(dxc_path.string().c_str(), RTLD_NOW | RTLD_LOCAL);
   auto create = dxc ? reinterpret_cast<DxcCreateInstanceProc>(dlsym(dxc, "DxcCreateInstance")) : nullptr;
 

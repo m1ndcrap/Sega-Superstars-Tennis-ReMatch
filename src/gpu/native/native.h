@@ -4,18 +4,20 @@
 
 #include <cstdint>
 
-namespace rex
+namespace rex::kernel
 {
-  class Runtime;
+  class GuestAddressSpace;
 }
+
+struct PPCContext;
 
 namespace sst::native
 {
-  // Startup / shutdown (main thread, from the app's OnPostSetup / OnShutdown)
-  void Initialize(rex::Runtime *runtime);
+  // Startup / shutdown (UI thread, from the app's OnTitleLaunch / OnShutdown)
+  void Initialize(rex::kernel::GuestAddressSpace &memory);
   void Shutdown();
 
-  // True once Initialize found the sst plugin and the D3D12 device
+  // True once Initialize found the sst graphics driver's device
   bool Active();
 
   // Guest registers captured before a hooked call (r3.. are clobbered by it)
@@ -27,17 +29,20 @@ namespace sst::native
   };
 
   // hook entry points (game threads)
-  // Create{Vertex,Pixel}Shader: `container` is the guest address of the shader container (r3 before the call), `object` the returned shader object.
+  // Create{Vertex,Pixel}Shader: `container` is the guest shader container (r3 before the call), `object` the returned shader object.
   void OnCreateShader(const uint8_t *base, uint32_t container, uint32_t object);
 
   // DrawIndexedVertices(dev, prim, base_vertex, start_index, index_count)
   // DrawVertices(dev, prim, start_vertex, vertex_count)
   // DrawVerticesUP(dev, prim, vertex_count, data, stride)
   void OnDrawIndexed(const uint8_t *base, const HookArgs &a);
+  // DrawIndexedVertices with the guest context: true = dropped (a shadow caster left out, shadow_skip.h); with SkipDroppedD3D(), D3D's own draw is skipped too
+  bool OnDrawIndexedHook(const uint8_t *base, const HookArgs &a, const PPCContext &ctx);
+  bool SkipDroppedD3D();
   void OnDraw(const uint8_t *base, const HookArgs &a);
   void OnDrawUP(const uint8_t *base, const HookArgs &a);
 
-  // BeginVertices(dev, prim, vertex_count, stride) -> pointer the caller fills with vertex data, then EndVertices(dev). The game's immediate-mode helpers (trails, particles) call these directly instead of DrawVerticesUP; the draw is issued at EndVertices, when the data is complete. data: Begin's return
+  // BeginVertices(dev, prim, vertex_count, stride) returns a pointer the caller fills, then EndVertices(dev) issues the draw (the game's trails / particles use these instead of DrawVerticesUP). data: Begin's return
   void OnBeginVertices(const HookArgs &a, uint32_t data);
   void OnEndVertices(const uint8_t *base, const HookArgs &a);
 

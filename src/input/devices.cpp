@@ -1,47 +1,42 @@
-// Input devices: which kind of pad (or the keyboard) is in use (button prompts), which player each device plays as, and the keyboard's Esc (pause in a match, back in menus, QUIT on the main menu). The SDK's drivers are wrapped to watch every poll
+// SST input driver: merge pads, keyboard and touch by player slot; manage prompts and Esc.
 
 #include "input/controls.h"
 #include "input/input_internal.h"
 #include "input/lightbar.h"
+#include "input/touch_controls.h"
 
-#include <rex/cvar.h>
-#include <rex/input/input_driver.h>
-#include <rex/input/input_system.h>
-#include <rex/input/device_assignment.h>
-#include <rex/input/mnk/mnk_input_driver.h>
-#include <rex/input/nop/nop_input_driver.h>
-#include <rex/input/sdl/sdl_input_driver.h>
-#include <rex/input/state_merge.h>
-#if defined(_WIN32)
-#include <rex/input/xinput/xinput_input_driver.h>
-#endif
-#include <fmt/format.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/driver_context.h>
+#include <rex/driver_module.h>
+#include <rex/driver_registration.h>
+#include <rex/hid/input_driver.h>
+#include <rex/hid/input_system.h>
+#include <rex/logging/log_category.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <format>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-REXCVAR_DEFINE_STRING(sst_prompts, "auto", "SST", "Button prompts: auto (the device used last), xbox, playstation or keyboard");
-REXCVAR_DEFINE_STRING(sst_keyboard_player, "shared", "SST", "Keyboard's player: shared (1P, together with the first pad), separate (1P on its own, pads 2P-4P; also set in CONTROLS > KEY BINDINGS) or 1-4");
+SST_CVAR(std::string, prompts, "auto", "Button prompts: auto (the device used last), xbox, playstation or keyboard");
+SST_CVAR(std::string, keyboard_player, "shared", "Keyboard's player: shared (1P, together with the first pad), separate (1P on its own, pads 2P-4P; also set in CONTROLS > KEY BINDINGS) or 1-4");
+SST_CVAR(bool, keyboard, true, "The keyboard plays (SST's layout, CONTROLS > KEY BINDINGS)");
+SST_CVAR(std::string, pad_driver, "sdl3", "The SDK's pad driver the port reads: sdl3, or xinput (Windows: XInput pads only)", rex::kInitOnly);
 
 namespace sst::input
 {
   namespace
   {
-    using rex::X_RESULT;
-    using rex::X_STATUS;
-    using rex::input::DeviceId;
-    using rex::input::DeviceInfo;
-    using rex::input::X_INPUT_CAPABILITIES;
-    using rex::input::X_INPUT_KEYSTROKE;
-    using rex::input::X_INPUT_STATE;
-    using rex::input::X_INPUT_VIBRATION;
+    using rex::hid::PadState;
+
+    constexpr uint32_t kPlayers = 4;
 
     enum class Kind : uint8_t
     {
@@ -51,28 +46,33 @@ namespace sst::input
       kXbox
     };
 
+    // Keyboard / touch device keys (pads: driver << 48 | id)
+    constexpr uint64_t kKeyboardKey = ~0ull, kTouchKey = ~0ull - 1;
+
     std::mutex g_mutex;
-    std::unordered_map<uint64_t, Kind> g_kinds; // device -> kind (pads, while connected)
-    std::vector<uint64_t> g_pad_order;          // pads in the order they were first seen
+    std::unordered_map<uint64_t, Kind> g_kinds; // Connected device types
+    std::vector<uint64_t> g_pad_order;          // Pad connection order
     std::atomic<uint32_t> g_last_used{uint32_t(Kind::kNone)};
     std::atomic<uint32_t> g_generation{0};
     std::atomic<uint32_t> g_confirm_presses{0};
     std::atomic<uint32_t> g_y_presses{0};
-    std::atomic<uint64_t> g_last_confirm_device{0}; // the device of the last Start / A press
+    std::atomic<uint64_t> g_last_confirm_device{0}; // Last Start / A device
     std::atomic<int> g_primary_user{-1};
-    std::atomic<bool> g_title{false};        // the title screen is up (the game picks its 1P from the Start press)
-    std::atomic<uint64_t> g_title_device{0}; // the device that pressed Start there: it plays on slot 0 (the slot with the signed-in profile)
-
-    int SlotOfDevice(uint64_t id);
-    void PromoteDevice(uint64_t id); // the game's 1P: the player slot that pressed Start on the title screen (-1: not known yet, slot 0)
+    std::atomic<bool> g_title{false};        // Title screen active
+    std::atomic<uint64_t> g_title_device{0}; // Title screen Start device (profile slot 0)
     std::atomic<uint32_t> g_style{uint32_t(PromptStyle::kKeyboard)};
+    rex::IInterfaceFactory *g_factory = nullptr;
+    rex::hid::IInputSystem *g_input = nullptr;
 
-    // Esc
+    // Esc handling
     std::atomic<bool> g_in_match{false};
-    std::atomic<uint32_t> g_keyboard_player{0};
-    std::atomic<int64_t> g_main_menu_beat{0}; // steady clock ms of the main menu's last frame on its category list (0: none)
+    std::atomic<int64_t> g_main_menu_beat{0}; // Last category-list frame (steady clock ms; 0: none)
     std::atomic<bool> g_dialog_up{false};
-    std::atomic<int64_t> g_pause_beat{0}; // steady clock ms of the pause menu's last frame
+    std::atomic<int64_t> g_pause_beat{0};   // Last pause menu frame (steady clock ms)
+    std::atomic<int64_t> g_pause_native{0}; // Last pause native outside the wait loop (steady clock ms)
+    std::atomic<uint32_t> g_pause_native_id{0};
+    std::atomic<int64_t> g_pause_closing{0}; // CONTINUE closing animation start
+    constexpr int64_t kPauseFadeMs = 250;    // Pause animation grace period
     std::atomic<uint32_t> g_escape_presses{0};
 
     int64_t NowMs()
@@ -84,13 +84,13 @@ namespace sst::input
     {
       kBack,    // B: menus
       kPause,   // START: in a match
-      kMainMenu // no button; counted for the main menu's QUIT (native 0x53:17)
+      kMainMenu // Main menu QUIT, no button (native 0x53:17)
     };
 
     EscapeMode CurrentEscapeMode()
     {
       if (g_dialog_up.load())
-        return EscapeMode::kBack; // (the YES / NO box: B = NO)
+        return EscapeMode::kBack; // B = NO in confirmation dialogs
 
       if (const int64_t beat = g_main_menu_beat.load(); beat && NowMs() - beat < 250)
         return EscapeMode::kMainMenu;
@@ -98,39 +98,28 @@ namespace sst::input
       if (!g_in_match.load())
         return EscapeMode::kBack;
 
-      // In a match: Start pauses; in the pause menu, Esc is B (back to the match)
+      // Esc pauses a match or closes the pause menu
       if (const int64_t beat = g_pause_beat.load(); beat && NowMs() - beat < 250)
         return EscapeMode::kBack;
 
       return EscapeMode::kPause;
     }
 
-    // Esc state, shared by every keyboard poll (guarded by g_mutex)
-    bool g_esc_down = false;
-    EscapeMode g_esc_mode = EscapeMode::kBack; // decided when Esc goes down, kept while held
-
-    // True while Esc is held and this window has the focus
-    bool EscapeHeld(bool active)
+    Kind KindOf(const rex::hid::PadDevice &pad)
     {
-      return active && WindowFocused() && KeyDown(kVkEscape);
-    }
+      using rex::hid::PadType;
+      const PadType type = pad.info.type;
 
-    Kind KindOf(const DeviceInfo &info)
-    {
-      if (info.synthetic)
-        return info.name == "Keyboard and Mouse" ? Kind::kKeyboard : Kind::kNone;
+      if (type == PadType::kPS3 || type == PadType::kPS4 || type == PadType::kPS5 || pad.info.vendor == 0x054C || pad.identity.vendor == 0x054C)
+        return Kind::kPlayStation;
 
-      const std::string name = Lower(info.name), guid = Lower(info.guid);
+      const std::string name = Lower(pad.name);
 
       for (const char *k : {"dualsense", "dualshock", "playstation", "sony", "ps3", "ps4", "ps5"})
       {
         if (name.find(k) != std::string::npos)
           return Kind::kPlayStation;
       }
-
-      // SDL GUIDs carry the USB vendor (little-endian) at hex digits 8-11: 054C = Sony
-      if (guid.size() >= 12 && guid.compare(8, 4, "4c05") == 0)
-        return Kind::kPlayStation;
 
       return Kind::kXbox;
     }
@@ -141,11 +130,11 @@ namespace sst::input
                                                                                     : PromptStyle::kKeyboard;
     }
 
-    // Recomputes the style; called with g_mutex held
+    // Update prompt style with g_mutex held
     void Update()
     {
       PromptStyle style;
-      const std::string forced = Lower(REXCVAR_GET(sst_prompts));
+      const std::string forced = Lower(sst::cvars::prompts.Get());
 
       if (forced == "xbox")
       {
@@ -184,64 +173,525 @@ namespace sst::input
       }
     }
 
-    // Wraps one of the SDK's drivers: learns its devices' kinds and notices which one is used
-    class TrackingDriver final : public rex::input::InputDriver
+    // Keyboard pad using SDK key names and modifier chords (hid.keybind_*)
+    class KeyboardPad
     {
     public:
-      explicit TrackingDriver(std::unique_ptr<rex::input::InputDriver> inner) : InputDriver(nullptr, 0), inner_(std::move(inner))
+      PadState Read()
       {
-        // (InputSystem sets the focus / overlay callback on this wrapper; the inner driver asks through it)
-        inner_->set_is_active_callback([this]
-                                       { return is_active(); });
+        PadState pad;
+
+        if (!g_input || !WindowFocused())
+          return pad;
+
+        Refresh();
+        int lx = 0, ly = 0, rx = 0, ry = 0;
+
+        for (const Binding &b : bindings_)
+        {
+          if (!Down(b))
+            continue;
+
+          pad.buttons = uint16_t(pad.buttons | b.button);
+
+          switch (b.axis)
+          {
+          case kLeftTrigger:
+            pad.left_trigger = 255;
+            break;
+
+          case kRightTrigger:
+            pad.right_trigger = 255;
+            break;
+
+          case kLeftUp:
+            ++ly;
+            break;
+
+          case kLeftDown:
+            --ly;
+            break;
+
+          case kLeftLeft:
+            --lx;
+            break;
+
+          case kLeftRight:
+            ++lx;
+            break;
+
+          case kRightUp:
+            ++ry;
+            break;
+
+          case kRightDown:
+            --ry;
+            break;
+
+          case kRightLeft:
+            --rx;
+            break;
+
+          case kRightRight:
+            ++rx;
+            break;
+
+          default:
+            break;
+          }
+        }
+
+        auto axis = [](int v)
+        { return int16_t(v > 0 ? 32767 : v < 0 ? -32768
+                                               : 0); };
+        pad.thumb_lx = axis(lx);
+        pad.thumb_ly = axis(ly);
+        pad.thumb_rx = axis(rx);
+        pad.thumb_ry = axis(ry);
+        return pad;
       }
 
-      X_STATUS Setup() override { return inner_->Setup(); }
-
-      void EnumerateDevices(std::vector<DeviceInfo> &out) override
+    private:
+      enum Axis : uint8_t
       {
-        const size_t first = out.size();
-        inner_->EnumerateDevices(out);
-        std::lock_guard lock(g_mutex);
-        std::vector<uint64_t> now;
-        bool changed = false;
+        kNoAxis,
+        kLeftTrigger,
+        kRightTrigger,
+        kLeftUp,
+        kLeftDown,
+        kLeftLeft,
+        kLeftRight,
+        kRightUp,
+        kRightDown,
+        kRightLeft,
+        kRightRight,
+      };
 
-        for (size_t i = first; i < out.size(); ++i)
+      struct Chord
+      {
+        uint16_t key = 0;
+        bool shift = false, ctrl = false, alt = false;
+      };
+
+      struct Binding
+      {
+        const char *setting;
+        uint16_t button;
+        Axis axis;
+        std::string text;
+        std::vector<Chord> chords;
+      };
+
+      static bool Down(const Binding &b)
+      {
+        using rex::VirtualKey;
+
+        for (const Chord &c : b.chords)
         {
-          const uint64_t id = uint64_t(out[i].id);
-          const Kind kind = KindOf(out[i]);
-          now.push_back(id);
+          if (KeyDown(c.key) && (!c.shift || KeyDown(uint32_t(VirtualKey::kShift))) && (!c.ctrl || KeyDown(uint32_t(VirtualKey::kControl))) && (!c.alt || KeyDown(uint32_t(VirtualKey::kMenu))))
+            return true;
+        }
 
-          if (kind == Kind::kNone || kind == Kind::kKeyboard)
+        return false;
+      }
+
+      // Reparse changed bindings
+      void Refresh()
+      {
+        for (Binding &b : bindings_)
+        {
+          std::string text = sst::cvars::Text(b.setting);
+
+          if (text == b.text && !b.chords.empty())
+            continue;
+
+          b.text = std::move(text);
+          b.chords.clear();
+          size_t start = 0;
+
+          while (start <= b.text.size())
           {
-            kinds_[id] = kind;
+            const size_t comma = std::min(b.text.find(',', start), b.text.size());
+            std::string part = b.text.substr(start, comma - start);
+            start = comma + 1;
+            Chord c;
+
+            for (size_t plus; (plus = part.find('+')) != std::string::npos && plus + 1 < part.size();)
+            {
+              const std::string mod = Lower(part.substr(0, plus));
+              c.shift |= mod == "shift";
+              c.ctrl |= mod == "ctrl" || mod == "control";
+              c.alt |= mod == "alt";
+              part = part.substr(plus + 1);
+            }
+
+            c.key = part.empty() ? 0 : uint16_t(g_input->ParseVirtualKey(part));
+
+            if (c.key)
+              b.chords.push_back(c);
+          }
+        }
+      }
+
+      std::vector<Binding> bindings_ = {
+          {"keybind_a", rex::hid::kPadA, kNoAxis},
+          {"keybind_b", rex::hid::kPadB, kNoAxis},
+          {"keybind_x", rex::hid::kPadX, kNoAxis},
+          {"keybind_y", rex::hid::kPadY, kNoAxis},
+          {"keybind_left_shoulder", rex::hid::kPadLeftShoulder, kNoAxis},
+          {"keybind_right_shoulder", rex::hid::kPadRightShoulder, kNoAxis},
+          {"keybind_left_trigger", 0, kLeftTrigger},
+          {"keybind_right_trigger", 0, kRightTrigger},
+          {"keybind_lstick_press", rex::hid::kPadLeftThumb, kNoAxis},
+          {"keybind_rstick_press", rex::hid::kPadRightThumb, kNoAxis},
+          {"keybind_back", rex::hid::kPadBack, kNoAxis},
+          {"keybind_start", rex::hid::kPadStart, kNoAxis},
+          {"keybind_guide", rex::hid::kPadGuide, kNoAxis},
+          {"keybind_dpad_up", rex::hid::kPadDPadUp, kNoAxis},
+          {"keybind_dpad_down", rex::hid::kPadDPadDown, kNoAxis},
+          {"keybind_dpad_left", rex::hid::kPadDPadLeft, kNoAxis},
+          {"keybind_dpad_right", rex::hid::kPadDPadRight, kNoAxis},
+          {"keybind_lstick_up", 0, kLeftUp},
+          {"keybind_lstick_down", 0, kLeftDown},
+          {"keybind_lstick_left", 0, kLeftLeft},
+          {"keybind_lstick_right", 0, kLeftRight},
+          {"keybind_rstick_up", 0, kRightUp},
+          {"keybind_rstick_down", 0, kRightDown},
+          {"keybind_rstick_left", 0, kRightLeft},
+          {"keybind_rstick_right", 0, kRightRight},
+      };
+    };
+
+    bool IsNeutral(const PadState &p)
+    {
+      constexpr int kDead = 8000;
+      return !p.buttons && p.left_trigger < 30 && p.right_trigger < 30 && std::abs(p.thumb_lx) < kDead && std::abs(p.thumb_ly) < kDead && std::abs(p.thumb_rx) < kDead && std::abs(p.thumb_ry) < kDead;
+    }
+
+    // Merge buttons and take the strongest trigger / stick input
+    void Merge(PadState &into, const PadState &from)
+    {
+      auto far = [](int16_t a, int16_t b)
+      { return std::abs(int(b)) > std::abs(int(a)) ? b : a; };
+      into.buttons = uint16_t(into.buttons | from.buttons);
+      into.left_trigger = std::max(into.left_trigger, from.left_trigger);
+      into.right_trigger = std::max(into.right_trigger, from.right_trigger);
+      into.thumb_lx = far(into.thumb_lx, from.thumb_lx);
+      into.thumb_ly = far(into.thumb_ly, from.thumb_ly);
+      into.thumb_rx = far(into.thumb_rx, from.thumb_rx);
+      into.thumb_ry = far(into.thumb_ry, from.thumb_ry);
+    }
+
+    void PromoteDevice(uint64_t key);
+
+    // One virtual pad per player (id = slot + 1, XInput slot = slot)
+    class SstInputDriver final : public rex::hid::IInputDriver
+    {
+    public:
+      std::string_view GetName() const override { return "sst"; }
+
+      rex::Result<void> Initialize(rex::IDriverContext &context) override
+      {
+        // Load the SDK pad driver registered by App::OnModules
+        const std::string wanted = Lower(sst::cvars::pad_driver.Get());
+
+        if (g_factory)
+        {
+          for (rex::IDriverModule *module : g_factory->FindAll<rex::IDriverModule>())
+          {
+            for (const rex::DriverRegistration &r : module->GetDrivers())
+            {
+              if (r.type != rex::DriverType::kInput || r.name != wanted)
+                continue;
+
+              std::unique_ptr<rex::IDriver> driver = r.create();
+
+              if (auto started = driver->Initialize(context); !started)
+              {
+                REXLOG_WARN("[sst-input] the {} pad driver didn't start: {}", wanted, started.error().message);
+                continue;
+              }
+
+              inner_.emplace_back(static_cast<rex::hid::IInputDriver *>(driver.release()));
+            }
+          }
+        }
+
+        if (inner_.empty())
+          REXLOG_WARN("[sst-input] no pad driver ({}): keyboard{} only", wanted, touch::Supported() ? " and touch" : "");
+
+        touch_ = touch::Start();
+        std::lock_guard lock(g_mutex);
+        Update();
+        return rex::Ok();
+      }
+
+      void Shutdown() override
+      {
+        for (auto it = inner_.rbegin(); it != inner_.rend(); ++it)
+          (*it)->Shutdown();
+
+        inner_.clear();
+      }
+
+      uint64_t GetDeviceRevision() const override
+      {
+        // Track touch availability and keyboard setting changes
+        const bool touch = touch_ && touch::Active(), keyboard = sst::cvars::keyboard.Get();
+
+        if (touch != touch_active_.exchange(touch) || keyboard != keyboard_on_.exchange(keyboard))
+          ++revision_;
+
+        uint64_t revision = revision_.load();
+
+        for (const auto &driver : inner_)
+          revision += driver->GetDeviceRevision();
+
+        return revision;
+      }
+
+      void EnumerateDevices(std::vector<rex::hid::PadDevice> &out) override
+      {
+        std::lock_guard lock(mutex_);
+        sources_.clear();
+        std::vector<rex::hid::PadDevice> pads;
+
+        for (size_t d = 0; d < inner_.size(); ++d)
+        {
+          pads.clear();
+          inner_[d]->EnumerateDevices(pads);
+
+          for (rex::hid::PadDevice &pad : pads)
+          {
+            Source s;
+            s.driver = d;
+            s.key = uint64_t(d) << 48 ^ pad.id.value;
+            s.kind = KindOf(pad);
+            s.pad = std::move(pad);
+            sources_.push_back(std::move(s));
+          }
+        }
+
+        Track();
+
+        if (sst::cvars::keyboard.Get())
+          sources_.push_back({Source::kKeyboard, 0, kKeyboardKey, Kind::kKeyboard, {.name = "Keyboard"}});
+
+        if (touch_ && touch::Active())
+          sources_.push_back({Source::kTouch, 0, kTouchKey, Kind::kPlayStation, {.name = "Touch Controls (DualSense)"}});
+
+        AssignLocked();
+
+        for (uint32_t u = 0; u < kPlayers; ++u)
+        {
+          if (users_[u].empty())
+            continue;
+
+          rex::hid::PadDevice device;
+          device.id = {u + 1};
+          device.identity.xinput_slot = int32_t(u);
+          device.identity.serial = std::format("sst-player-{}", u + 1);
+
+          for (size_t i : users_[u])
+          {
+            const Source &s = sources_[i];
+            device.name += (device.name.empty() ? "" : " + ") + s.pad.name;
+
+            if (s.type == Source::kPad && device.info.type == rex::hid::PadType::kUnknown)
+              device.info = s.pad.info;
+          }
+
+          out.push_back(std::move(device));
+        }
+      }
+
+      rex::Result<PadState> GetDeviceState(rex::hid::PadDeviceID id) override
+      {
+        std::unique_lock lock(mutex_);
+        const uint32_t slot = uint32_t(id.value - 1);
+
+        if (slot >= kPlayers || users_[slot].empty())
+          return rex::Err<PadState>(rex::ErrorCategory::kNotFound, "the pad disconnected");
+
+        PadState merged;
+        bool any = false;
+        std::vector<uint64_t> promote;
+
+        for (size_t i : users_[slot])
+        {
+          const Source &s = sources_[i];
+          PadState state;
+
+          if (s.type == Source::kPad)
+          {
+            auto read = inner_[s.driver]->GetDeviceState(s.pad.id);
+
+            if (!read)
+              continue;
+
+            state = *read;
+          }
+          else if (s.type == Source::kKeyboard)
+          {
+            state = keyboard_.Read();
+          }
+          else if (!touch::ReadPad(state))
+          {
             continue;
           }
 
-          if (g_kinds.emplace(id, kind).second)
-          {
-            g_pad_order.push_back(id);
-            changed = true;
-            REXLOG_INFO("[sst-input] controller \"{}\": {} buttons", out[i].name, kind == Kind::kPlayStation ? "PlayStation" : "Xbox");
-          }
+          if (Watch(s, state))
+            promote.push_back(s.key);
 
-          kinds_[id] = kind;
+          if (!any)
+            merged = state;
+          else
+            Merge(merged, state);
+
+          any = true;
         }
 
-        // Pads that went away
-        for (auto it = kinds_.begin(); it != kinds_.end();)
+        lock.unlock();
+
+        for (uint64_t key : promote)
+          PromoteDevice(key);
+
+        if (!any)
+          return rex::Err<PadState>(rex::ErrorCategory::kNotFound, "the pad disconnected");
+
+        return merged;
+      }
+
+      rex::Result<rex::hid::PadCapabilities> GetDeviceCapabilities(rex::hid::PadDeviceID id) override
+      {
+        std::lock_guard lock(mutex_);
+        const uint32_t slot = uint32_t(id.value - 1);
+
+        if (slot >= kPlayers || users_[slot].empty())
+          return rex::Err<rex::hid::PadCapabilities>(rex::ErrorCategory::kNotFound, "the pad disconnected");
+
+        for (size_t i : users_[slot])
         {
-          if (std::find(now.begin(), now.end(), it->first) == now.end())
+          if (const Source &s = sources_[i]; s.type == Source::kPad)
+            if (auto caps = inner_[s.driver]->GetDeviceCapabilities(s.pad.id))
+              return caps;
+        }
+
+        // Keyboard and touch emulate full pads; touch supports phone vibration
+        rex::hid::PadCapabilities caps;
+        caps.supported = {0xFFFF, 255, 255, 32767, 32767, 32767, 32767};
+        caps.motors = {0xFFFF, 0xFFFF};
+        return caps;
+      }
+
+      rex::Result<void> SetDeviceVibration(rex::hid::PadDeviceID id, const rex::hid::PadVibration &vibration) override
+      {
+        std::lock_guard lock(mutex_);
+        const uint32_t slot = uint32_t(id.value - 1);
+
+        if (slot >= kPlayers)
+          return rex::Err(rex::ErrorCategory::kNotFound, "the pad disconnected");
+
+        for (size_t i : users_[slot])
+        {
+          const Source &s = sources_[i];
+
+          if (s.type == Source::kPad)
+            (void)inner_[s.driver]->SetDeviceVibration(s.pad.id, vibration);
+          else if (s.type == Source::kTouch)
+            touch::Vibrate(vibration.left_motor, vibration.right_motor);
+        }
+
+        return rex::Ok();
+      }
+
+      uint16_t TakeDevicePresses(rex::hid::PadDeviceID id) override
+      {
+        std::lock_guard lock(mutex_);
+        const uint32_t slot = uint32_t(id.value - 1);
+        uint16_t presses = 0;
+
+        if (slot < kPlayers)
+          for (size_t i : users_[slot])
           {
-            if (g_kinds.erase(it->first))
-            {
-              std::erase(g_pad_order, it->first);
-              changed = true;
+            if (const Source &s = sources_[i]; s.type == Source::kPad)
+              presses = uint16_t(presses | inner_[s.driver]->TakeDevicePresses(s.pad.id));
+          }
 
-              if (g_last_used.load() == uint32_t(it->second))
-                g_last_used = uint32_t(Kind::kNone);
-            }
+        return presses;
+      }
 
-            it = kinds_.erase(it);
+      // Refresh player assignments
+      void Reassign()
+      {
+        {
+          std::lock_guard lock(mutex_);
+          AssignLocked();
+        }
+
+        ++revision_;
+      }
+
+      // Device player slot (-1: none)
+      int UserOf(uint64_t key)
+      {
+        std::lock_guard lock(mutex_);
+
+        for (uint32_t u = 0; u < kPlayers; ++u)
+        {
+          for (size_t i : users_[u])
+          {
+            if (sources_[i].key == key)
+              return int(u);
+          }
+        }
+
+        return -1;
+      }
+
+    private:
+      struct Source
+      {
+        enum Type : uint8_t
+        {
+          kPad,
+          kKeyboard,
+          kTouch
+        } type = kPad;
+        size_t driver = 0; // Inner driver index for pads
+        uint64_t key = 0;
+        Kind kind = Kind::kNone;
+        rex::hid::PadDevice pad; // Driver-reported pad or virtual device name
+      };
+
+      // Track pad connections, order and prompts with mutex_ held
+      void Track()
+      {
+        std::lock_guard lock(g_mutex);
+        bool changed = false;
+
+        for (const Source &s : sources_)
+        {
+          if (g_kinds.emplace(s.key, s.kind).second)
+          {
+            g_pad_order.push_back(s.key);
+            changed = true;
+            REXLOG_INFO("[sst-input] controller \"{}\": {} buttons", s.pad.name, s.kind == Kind::kPlayStation ? "PlayStation" : "Xbox");
+          }
+        }
+
+        for (auto it = g_kinds.begin(); it != g_kinds.end();)
+        {
+          if (std::none_of(sources_.begin(), sources_.end(), [&](const Source &s)
+                           { return s.key == it->first; }))
+          {
+            std::erase(g_pad_order, it->first);
+            changed = true;
+
+            if (g_last_used.load() == uint32_t(it->second))
+              g_last_used = uint32_t(Kind::kNone);
+
+            it = g_kinds.erase(it);
           }
           else
           {
@@ -253,195 +703,58 @@ namespace sst::input
           Update();
       }
 
-      X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE *out_state) override
-      {
-        const X_RESULT r = inner_->GetDeviceState(id, out_state);
-
-        if (r == X_ERROR_SUCCESS && out_state)
-        {
-          Kind own = Kind::kNone;
-          bool promote = false;
-
-          {
-            std::lock_guard lock(g_mutex);
-
-            if (auto it = kinds_.find(uint64_t(id)); it != kinds_.end())
-              own = it->second;
-
-            // Esc (keyboard only): START in a match, nothing on the main menu's category list (the script asks to QUIT), B elsewhere
-            if (own == Kind::kKeyboard)
-            {
-              const bool down = EscapeHeld(is_active());
-
-              if (down && !g_esc_down)
-              {
-                g_esc_mode = CurrentEscapeMode();
-
-                if (g_esc_mode == EscapeMode::kMainMenu)
-                  g_escape_presses.fetch_add(1);
-
-                g_confirm_presses.fetch_add(1); // (skips the intro too)
-              }
-
-              g_esc_down = down;
-
-              if (down && g_esc_mode != EscapeMode::kMainMenu)
-                out_state->gamepad.buttons = uint16_t(uint16_t(out_state->gamepad.buttons) | (g_esc_mode == EscapeMode::kPause ? rex::input::X_INPUT_GAMEPAD_START : rex::input::X_INPUT_GAMEPAD_B));
-            }
-          }
-
-          // A device takes over the prompts when it starts being used (neutral -> pressed), not while it is held: two devices held at once (or a pad that rests off-centre) would otherwise trade the prompts every poll
-          const bool active = !rex::input::IsNeutral(out_state->gamepad);
-          const uint16_t buttons = uint16_t(out_state->gamepad.buttons);
-
-          {
-            std::lock_guard lock(g_mutex);
-            bool &was = active_[uint64_t(id)];
-            // Start / A presses (new presses only), for skipping the intro
-            uint16_t &held = buttons_[uint64_t(id)];
-
-            if (buttons & ~held & (rex::input::X_INPUT_GAMEPAD_START | rex::input::X_INPUT_GAMEPAD_A))
-            {
-              g_confirm_presses.fetch_add(1);
-              g_last_confirm_device = uint64_t(id);
-
-              // Title screen: Start / A from a device on another slot than the first. The game would make that slot its 1P, and only slot 0 has the (local) profile - any other is a guest ("Gamer Profile Warning", no saving). The device moves to slot 0 first; this press is held back, and the game sees it on slot 0 at the next poll
-              if (g_title.load() && SlotOfDevice(uint64_t(id)) > 0)
-              {
-                promote = true;
-                out_state->gamepad.buttons = uint16_t(uint16_t(out_state->gamepad.buttons) & ~(rex::input::X_INPUT_GAMEPAD_START | rex::input::X_INPUT_GAMEPAD_A));
-              }
-            }
-
-            if (buttons & ~held & rex::input::X_INPUT_GAMEPAD_Y)
-              g_y_presses.fetch_add(1);
-
-            held = buttons;
-
-            if (active && !was)
-            {
-              Kind kind = Kind::kNone;
-
-              if (auto it = kinds_.find(uint64_t(id)); it != kinds_.end())
-                kind = it->second;
-
-              if (kind != Kind::kNone && g_last_used.exchange(uint32_t(kind)) != uint32_t(kind))
-                Update();
-            }
-
-            was = active;
-          }
-
-          if (promote)
-            PromoteDevice(uint64_t(id));
-        }
-
-        return r;
-      }
-
-      X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags, X_INPUT_CAPABILITIES *out_caps) override { return inner_->GetDeviceCapabilities(id, flags, out_caps); }
-      X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION *vibration) override { return inner_->SetDeviceVibration(id, vibration); }
-      X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags, X_INPUT_KEYSTROKE *out_keystroke) override { return inner_->GetDeviceKeystroke(id, flags, out_keystroke); }
-      void OnWindowAvailable(rex::ui::Window *window) override { inner_->OnWindowAvailable(window); }
-
-    private:
-      std::unique_ptr<rex::input::InputDriver> inner_;
-      std::unordered_map<uint64_t, Kind> kinds_;       // this driver's devices (guarded by g_mutex)
-      std::unordered_map<uint64_t, bool> active_;      // last state per device: pressed (guarded by g_mutex)
-      std::unordered_map<uint64_t, uint16_t> buttons_; // last buttons per device (guarded by g_mutex)
-    };
-
-    // Players. SHARED (default): the keyboard plays as 1P together with the first pad (one player, either device), pad N is player N. SEPARATE (CONTROLS > KEY BINDINGS, for keyboard + pad multiplayer): the keyboard is 1P on its own, the pads are 2P-4P. --sst_keyboard_player=1-4 puts the keyboard on a fixed player (pads keep theirs)
-    class PlayerAssignment final : public rex::input::DeviceAssignment
-    {
-    public:
-      void OnDevicesChanged(const std::vector<DeviceInfo> &devices) override
-      {
-        std::lock_guard lock(mutex_);
-        devices_ = devices;
-        Assign();
-      }
-
-      void DevicesForUser(uint32_t user_index, std::vector<DeviceId> &out) const override
-      {
-        std::lock_guard lock(mutex_);
-        out.clear();
-
-        if (user_index < rex::input::kMaxGuestUsers)
-          out = users_[user_index];
-      }
-
-      // The keyboard setting changed
-      void Reassign()
-      {
-        std::lock_guard lock(mutex_);
-        Assign();
-      }
-
-    private:
-      void Assign()
+      // Assign with mutex_ held: shared = keyboard / touch and first pad on 1P; separate = keyboard on 1P, pads on 2P-4P; 1-4 fixes keyboard slot.
+      void AssignLocked()
       {
         for (auto &u : users_)
           u.clear();
 
-        const std::string mode = Lower(REXCVAR_GET(sst_keyboard_player));
+        const std::string mode = Lower(sst::cvars::keyboard_player.Get());
         const bool separate = mode == "separate";
         const int fixed = mode.size() == 1 && mode[0] >= '1' && mode[0] <= '4' ? mode[0] - '1' : -1;
         std::vector<LightbarPad> pads;
 
-        for (const DeviceInfo &d : devices_)
+        for (size_t i = 0; i < sources_.size(); ++i)
         {
-          if (!d.synthetic)
+          const Source &s = sources_[i];
+
+          if (s.type == Source::kPad)
           {
-            const uint32_t user = std::min<uint32_t>(d.ordinal + (separate ? 1 : 0), rex::input::kMaxGuestUsers - 1);
-            users_[user].push_back(d.id);
-            pads.push_back({d.guid, user, user});
+            // Connection order
+            const auto at = std::find(g_pad_order.begin(), g_pad_order.end(), s.key);
+            const uint32_t ordinal = uint32_t(at - g_pad_order.begin());
+            const uint32_t user = std::min<uint32_t>(ordinal + (separate ? 1 : 0), kPlayers - 1);
+            users_[user].push_back(i);
+            pads.push_back({s.pad.identity.vendor ? s.pad.identity.vendor : s.pad.info.vendor, s.pad.identity.product ? s.pad.identity.product : s.pad.info.product, user, user});
             continue;
           }
 
-          if (d.name != "Keyboard and Mouse")
-          {
-            users_[0].push_back(d.id); // the NOP stand-in
-            continue;
-          }
-
-          const uint32_t user = fixed >= 0 ? uint32_t(fixed) : 0;
-          users_[user].push_back(d.id);
-          g_keyboard_player = user;
+          users_[s.type == Source::kKeyboard && fixed >= 0 ? uint32_t(fixed) : 0].push_back(i);
         }
 
-        // The device that started the game from the title screen plays on slot 0 (the slot with the profile); whatever was there takes its slot
+        // Swap the title screen Start device into profile slot 0
         if (const uint64_t title = g_title_device.load())
-          for (uint32_t u = 1; u < rex::input::kMaxGuestUsers; ++u)
+          for (uint32_t u = 1; u < kPlayers; ++u)
           {
-            if (std::find(users_[u].begin(), users_[u].end(), DeviceId(title)) != users_[u].end())
-            {
-              std::swap(users_[0], users_[u]);
+            if (std::none_of(users_[u].begin(), users_[u].end(), [&](size_t i)
+                             { return sources_[i].key == title; }))
+              continue;
 
-              for (LightbarPad &p : pads)
-              {
-                p.slot = p.slot == u ? 0 : p.slot == 0 ? u
-                                                       : p.slot;
-              }
+            std::swap(users_[0], users_[u]);
 
-              if (g_keyboard_player == u)
-                g_keyboard_player = 0;
-              else if (g_keyboard_player == 0)
-                g_keyboard_player = u;
+            for (LightbarPad &p : pads)
+              p.slot = p.slot == u ? 0 : p.slot == 0 ? u
+                                                     : p.slot;
 
-              break;
-            }
+            break;
           }
 
         std::string desc;
 
-        for (uint32_t u = 0; u < rex::input::kMaxGuestUsers; ++u)
+        for (uint32_t u = 0; u < kPlayers; ++u)
         {
-          for (const DeviceInfo &d : devices_)
-          {
-            if (std::find(users_[u].begin(), users_[u].end(), d.id) != users_[u].end() && d.name != "None")
-              desc += fmt::format("{}{}P {}", desc.empty() ? "" : ", ", u + 1, d.name);
-          }
+          for (size_t i : users_[u])
+            desc += std::format("{}{}P {}", desc.empty() ? "" : ", ", u + 1, sources_[i].pad.name);
         }
 
         if (desc != last_)
@@ -450,17 +763,20 @@ namespace sst::input
           REXLOG_INFO("[sst-input] players: {}", desc.empty() ? "none" : desc);
         }
 
-        // Lightbars show the game's player numbers: the slot that started the game (title screen) is 1P, the other slots with a device follow in order
+        // Lightbars: starting player is 1P, remaining occupied slots follow
         std::vector<uint32_t> order;
         const int primary = g_primary_user.load();
+        auto used = [&](uint32_t u, bool pads_only)
+        { return std::any_of(users_[u].begin(), users_[u].end(), [&](size_t i)
+                             { return !pads_only || sources_[i].type == Source::kPad; }); };
 
-        // (Before the title screen is left nobody has started the game: pads count from 1P among themselves)
-        if (primary >= 0 && primary < int(rex::input::kMaxGuestUsers) && UsedLocked(uint32_t(primary)))
+        // Before game start, number physical pads only
+        if (primary >= 0 && primary < int(kPlayers) && used(uint32_t(primary), false))
           order.push_back(uint32_t(primary));
 
-        for (uint32_t u = 0; u < rex::input::kMaxGuestUsers; ++u)
+        for (uint32_t u = 0; u < kPlayers; ++u)
         {
-          if (UsedLocked(u, primary < 0) && std::find(order.begin(), order.end(), u) == order.end())
+          if (used(u, primary < 0) && std::find(order.begin(), order.end(), u) == order.end())
             order.push_back(u);
         }
 
@@ -470,31 +786,79 @@ namespace sst::input
         SetLightbars(pads);
       }
 
-      bool UsedLocked(uint32_t u, bool pads_only = false) const
+      // Track Esc, new button presses, prompts and title-device promotion with mutex_ held
+      bool Watch(const Source &s, PadState &state)
       {
-        for (DeviceId id : users_[u])
+        std::lock_guard lock(g_mutex);
+        bool promote = false;
+
+        // Keyboard Esc: START in match, QUIT on main category list, B elsewhere
+        if (s.type == Source::kKeyboard)
         {
-          for (const DeviceInfo &d : devices_)
+          const bool down = WindowFocused() && KeyDown(kVkEscape);
+
+          if (down && !esc_down_)
           {
-            if (d.id == id && d.name != "None" && !(pads_only && d.synthetic))
-              return true;
+            esc_mode_ = CurrentEscapeMode();
+
+            if (esc_mode_ == EscapeMode::kMainMenu)
+              g_escape_presses.fetch_add(1);
+
+            g_confirm_presses.fetch_add(1); // Also skip intro
+          }
+
+          esc_down_ = down;
+
+          if (down && esc_mode_ != EscapeMode::kMainMenu)
+            state.buttons = uint16_t(state.buttons | (esc_mode_ == EscapeMode::kPause ? rex::hid::kPadStart : rex::hid::kPadB));
+        }
+
+        // Switch prompts only on neutral-to-active transitions to avoid flickering
+        const bool active = !IsNeutral(state);
+        const uint16_t buttons = state.buttons;
+        bool &was = active_[s.key];
+        uint16_t &held = buttons_[s.key];
+
+        // New Start / A presses skip the intro
+        if (buttons & ~held & (rex::hid::kPadStart | rex::hid::kPadA))
+        {
+          g_confirm_presses.fetch_add(1);
+          g_last_confirm_device = s.key;
+
+          // Promote the title device to slot 0 before forwarding Start / A to preserve profile saves
+          if (g_title.load() && SlotOf(s.key) > 0)
+          {
+            promote = true;
+            state.buttons = uint16_t(state.buttons & ~(rex::hid::kPadStart | rex::hid::kPadA));
           }
         }
 
-        return false;
+        if (buttons & ~held & rex::hid::kPadY)
+          g_y_presses.fetch_add(1);
+
+        held = buttons;
+
+        if (active && !was)
+        {
+          if (s.kind != Kind::kNone && g_last_used.exchange(uint32_t(s.kind)) != uint32_t(s.kind))
+            Update();
+
+          if (s.type == Source::kPad)
+            touch::PadUsed();
+        }
+
+        was = active;
+        return promote;
       }
 
-    public:
-      // The player slot a device plays on (-1: none)
-      int UserOf(uint64_t id) const
+      // Called with mutex_ held
+      int SlotOf(uint64_t key) const
       {
-        std::lock_guard lock(mutex_);
-
-        for (uint32_t u = 0; u < rex::input::kMaxGuestUsers; ++u)
+        for (uint32_t u = 0; u < kPlayers; ++u)
         {
-          for (DeviceId d : users_[u])
+          for (size_t i : users_[u])
           {
-            if (uint64_t(d) == id)
+            if (sources_[i].key == key)
               return int(u);
           }
         }
@@ -502,40 +866,106 @@ namespace sst::input
         return -1;
       }
 
-    private:
-      mutable std::mutex mutex_;
-      std::vector<DeviceInfo> devices_;
-      std::vector<DeviceId> users_[rex::input::kMaxGuestUsers];
+      std::vector<std::unique_ptr<rex::hid::IInputDriver>> inner_;
+      bool touch_ = false;
+      mutable std::atomic<uint64_t> revision_{1};
+      mutable std::atomic<bool> touch_active_{false}, keyboard_on_{true};
+      std::mutex mutex_;
+      std::vector<Source> sources_;
+      std::array<std::vector<size_t>, kPlayers> users_;
       std::string last_;
+      KeyboardPad keyboard_;
+
+      // Per-device activity, buttons and Esc state (guarded by g_mutex)
+      std::unordered_map<uint64_t, bool> active_;
+      std::unordered_map<uint64_t, uint16_t> buttons_;
+      bool esc_down_ = false;
+      EscapeMode esc_mode_ = EscapeMode::kBack; // Keep the mode chosen at keydown while held
     };
 
-    PlayerAssignment *g_assignment = nullptr;
+    SstInputDriver *g_driver = nullptr;
 
-    int SlotOfDevice(uint64_t id)
+    void PromoteDevice(uint64_t key)
     {
-      return g_assignment ? g_assignment->UserOf(id) : -1;
-    }
-
-    void PromoteDevice(uint64_t id)
-    {
-      if (g_title_device.exchange(id) == id || !g_assignment)
+      if (g_title_device.exchange(key) == key || !g_driver)
         return;
 
       REXLOG_INFO("[sst-input] title screen: the device that pressed Start moves to player slot 1 (the profile's)");
-      g_assignment->Reassign();
+      g_driver->Reassign();
     }
 
-    void Add(rex::input::InputSystem &system, std::unique_ptr<rex::input::InputDriver> driver)
+    std::unique_ptr<rex::IDriver> CreateDriver()
     {
-      if (driver->Setup() == X_STATUS_SUCCESS)
-        system.AddDriver(std::make_unique<TrackingDriver>(std::move(driver)));
+      auto driver = std::make_unique<SstInputDriver>();
+      g_driver = driver.get();
+      return driver;
     }
+
+    constexpr std::array<rex::DriverRegistration, 1> kDrivers = {rex::DriverRegistration{rex::DriverType::kInput, "sst", {}, &CreateDriver}};
+
+    class SstInputModule final : public rex::IModule, public rex::IDriverModule
+    {
+    public:
+      REX_MODULE_SERVES(::rex::IDriverModule)
+
+      std::string_view GetName() const override { return "sst-input"; }
+      std::span<const rex::InterfaceType> GetRequiredInterfaces() const override { return {}; }
+      rex::Result<void> Connect(rex::IInterfaceFactory &) override { return {}; }
+
+      void Disconnect() override
+      {
+        g_input = nullptr;
+        g_factory = nullptr;
+      }
+
+      // Resolve input system and pad drivers after all modules connect
+      rex::Result<void> Init() override
+      {
+        g_factory = rex::detail::GetAppInterfaceFactory();
+        g_input = g_factory ? g_factory->Get<rex::hid::IInputSystem>() : nullptr;
+        return {};
+      }
+
+      void Shutdown() override {}
+      rex::IInterface *QueryInterface(std::string_view name, uint32_t version) override { return rex::FindModuleInterface<rex::IDriverModule>(*this, name, version); }
+      std::span<const rex::DriverRegistration> GetDrivers() const override { return kDrivers; }
+    };
+  }
+
+  rex::IModule &DriverModule()
+  {
+    static SstInputModule module;
+    return module;
+  }
+
+  rex::hid::IInputSystem *InputSystem()
+  {
+    return g_input;
+  }
+
+  bool PhysicalPadConnected()
+  {
+    std::lock_guard lock(g_mutex);
+    return !g_kinds.empty();
   }
 
   void ReassignPlayers()
   {
-    if (g_assignment)
-      g_assignment->Reassign();
+    if (g_driver)
+      g_driver->Reassign();
+  }
+
+  void MarkGameStarted()
+  {
+    const int user = g_driver ? g_driver->UserOf(g_last_confirm_device.load()) : -1;
+
+    if (user >= 0 && g_primary_user.exchange(user) != user)
+    {
+      REXLOG_INFO("[sst-input] the game was started from player slot {}: it is 1P", user + 1);
+
+      if (g_driver)
+        g_driver->Reassign();
+    }
   }
 
   bool InMatch()
@@ -543,54 +973,9 @@ namespace sst::input
     return g_in_match.load();
   }
 
-  void MarkGameStarted()
-  {
-    const int user = g_assignment ? g_assignment->UserOf(g_last_confirm_device.load()) : -1;
-
-    if (user >= 0 && g_primary_user.exchange(user) != user)
-    {
-      REXLOG_INFO("[sst-input] the game was started from player slot {}: it is 1P", user + 1);
-
-      if (g_assignment)
-        g_assignment->Reassign();
-    }
-  }
-
   uint32_t YPresses()
   {
     return g_y_presses.load(std::memory_order_relaxed);
-  }
-
-  // Same drivers and order as rex::input::CreateDefaultInputSystem
-  std::unique_ptr<rex::system::IInputSystem> CreateInputSystem(bool tool_mode)
-  {
-    auto system = std::make_unique<rex::input::InputSystem>(nullptr);
-
-    if (!tool_mode)
-    {
-      const std::string backend = rex::cvar::Query<std::string>("input_backend");
-
-#if defined(_WIN32)
-      if (backend == "xinput")
-        Add(*system, std::make_unique<rex::input::xinput::XinputInputDriver>(nullptr, 0));
-#endif
-      if (backend == "sdl")
-        Add(*system, std::make_unique<rex::input::sdl::SDLInputDriver>(nullptr, 0));
-
-      Add(*system, std::make_unique<rex::input::mnk::MnkInputDriver>(nullptr, 0));
-    }
-
-    system->AddDriver(std::make_unique<rex::input::nop::NopInputDriver>(nullptr, tool_mode ? 0 : 1));
-    auto assignment = std::make_unique<PlayerAssignment>();
-    g_assignment = assignment.get();
-    system->SetDeviceAssignment(std::move(assignment));
-
-    {
-      std::lock_guard lock(g_mutex);
-      Update();
-    }
-
-    return system;
   }
 
   PromptStyle CurrentPromptStyle()
@@ -617,6 +1002,69 @@ namespace sst::input
   void SetTitleScreen(bool up)
   {
     g_title = up;
+  }
+
+  bool TitleScreenUp()
+  {
+    return g_title.load();
+  }
+
+  bool PauseMenuUp()
+  {
+    const int64_t now = NowMs();
+    const int64_t beat = g_pause_beat.load();
+
+    if (!g_in_match.load())
+      return false;
+
+    // Restore controls when CONTINUE starts closing the menu
+    if (const int64_t closing = g_pause_closing.load(); closing && closing >= beat && now - closing < 3000)
+      return false;
+
+    if (beat && now - beat < 250)
+      return true;
+
+    // Track pause opening / closing natives, excluding wait-loop calls
+    const int64_t native = g_pause_native.load();
+    return native && now - native < kPauseFadeMs;
+  }
+
+  void PauseMenuClosing()
+  {
+    g_pause_closing = NowMs();
+  }
+
+  void PauseMenuNative(uint32_t id)
+  {
+    // Ignore pausemenu_match wait loop (018d0: 10:200, 15:68, 10:241)
+    if (id == 0xAC8 || id == 0xF44 || id == 0xAF1)
+      return;
+
+    g_pause_native = NowMs();
+    g_pause_native_id = id;
+
+    if (id == 0x402) // Opening native (4:2, 01938): reset closing state
+      g_pause_closing = 0;
+  }
+
+  int64_t PauseMenuLastNativeMs()
+  {
+    return g_pause_native.load();
+  }
+
+  uint32_t PauseMenuLastNativeId()
+  {
+    return g_pause_native_id.load();
+  }
+
+  int64_t PauseMenuLastMs()
+  {
+    const int64_t native = g_pause_native.load(), beat = g_pause_beat.load(), closing = g_pause_closing.load();
+
+    if (closing && closing >= beat && native - closing < 3000)
+      return closing;
+
+    return std::max(beat, native ? native + kPauseFadeMs : 0);
   }
 
   void PauseMenuFrame()

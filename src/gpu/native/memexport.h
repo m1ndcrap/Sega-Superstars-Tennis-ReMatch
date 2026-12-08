@@ -19,7 +19,7 @@ namespace sst::native
     const uint32_t *loop_constants = nullptr;  // 32 dwords, may be null (= all zero)
     const uint32_t *fetch_constants = nullptr; // 96 slots x 2 dwords (vertex fetch layout)
 
-    // Optional: vertex fetch slot whose data is this host buffer (8-in-32 endian) instead of guest physical memory - DrawVerticesUP / immediate-mode data, which may live in virtual memory
+    // Optional: vertex fetch slot whose data is this host buffer (8-in-32 endian) instead of guest physical memory (DrawVerticesUP data)
     const uint8_t *override_data = nullptr;
     uint32_t override_size = 0;
     uint32_t override_slot = 96;
@@ -40,7 +40,7 @@ namespace sst::native
     uint32_t last_count = 0;       // element count of the last stream
   };
 
-  // A memory-export run handed to the background thread (MemexportRunner::Submit): everything the shader reads is copied in, so the render thread can go on recording draws while it runs.
+  // A memory-export run for the background thread (MemexportRunner::Submit): everything the shader reads is copied in, so the render thread keeps recording
   struct MemexportJob
   {
     std::vector<uint32_t> ucode;
@@ -48,10 +48,19 @@ namespace sst::native
     uint32_t bools[8] = {}, loops[32] = {}, fetch[192] = {};
     std::vector<uint32_t> indices;
 
-    // Cache: with `use_cache`, the job hashes everything the shader reads (microcode, the constants it uses, indices, fetch constants and input buffers) and skips the run when that and the output range [hash_begin, +hash_size) still match the previous run's hashes (`previous_*`).
+    // Cache: with `use_cache`, the run is skipped when the hashes of what it reads and the output range [hash_begin, +hash_size) match `previous_*`. Small inputs are hashed first; if they differ, buffers aren't hashed (0 = unknown)
     bool use_cache = false, has_previous = false;
-    uint64_t previous_input_hash = 0, previous_output_hash = 0;
+    uint64_t previous_small_hash = 0, previous_input_hash = 0, previous_output_hash = 0;
+    uint64_t small_hash = 0;
     uint32_t hash_begin = 0, hash_size = 0;
+
+    // GPU check (memexport_gpu.h): with `verify`, Execute keeps copies of the inputs and of [verify_begin, +verify_size) before and after the run. verify_slots: per fetch slot, its offset in verify_input (~0 none), physical begin and size
+    bool verify = false;
+    uint32_t verify_begin = 0, verify_size = 0;
+    std::vector<uint8_t> verify_input, verify_before, verify_after;
+    uint32_t verify_slots[96][3] = {};
+    bool verify_ready = false; // the copies were made
+    bool verify_inputs = true; // false: only the output after the run (the GPU ran on its own copies: --sst_gpu_memexport=frame)
 
     // Results, valid once the job's ticket has finished.
     bool ok = false, skipped = false;
@@ -63,19 +72,18 @@ namespace sst::native
   class MemexportRunner
   {
   public:
-    // physical_membase: host address of guest physical memory (512 MB)
-    // worker_threads: extra threads for large draws (0 = run on the caller only)
+    // physical_membase: host address of guest physical memory (512 MB); worker_threads: extra threads for large draws (0 = caller only)
     MemexportRunner(uint8_t *physical_membase, uint32_t worker_threads);
     ~MemexportRunner();
     uint32_t worker_threads() const;
 
-    // ucode: host-endian microcode (control flow first), `dwords` long. Runs the shader once per entry of `vertex_indices` (r0.x = index), writing all memory exports. Returns false if nothing could be run
+    // ucode: host-endian microcode (control flow first), `dwords` long. Runs once per `vertex_indices` entry (r0.x = index), writing all memory exports. False if nothing ran
     bool Run(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, MemexportStats *stats, bool force_per_vertex = false);
 
-    // Debug: runs an ordinary vertex shader on the CPU and returns each vertex's position export (clip space xyzw, 4 floats per vertex; NaN if the shader didn't export one). Memory exports, if any, are still written.
+    // Debug: runs an ordinary vertex shader on the CPU and returns each vertex's clip-space position (4 floats; NaN if not exported). Memory exports are still written
     bool RunPositions(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, float *positions, MemexportStats *stats);
 
-    // For vertex shaders whose fetches don't use the plain vertex index (e.g. particle quads fetching one record per 4 vertices): runs the shader on the CPU and returns, per full vfetch instruction address, the element index each vertex fetched (-1 if that fetch didn't run for it).
+    // For shaders whose fetches don't use the plain vertex index (particle quads): per vfetch address, the element index each vertex fetched (-1 if not run)
     bool RunFetchIndices(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, std::unordered_map<uint32_t, std::vector<int32_t>> *records);
 
     // Runs a job on the calling thread (cache check, run, output hash).

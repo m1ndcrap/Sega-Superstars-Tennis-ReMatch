@@ -1,44 +1,76 @@
-// A CPU interpreter for Xenos vertex shaders. It runs the game's memory-export shaders (which write vertex data (morphs & particles) to memory instead of drawing) and, for debugging, ordinary vertex shaders. memexport.h schedules the runs...
-// Derived from Xenia's ShaderInterpreter and memexport translators (copyright 2022 Ben Vanik, all rights reserved, released under the BSD license (ReXGlue SDK adaptation by Tom Clay, 2026)).
+// A CPU interpreter for Xenos vertex shaders: runs the game's memory-export shaders (morphs, particles) and, for debugging, ordinary vertex shaders; memexport.h schedules the runs.
+// Derived from Xenia's ShaderInterpreter and memexport translators (copyright 2022 Ben Vanik, BSD license; ReXGlue SDK adaptation by Tom Clay, 2026).
 
 #pragma once
 
 #include "gpu/native/memexport.h"
 
-#include <rex/graphics/format/ucode.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/ucode.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <vector>
 
 namespace sst::native::cpu_shader
 {
-  namespace ucode = rex::graphics::ucode;
-  namespace xenos = rex::graphics::xenos;
+  namespace ucode = rex::xenos::ucode;
+  namespace xenos = rex::xenos;
 
   constexpr uint32_t kTempCount = xenos::kMaxShaderTempRegisters; // 64
   constexpr uint32_t kMaxCfSteps = 4096;                          // control flow instructions per invocation
   constexpr uint32_t kGuestPhysicalSize = 0x20000000u;
 
-  // The interpreter runs a vertex shader for up to kLanes vertices at once ("lanes"): every instruction is decoded once and applied to all lanes. Control flow is shared by the lanes, which is exact when it doesn't depend on per-vertex state (the predicate, or a0-relative constants). Shaders that do are run with one lane per batch (see NeedsPerVertexFlow)
+  // Runs up to kLanes vertices at once, each instruction decoded once for all lanes; shaders whose control flow depends on per-vertex state run one lane per batch (NeedsPerVertexFlow)
   constexpr uint32_t kLanes = 128;
 
   // CF instruction `cf` of the microcode (false if outside it)
   bool ReadCf(const uint32_t *ucode, uint32_t dwords, uint32_t cf, ucode::ControlFlowInstruction *ci);
 
-  // Whether the shader's control flow depends on per-vertex state (the predicate), which the lanes can't share; also the number of temp registers it can touch (all with relative addressing)
+  // Whether the control flow depends on per-vertex state (the predicate), and the number of temp registers the shader can touch
   bool NeedsPerVertexFlow(const uint32_t *ucode, uint32_t dwords, uint32_t *temp_count);
 
   class Interpreter
   {
   public:
-    Interpreter(const uint32_t *ucode, uint32_t dwords, const VsConstants &c, uint8_t *membase, MemexportStats *stats, uint32_t temp_count) : ucode_(ucode), dwords_(dwords), c_(c), membase_(membase), stats_(stats), temps_(size_t(kTempCount) * 4 * kLanes), clear_floats_(size_t(temp_count) * 4 * kLanes)
+    // The 128 KB of temp registers are per thread, made once (a fresh zeroed vector per run was costly); only registers the shader can touch are cleared per batch
+    Interpreter(const uint32_t *ucode, uint32_t dwords, const VsConstants &c, uint8_t *membase, MemexportStats *stats, uint32_t temp_count) : ucode_(ucode), dwords_(dwords), c_(c), membase_(membase), stats_(stats), clear_floats_(size_t(std::min(temp_count, kTempCount)) * 4 * kLanes)
     {
-      //.........
+      thread_local std::vector<float> shared(size_t(kTempCount) * 4 * kLanes);
+      thread_local bool shared_busy = false;
+      thread_local size_t shared_dirty = 0; // (floats from the start that may be non-zero: registers past this shader's are zero, as before)
+
+      if (!shared_busy)
+      {
+        shared_busy = true;
+        busy_ = &shared_busy;
+        temps_ = shared.data();
+
+        if (shared_dirty > clear_floats_)
+          std::memset(temps_ + clear_floats_, 0, (shared_dirty - clear_floats_) * sizeof(float));
+
+        shared_dirty = clear_floats_;
+      }
+      else
+      {
+        own_.assign(size_t(kTempCount) * 4 * kLanes, 0.0f);
+        temps_ = own_.data();
+      }
     }
 
-    // Runs `lanes` (<= kLanes) vertices sharing control flow. positions: if set, receives the position export (xyzw) of each lane.
+    ~Interpreter()
+    {
+      if (busy_)
+        *busy_ = false;
+    }
+
+    Interpreter(const Interpreter &) = delete;
+    Interpreter &operator=(const Interpreter &) = delete;
+
+    // Runs 'lanes' (<= kLanes) vertices sharing control flow. positions: if set, receives each lane's position export (xyzw).
     void Run(const uint32_t *vertex_indices, uint32_t lanes, float *positions = nullptr)
     {
       lanes_ = lanes;
@@ -48,7 +80,16 @@ namespace sst::native::cpu_shader
         for (uint32_t i = 0; i < 4 * lanes; ++i)
           positions[i] = std::nanf("");
 
-      std::fill(temps_.begin(), temps_.begin() + clear_floats_, 0.0f);
+      // The lanes this batch uses: one-lane batches would otherwise clear all 128 per vertex
+      if (lanes == kLanes)
+      {
+        std::memset(temps_, 0, clear_floats_ * sizeof(float));
+      }
+      else
+      {
+        for (size_t row = 0; row < clear_floats_; row += kLanes)
+          std::memset(temps_ + row, 0, lanes * sizeof(float));
+      }
 
       for (uint32_t l = 0; l < lanes; ++l)
         T(0, 0)
@@ -118,14 +159,16 @@ namespace sst::native::cpu_shader
     float *positions_ = nullptr;
 
   public:
-    // Fetch-index capture: per full vfetch instruction address, the element index each vertex fetched (lane l of the current batch -> base + l).
+    // Fetch-index capture: per full vfetch instruction address, the element index each vertex fetched.
     std::unordered_map<uint32_t, std::vector<int32_t>> *fetch_records_ = nullptr;
     uint32_t fetch_lane_base_ = 0;
 
   private:
-    std::vector<float> temps_; // [reg][component][lane]
-    size_t clear_floats_;      // zeroed per batch: the registers the shader uses
-    float ps_[kLanes];         // previous scalar
+    float *temps_ = nullptr; // [reg][component][lane] (the thread's, or own_)
+    std::vector<float> own_;
+    bool *busy_ = nullptr;
+    size_t clear_floats_; // zeroed per batch: the registers the shader uses
+    float ps_[kLanes];    // previous scalar
     int32_t a0_[kLanes];
     bool pred_[kLanes]; // lane 0 steers control flow (one lane if it matters)
     uint32_t vfetch_address_[kLanes];

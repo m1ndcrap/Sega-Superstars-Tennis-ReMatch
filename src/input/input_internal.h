@@ -7,6 +7,11 @@
 #include <cstdint>
 #include <string>
 
+namespace rex::hid
+{
+  class IInputSystem;
+}
+
 namespace sst::input
 {
   constexpr uint32_t kVkEscape = 0x1B; // VK_ESCAPE
@@ -25,4 +30,10 @@ namespace sst::input
 
   // devices.cpp: the players' devices again (the keyboard's player setting changed)
   void ReassignPlayers();
+
+  // devices.cpp: a controller is connected (not the touch controls)
+  bool PhysicalPadConnected();
+
+  // devices.cpp: the SDK's input system (key state, key names); nullptr before the drivers start
+  rex::hid::IInputSystem *InputSystem();
 }

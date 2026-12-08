@@ -1,5 +1,4 @@
-// The VS screen (the "loadingscreen" script: the match's players before it loads) and character select (the "charselect" script, same 3D scene) at ultrawide: their characters and player labels spread across the screen as at 16:9, instead of staying in the middle 16:9 area (cvar sst_vs_spread).
-// The labels are moved in the scene files (hud::Spread, loading.dat / charselect.dat); the characters and the VS screen's per-player loading rings here, through the scripts' natives.
+// The VS screen ("loadingscreen") and character select ("charselect", same 3D scene) at ultrawide: characters and labels spread as at 16:9 (sst_vs_spread). Labels move in the scene files (hud::Spread), characters and loading rings here via the scripts' natives.
 
 #pragma once
 

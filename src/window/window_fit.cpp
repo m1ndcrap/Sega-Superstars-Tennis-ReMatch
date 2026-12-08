@@ -2,9 +2,10 @@
 
 #include "window/window_fit.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ui/window.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
+#include <rex/platform/native_window.h>
+#include <rex/ui/ui_system.h>
 
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -24,12 +26,20 @@
 #include <commctrl.h>
 #else
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_video.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #endif
 
-REXCVAR_DEFINE_BOOL(sst_window_resolution, true, "SST", "Windowed: the internal resolution follows the window's size (RESOLUTION on the VIDEO page sets the window's size). false: RESOLUTION is the internal resolution, as in fullscreen");
-REXCVAR_DEFINE_BOOL(sst_window_lock_aspect, true, "SST", "Windowed: resizing the window keeps it at the chosen aspect ratio (else any shape, the picture letterboxed)");
+SST_CVAR(bool, window_resolution, true, "Windowed: the internal resolution follows the window's size (RESOLUTION on the VIDEO page sets the window's size). false: RESOLUTION is the internal resolution, as in fullscreen");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+SST_CVAR(int32_t, ios_home_indicator, 2, "iOS: the home indicator. 2 dim (stays faint through taps; edge swipes deferred - the first swipe up wakes it, a second leaves), 1 hidden until the screen is touched (iOS shows it again on every touch), 0 shown");
+#endif
+SST_CVAR(bool, window_lock_aspect, true, "Windowed: resizing the window keeps it at the chosen aspect ratio (else any shape, the picture letterboxed)");
 
 namespace sst::window
 {
@@ -110,7 +120,11 @@ namespace sst::window
     }
 
 #if defined(_WIN32)
-    HWND Hwnd(rex::ui::Window &window) { return static_cast<HWND>(window.GetNativeWindowHandle()); }
+    HWND Hwnd(rex::ui::IUISystem &ui)
+    {
+      auto native = ui.GetNativeWindow();
+      return native && native->type == rex::NativeWindow::Type::kWin32 ? static_cast<HWND>(native->window) : nullptr;
+    }
 
     // The frame around the client area
     RECT Frame(HWND hwnd)
@@ -187,7 +201,7 @@ namespace sst::window
       {
         const LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
 
-        if (!REXCVAR_GET(sst_window_lock_aspect) || g_fullscreen)
+        if (!sst::cvars::window_lock_aspect.Get() || g_fullscreen)
           return result;
 
         LockAspect(hwnd, wp, *reinterpret_cast<RECT *>(lp));
@@ -337,6 +351,14 @@ namespace sst::window
 
       if (!attached)
         attached = SDL_AddEventWatch(OnEvent, nullptr);
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      // (iOS, sst_ios_home_indicator: 2 defers the edges' system swipes - a first swipe only wakes the indicator / shows the tab - and keeps the indicator dim. SDL's window isn't flagged fullscreen, so it wouldn't by default. A SDL_IOS_HIDE_HOME_INDICATOR environment value outranks it)
+      static bool hinted = false;
+
+      if (!hinted)
+        hinted = SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, std::to_string(std::clamp(sst::cvars::ios_home_indicator.Get(), 0, 2)).c_str());
+#endif
     }
 
     void ReadClientSize(SDL_Window *w)
@@ -379,17 +401,21 @@ namespace sst::window
 #endif
   }
 
-  void Apply(rex::ui::Window &window, const Request &request)
+  void Apply(rex::ui::IUISystem &ui, const Request &in)
   {
+    Request request = in;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    request.fullscreen = true; // iOS: the app always fills the screen (a "window" would only bring back the status bar)
+#endif
     const float aspect = std::clamp(request.aspect, 0.5f, 8.0f);
     g_aspect = aspect;
     g_fullscreen = request.fullscreen;
 
-    if (window.IsFullscreen() != request.fullscreen)
-      window.SetFullscreen(request.fullscreen);
+    if (ui.GetSettings().fullscreen.Get() != request.fullscreen)
+      (void)ui.GetSettings().fullscreen.Set(request.fullscreen);
 
 #if defined(_WIN32)
-    HWND hwnd = Hwnd(window);
+    HWND hwnd = Hwnd(ui);
 
     if (!hwnd)
       return;
@@ -422,7 +448,7 @@ namespace sst::window
     ReadClientSize(hwnd);
 #else
     SDL_SetWindowResizable(win, true);
-    const float lock = REXCVAR_GET(sst_window_lock_aspect) ? aspect : 0.0f;
+    const float lock = sst::cvars::window_lock_aspect.Get() ? aspect : 0.0f;
     SDL_SetWindowAspectRatio(win, lock, lock);
 
     if (resize)
@@ -438,13 +464,13 @@ namespace sst::window
       g_sized_aspect = aspect;
 
       if (sized)
-        REXLOG_INFO("[sst-window] windowed {}x{} ({:.3f}:1, RESOLUTION {}p{}); resizable{}, internal resolution {}", w, h, aspect, request.lines, h < request.lines ? ", shrunk to fit the screen" : "", REXCVAR_GET(sst_window_lock_aspect) ? " at this aspect ratio" : "", REXCVAR_GET(sst_window_resolution) ? "follows the window" : "from RESOLUTION");
+        REXLOG_INFO("[sst-window] windowed {}x{} ({:.3f}:1, RESOLUTION {}p{}); resizable{}, internal resolution {}", w, h, aspect, request.lines, h < request.lines ? ", shrunk to fit the screen" : "", sst::cvars::window_lock_aspect.Get() ? " at this aspect ratio" : "", sst::cvars::window_resolution.Get() ? "follows the window" : "from RESOLUTION");
     }
   }
 
   int RenderLines()
   {
-    if (!REXCVAR_GET(sst_window_resolution) || g_fullscreen)
+    if (!sst::cvars::window_resolution.Get() || g_fullscreen)
       return 0;
 
     const int pending = g_pending;

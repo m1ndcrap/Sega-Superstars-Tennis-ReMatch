@@ -4,21 +4,24 @@
 #include "gpu/native/guest_watch.h"
 #include "gpu/native/texture_formats.h"
 #include "gpu/native/texture_rows.h"
+#include "gpu/native/texture_bc_decode.h"
 #include "gpu/native/guest_memory.h"
+#include "gpu/native/app_memory.h"
+#include "gpu/native/write_watch.h"
 
 #include <atomic>
 #include <mutex>
 
 #include "gpu/native/prompts.h"
 
-#include <rex/cvar.h>
-#include <rex/graphics/pipeline/texture/info.h>
-#include <rex/graphics/pipeline/texture/util.h>
-#include <rex/graphics/xenos.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/xenos/texture.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
+#include <rex/logging/log_category.h>
 
 #include <xxhash.h>
-#include <fmt/format.h>
+#include <format>
 
 #include <algorithm>
 #include <cfloat>
@@ -26,10 +29,22 @@
 #include <cmath>
 #include <cstring>
 
-REXCVAR_DEFINE_BOOL(sst_native_textures, true, "SST", "Native renderer: emulate textures (false = white placeholders)");
-REXCVAR_DEFINE_INT32(sst_native_anisotropy, -1, "SST", "Native renderer: anisotropic filtering. -1 = as the game asks, 0 = off, 2 / 4 / 8 / 16 = force that level on mipmapped linear textures");
-REXCVAR_DEFINE_INT32(sst_native_texture_budget_mb, 1536, "SST", "Native renderer: video memory for textures before unused ones are freed");
-REXCVAR_DEFINE_BOOL(sst_native_texture_srgb, false, "SST", "Native renderer: sample gamma textures as sRGB (linearised). Off until render targets are emulated with gamma, which re-encodes the result");
+SST_CVAR(bool, native_texture_watch, true, "Native renderer: textures whose guest pages the write watch saw unwritten are not hashed again (re-checked every 60 frames); false: hashed as before (CPU load)");
+SST_CVAR(bool, native_textures, true, "Native renderer: emulate textures (false = white placeholders)");
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+#define SST_ANISO_CAP_DEFAULT 4 // (phones: the court seen at a grazing angle fills most of the 3D scene, and each anisotropic tap there costs)
+#else
+#define SST_ANISO_CAP_DEFAULT 16
+#endif
+SST_CVAR(int32_t, native_anisotropy_max, SST_ANISO_CAP_DEFAULT, "Native renderer: the most anisotropic filtering the game's own requests get (1 = none; phones default to 4, others 16)");
+SST_CVAR(int32_t, native_anisotropy, -1, "Native renderer: anisotropic filtering. -1 = as the game asks, 0 = off, 2 / 4 / 8 / 16 = force that level on mipmapped linear textures");
+SST_CVAR(int32_t, native_texture_budget_mb, 1536, "Native renderer: video memory for textures before unused ones are freed");
+SST_CVAR(bool, native_texture_srgb, false, "Native renderer: sample gamma textures as sRGB (linearised). Off until render targets are emulated with gamma, which re-encodes the result");
+
+SST_CVAR(bool, native_bc1_16bit, true, "Native renderer: on GPUs without BC formats (iPhone), DXT1 textures are kept in 16 bits a texel (5:6:5, or 5:5:5:1 with transparency) instead of 32 - half the memory and bandwidth (read at start)");
 
 namespace sst::native
 {
@@ -50,10 +65,10 @@ namespace sst::native
     return membase_;
   }
 
-  namespace xenos = rex::graphics::xenos;
-  namespace texture_util = rex::graphics::texture_util;
+  namespace xenos = rex::xenos;
+  namespace texture_util = rex::xenos;
   using namespace texture_format;
-  using rex::graphics::FormatInfo;
+  using rex::xenos::FormatInfo;
 
   namespace
   {
@@ -71,7 +86,74 @@ namespace sst::native
     sampler_first_ = sampler_first;
     sampler_next_ = sampler_first;
     sampler_end_ = sampler_first + sampler_count;
+
+    bc1_16bit_ = sst::cvars::native_bc1_16bit.Get() && device.SupportsSampling(DXGI_FORMAT_B5G5R5A1_UNORM) && device.SupportsSampling(DXGI_FORMAT_B5G6R5_UNORM);
+
+    // BC formats the GPU can't sample are decoded on the CPU (iPhone GPUs through MoltenVK have none)
+    static const DXGI_FORMAT kBc[] = {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM};
+    decode_mask_ = 0;
+
+    for (uint32_t i = 0; i < 5; ++i)
+    {
+      if (!device.SupportsSampling(kBc[i]))
+        decode_mask_ |= 1u << i;
+    }
+
+    if (decode_mask_)
+      REXLOG_WARN("[sst-native] this GPU can't sample {}{}{}{}{}: those textures are decoded on the CPU (RGBA8{})", decode_mask_ & 1 ? "BC1 " : "", decode_mask_ & 2 ? "BC2 " : "", decode_mask_ & 4 ? "BC3 " : "", decode_mask_ & 8 ? "BC4 " : "", decode_mask_ & 16 ? "BC5 " : "", bc1_16bit_ && (decode_mask_ & 1) ? "; BC1 in 16 bits: 5:6:5, or 5:5:5:1 with transparency" : "");
+
     return true;
+  }
+
+  texture_format::HostFormat TextureCache::Host(uint32_t guest_format) const
+  {
+    HostFormat hf = GetHostFormat(guest_format);
+
+    if (!hf.block || !decode_mask_)
+      return hf;
+
+    int kind = -1;
+
+    switch (hf.unorm)
+    {
+    case DXGI_FORMAT_BC1_UNORM:
+      kind = 0;
+      break;
+    case DXGI_FORMAT_BC2_UNORM:
+      kind = 1;
+      break;
+    case DXGI_FORMAT_BC3_UNORM:
+      kind = 2;
+      break;
+    case DXGI_FORMAT_BC4_UNORM:
+      kind = 3;
+      break;
+    case DXGI_FORMAT_BC5_UNORM:
+      kind = 4;
+      break;
+    default:
+      break;
+    }
+
+    if (kind < 0 || !(decode_mask_ & (1u << kind)))
+      return hf;
+
+    // Still sized in whole 4x4 blocks (Create), stored as texels; host_bpb is a 4x4 texel block, so the row copier (texture_rows.h) stays out of it
+    const uint32_t channels = bc_decode::Channels(bc_decode::Kind(kind));
+    hf.unorm = channels == 4 ? DXGI_FORMAT_R8G8B8A8_UNORM : channels == 2 ? DXGI_FORMAT_R8G8_UNORM
+                                                                          : DXGI_FORMAT_R8_UNORM;
+    hf.snorm = DXGI_FORMAT_UNKNOWN;
+    hf.host_bpb = uint8_t(16 * channels);
+    hf.decode = uint8_t(kind + 1);
+
+    // BC1 (DXT1) at 16 bits a texel instead of 32 (halves its memory): 5:6:5 holds its endpoints and blends; a texture using transparent texels gets 5:5:5:1 (Create picks from the data)
+    if (kind == 0 && bc1_16bit_)
+    {
+      hf.unorm = DXGI_FORMAT_B5G5R5A1_UNORM;
+      hf.host_bpb = 32;
+    }
+
+    return hf;
   }
 
   void TextureCache::Shutdown()
@@ -105,15 +187,58 @@ namespace sst::native
       }
     }
 
-    const uint64_t budget = uint64_t(std::max(REXCVAR_GET(sst_native_texture_budget_mb), 64)) << 20;
-
-    if (total_bytes_ > budget)
+    if (total_bytes_ > Budget())
       Evict();
+
+#if defined(SST_APP_MEMORY_LIMITED)
+    // Textures not drawn for 10 s go, whatever the budget (otherwise the last courts' textures stay until Metal refuses a heap)
+    if ((frame & 63) == 0 && total_bytes_ > (96ull << 20))
+      EvictUnused(600);
+#endif
+  }
+
+  void TextureCache::EvictUnused(uint64_t frames)
+  {
+    for (auto it = textures_.begin(); it != textures_.end();)
+    {
+      if (it->second->used_frame + frames >= frame_)
+      {
+        ++it;
+        continue;
+      }
+
+      Deferred d;
+      d.fence = frame_fence_;
+      d.resource = std::move(it->second->resource);
+
+      for (const auto &[view, slot] : it->second->views)
+        d.slots.push_back(slot);
+
+      total_bytes_ -= std::min(total_bytes_, it->second->bytes);
+      deferred_.push_back(std::move(d));
+      it = textures_.erase(it);
+      ++stats_.evicted;
+    }
+  }
+
+  uint64_t TextureCache::Budget() const
+  {
+    uint64_t budget = uint64_t(std::max(sst::cvars::native_texture_budget_mb.Get(), 64)) << 20;
+
+#if defined(SST_APP_MEMORY_LIMITED)
+    budget = std::min(budget, kLimitedTextureBudget);
+
+    // Close to the app's limit: down to what's in use (textures not drawn in the last 4 frames go)
+    if (AppMemoryHeadroom() < kLowHeadroom || MemoryShortRecently() || (device_ && device_->GpuMemoryUsed() > kGpuMemoryHigh))
+      budget = std::min(budget, std::max<uint64_t>(total_bytes_ / 2, 64ull << 20));
+#endif
+
+    return budget;
   }
 
   void TextureCache::Evict()
   {
-    const uint64_t budget = uint64_t(std::max(REXCVAR_GET(sst_native_texture_budget_mb), 64)) << 20;
+    const uint64_t budget = Budget();
     const uint64_t target = budget - budget / 5;
     std::vector<std::pair<uint64_t, uint64_t>> candidates; // (used frame, key hash)
 
@@ -161,9 +286,42 @@ namespace sst::native
     return kNone;
   }
 
+  // Does this BC1 texture use transparent texels (3-colour block, c0 <= c1, index 3)? Scans up to 4 MB of guest blocks in place (tiling only moves blocks); unknown -> true
+  bool TextureCache::Bc1Transparent(const Key &k) const
+  {
+    const auto dim = xenos::DataDimension(k.dimension);
+    const texture_util::GuestTextureLayout layout = texture_util::GetGuestTextureLayout(dim, k.pitch, k.width, k.height, k.depth_or_array, k.tiled != 0, xenos::TextureFormat(k.format), k.packed != 0, k.base_page != 0, k.mip_max);
+    const uint64_t begin = k.base_page ? uint64_t(k.base_page) << 12 : uint64_t(k.mip_page) << 12;
+    const uint64_t size = k.base_page ? layout.base.level_data_extent_bytes : layout.mips_total_extent_bytes;
+
+    if (!begin || !size || size > (4u << 20) || begin + size > kGuestPhysicalSize)
+      return true;
+
+    const uint8_t *p = membase_ + begin;
+
+    for (uint64_t off = 0; off + 8 <= size; off += 8)
+    {
+      uint8_t b[8];
+      std::memcpy(b, p + off, 8);
+      texture_format::SwapEndian(b, 8, k.endian);
+      const uint16_t c0 = uint16_t(b[0] | (b[1] << 8)), c1 = uint16_t(b[2] | (b[3] << 8));
+
+      if (c0 > c1)
+        continue;
+
+      const uint32_t bits = uint32_t(b[4]) | (uint32_t(b[5]) << 8) | (uint32_t(b[6]) << 16) | (uint32_t(b[7]) << 24);
+
+      // (any 2-bit index equal to 3: both bits of a pair set)
+      if (bits & (bits >> 1) & 0x55555555u)
+        return true;
+    }
+
+    return false;
+  }
+
   TextureCache::Texture *TextureCache::Create(const Key &k, uint64_t hash)
   {
-    const HostFormat hf = GetHostFormat(k.format);
+    const HostFormat hf = Host(k.format);
     DXGI_FORMAT format = k.signed_mode == 1 ? hf.snorm : hf.unorm;
 
     if (k.signed_mode == 2)
@@ -171,6 +329,10 @@ namespace sst::native
 
     const auto dim = xenos::DataDimension(k.dimension);
     const bool is3d = dim == xenos::DataDimension::k3D;
+
+    if (format == DXGI_FORMAT_B5G5R5A1_UNORM && hf.decode == 1 && !Bc1Transparent(k))
+      format = DXGI_FORMAT_B5G6R5_UNORM;
+
     auto t = std::make_unique<Texture>();
     t->key = k;
     t->dxgi_format = uint32_t(format);
@@ -202,13 +364,13 @@ namespace sst::native
     }
 
     {
-      t->resource->SetName(fmt::format("sst texture {:08X} {}x{} {}", k.base_page << 12, k.width, k.height, FormatName(k.format)));
+      t->resource->SetName(std::format("sst texture {:08X} {}x{} {}", k.base_page << 12, k.width, k.height, FormatName(k.format)));
     }
 
     t->bytes = device_->TextureBytes(desc);
     total_bytes_ += t->bytes;
 
-    const texture_util::TextureGuestLayout layout = texture_util::GetGuestTextureLayout(dim, k.pitch, k.width, k.height, k.depth_or_array, k.tiled != 0, xenos::TextureFormat(k.format), k.packed != 0, k.base_page != 0, k.mip_max);
+    const texture_util::GuestTextureLayout layout = texture_util::GetGuestTextureLayout(dim, k.pitch, k.width, k.height, k.depth_or_array, k.tiled != 0, xenos::TextureFormat(k.format), k.packed != 0, k.base_page != 0, k.mip_max);
     t->base_size = k.base_page ? layout.base.level_data_extent_bytes : 0;
     t->mip_size = k.mip_page ? layout.mips_total_extent_bytes : 0;
 
@@ -217,14 +379,15 @@ namespace sst::native
 
     ++stats_.created;
 
+    // The first 48
     if (stats_.logged < 48)
     {
       ++stats_.logged;
       REXLOG_INFO("[sst-native] texture #{}: {}x{}{} {} {} {}, mips {}-{}{}, base {:08X} ({} bytes), mips {:08X} ({} bytes), endian {}{} -> DXGI {}", stats_.created, k.width, k.height,
-                  dim == xenos::DataDimension::k3D ? fmt::format("x{}", k.depth_or_array) : dim == xenos::DataDimension::kCube ? std::string(" cube")
-                                                                                        : k.depth_or_array > 1                 ? fmt::format(" [{}]", k.depth_or_array)
+                  dim == xenos::DataDimension::k3D ? std::format("x{}", k.depth_or_array) : dim == xenos::DataDimension::kCube ? std::string(" cube")
+                                                                                        : k.depth_or_array > 1                 ? std::format(" [{}]", k.depth_or_array)
                                                                                                                                : std::string(),
-                  FormatName(k.format), k.tiled ? "tiled" : "linear", fmt::format("pitch {}", k.pitch << 5), k.mip_min, k.mip_max, k.packed ? " (packed tail)" : "", k.base_page << 12, t->base_size, k.mip_page << 12, t->mip_size, k.endian,
+                  FormatName(k.format), k.tiled ? "tiled" : "linear", std::format("pitch {}", k.pitch << 5), k.mip_min, k.mip_max, k.packed ? " (packed tail)" : "", k.base_page << 12, t->base_size, k.mip_page << 12, t->mip_size, k.endian,
                   k.signed_mode == 1 ? ", signed" : k.signed_mode == 2 ? ", sRGB"
                                                                        : "",
                   uint32_t(format));
@@ -235,9 +398,36 @@ namespace sst::native
     return raw;
   }
 
+  bool TextureCache::WatchUsable(const Texture &t) const
+  {
+    return !watch_off_ && !t.no_watch && sst::cvars::native_texture_watch.Get() && write_watch::Enabled() && t.key.base_page && t.base_size;
+  }
+
+  uint32_t TextureCache::WatchStamp(const Texture &t) const
+  {
+    uint32_t stamp = write_watch::Stamp(t.key.base_page << 12, t.base_size);
+
+    if (t.key.mip_page && t.mip_size)
+      stamp += write_watch::Stamp(t.key.mip_page << 12, t.mip_size) * 3;
+
+    return stamp;
+  }
+
+  void TextureCache::WatchArm(const Texture &t) const
+  {
+    write_watch::Arm(t.key.base_page << 12, t.base_size);
+
+    if (t.key.mip_page && t.mip_size)
+      write_watch::Arm(t.key.mip_page << 12, t.mip_size);
+  }
+
   uint64_t TextureCache::HashGuest(const Texture &t) const
   {
-    XXH3_state_t *st = XXH3_createState();
+    // (one hashing state, reused: creating one per check allocated)
+    if (!hash_state_)
+      hash_state_ = XXH3_createState();
+
+    XXH3_state_t *st = static_cast<XXH3_state_t *>(hash_state_);
     XXH3_64bits_reset(st);
 
     auto add = [&](uint32_t page, uint32_t size)
@@ -253,21 +443,19 @@ namespace sst::native
 
     add(t.key.base_page, t.base_size);
     add(t.key.mip_page, t.mip_size);
-    const uint64_t h = XXH3_64bits_digest(st);
-    XXH3_freeState(st);
-    return h;
+    return XXH3_64bits_digest(st);
   }
 
   bool TextureCache::Upload(gfx::CommandList &list, const AllocateFn &allocate, Texture &t)
   {
     const Key &k = t.key;
-    const HostFormat hf = GetHostFormat(k.format);
+    const HostFormat hf = Host(k.format);
     const FormatInfo *fi = FormatInfo::Get(k.format);
 
     if (!fi || hf.load == Load::kNone)
       return false;
 
-    const uint32_t bw = fi->block_width, bh = fi->block_height, bpb = fi->bytes_per_block();
+    const uint32_t bw = fi->block_width, bh = fi->block_height, bpb = fi->GetBytesPerBlock();
 
     if (!bpb || bpb > 16)
       return false;
@@ -276,7 +464,7 @@ namespace sst::native
     const auto dim = xenos::DataDimension(k.dimension);
     const bool is3d = dim == xenos::DataDimension::k3D;
     const auto format = xenos::TextureFormat(k.format);
-    const texture_util::TextureGuestLayout layout = texture_util::GetGuestTextureLayout(dim, k.pitch, k.width, k.height, k.depth_or_array, k.tiled != 0, format, k.packed != 0, k.base_page != 0, k.mip_max);
+    const texture_util::GuestTextureLayout layout = texture_util::GetGuestTextureLayout(dim, k.pitch, k.width, k.height, k.depth_or_array, k.tiled != 0, format, k.packed != 0, k.base_page != 0, k.mip_max);
 
     const D3D12_RESOURCE_DESC &desc = t.resource->desc;
     const uint32_t subresources = t.levels * t.array_size;
@@ -318,7 +506,7 @@ namespace sst::native
         continue;
 
       const uint32_t stored = std::min(level, layout.packed_level);
-      const texture_util::TextureGuestLayout::Level &lay = is_base ? layout.base : layout.mips[stored];
+      const texture_util::GuestTextureLayout::Level &lay = is_base ? layout.base : layout.mips[stored];
       const uint32_t level_addr = is_base ? (k.base_page << 12) : (k.mip_page << 12) + layout.mip_offsets_bytes[stored];
 
       // This frame's copy of the data (volatile textures), else guest memory
@@ -345,7 +533,85 @@ namespace sst::native
         const uint32_t sub = level + slice * t.levels;
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &f = fp[sub];
         const uint32_t host_cols = uint32_t(row_bytes[sub] / hf.host_bpb);
-        const uint32_t slice_addr = level_addr + slice * lay.array_slice_stride_bytes;
+        const uint32_t slice_addr = level_addr + slice * lay.array_layer_stride_bytes;
+
+        // BC blocks the GPU can't sample: each guest block becomes 4x4 texels across 4 host rows
+        if (hf.decode)
+        {
+          const auto kind = bc_decode::Kind(hf.decode - 1);
+          const uint32_t ch = bc_decode::Channels(kind);
+          // (BC1 kept in 16 bits: 5:6:5 or 5:5:5:1, the texture's own format)
+          const int pack16 = t.dxgi_format == DXGI_FORMAT_B5G6R5_UNORM ? 1 : t.dxgi_format == DXGI_FORMAT_B5G5R5A1_UNORM ? 2
+                                                                                                                         : 0;
+          const uint32_t out_bytes = pack16 ? 2 : ch;
+          uint8_t packed[32];
+          const uint32_t tex_w = f.Footprint.Width, tex_h = f.Footprint.Height;
+          const uint32_t bcols = (tex_w + 3) / 4, brows = (tex_h + 3) / 4;
+          uint8_t texels[64];
+
+          for (uint32_t z = 0; z < f.Footprint.Depth; ++z)
+          {
+            for (uint32_t by = 0; by < brows; ++by)
+            {
+              for (uint32_t bx = 0; bx < bcols; ++bx)
+              {
+                bool have = bx < gbx && by < gby && z < gd;
+                uint64_t addr = 0;
+
+                if (have)
+                {
+                  const int32_t gx = int32_t(ox + bx), gy = int32_t(oy + by), gz = int32_t(oz + z);
+                  const uint64_t offset = k.tiled ? uint64_t(int64_t(is3d ? texture_util::GetTiledOffset3D(gx, gy, gz, pitch_blocks, lay.z_layer_stride_block_rows, bpb_log2) : texture_util::GetTiledOffset2D(gx, gy, pitch_blocks, bpb_log2))) : (uint64_t(gz) * lay.z_layer_stride_block_rows + uint64_t(gy)) * lay.row_pitch_bytes + uint64_t(gx) * bpb;
+                  addr = uint64_t(slice_addr) + offset;
+                  have = addr + bpb <= kGuestPhysicalSize;
+                }
+
+                if (have)
+                {
+                  std::memcpy(block, (src_mem != membase_ && addr >= region_begin && addr + bpb <= region_end ? src_mem : membase_) + addr, bpb);
+                  SwapEndian(block, bpb, k.endian);
+
+                  if (prompt_page >= 0 && is_base && slice == 0 && z == 0)
+                    prompts::Block(prompt_page, bx, by, block);
+
+                  bc_decode::Decode(kind, block, texels);
+                }
+                else
+                {
+                  std::memset(texels, 0, sizeof(texels));
+                }
+
+                const uint32_t cols = std::min(4u, tex_w - bx * 4);
+                const uint8_t *src_texels = texels;
+
+                if (pack16)
+                {
+                  const auto q = [](uint32_t v, uint32_t max)
+                  { return (v * max + 127) / 255; };
+
+                  for (uint32_t i = 0; i < 16; ++i)
+                  {
+                    const uint8_t *c = texels + 4 * i;
+                    const uint16_t v = pack16 == 1 ? uint16_t((q(c[0], 31) << 11) | (q(c[1], 63) << 5) | q(c[2], 31)) : uint16_t((c[3] >= 128 ? 0x8000u : 0u) | (q(c[0], 31) << 10) | (q(c[1], 31) << 5) | q(c[2], 31));
+                    packed[2 * i] = uint8_t(v);
+                    packed[2 * i + 1] = uint8_t(v >> 8);
+                  }
+
+                  src_texels = packed;
+                }
+
+                for (uint32_t r = 0; r < 4 && by * 4 + r < tex_h; ++r)
+                {
+                  uint8_t *dst = up.cpu + f.Offset + (size_t(z) * rows[sub] + by * 4 + r) * f.Footprint.RowPitch + size_t(bx) * 4 * out_bytes;
+                  std::memcpy(dst, src_texels + r * 4 * out_bytes, cols * out_bytes);
+                }
+              }
+            }
+          }
+
+          loaded.push_back(sub);
+          continue;
+        }
 
         for (uint32_t z = 0; z < f.Footprint.Depth; ++z)
         {
@@ -357,7 +623,7 @@ namespace sst::native
             {
               const uint32_t cols = y < gby && z < gd ? std::min(gbx, host_cols) : 0;
               const texture_rows::RowSource rs{membase_, src_mem, region_begin, region_end, kGuestPhysicalSize};
-              texture_rows::CopyRow(rs, slice_addr, k.tiled != 0, ox, oy + y, oz + z, cols, host_cols, bpb, bpb_log2, pitch_blocks, lay.row_pitch_bytes, lay.z_slice_stride_block_rows, k.endian, row_scratch, dst);
+              texture_rows::CopyRow(rs, slice_addr, k.tiled != 0, ox, oy + y, oz + z, cols, host_cols, bpb, bpb_log2, pitch_blocks, lay.row_pitch_bytes, lay.z_layer_stride_block_rows, k.endian, row_scratch, dst);
               continue;
             }
 
@@ -374,11 +640,11 @@ namespace sst::native
 
               if (k.tiled)
               {
-                offset = uint64_t(int64_t(is3d ? texture_util::GetTiledOffset3D(gx, gy, gz, pitch_blocks, lay.z_slice_stride_block_rows, bpb_log2) : texture_util::GetTiledOffset2D(gx, gy, pitch_blocks, bpb_log2)));
+                offset = uint64_t(int64_t(is3d ? texture_util::GetTiledOffset3D(gx, gy, gz, pitch_blocks, lay.z_layer_stride_block_rows, bpb_log2) : texture_util::GetTiledOffset2D(gx, gy, pitch_blocks, bpb_log2)));
               }
               else
               {
-                offset = (uint64_t(gz) * lay.z_slice_stride_block_rows + uint64_t(gy)) * lay.row_pitch_bytes + uint64_t(gx) * bpb;
+                offset = (uint64_t(gz) * lay.z_layer_stride_block_rows + uint64_t(gy)) * lay.row_pitch_bytes + uint64_t(gx) * bpb;
               }
 
               const uint64_t addr = uint64_t(slice_addr) + offset;
@@ -436,11 +702,11 @@ namespace sst::native
 
   uint32_t TextureCache::GetTexture(gfx::CommandList &list, const AllocateFn &allocate, const uint32_t fetch[6], uint32_t fetch_dimension)
   {
-    if (!REXCVAR_GET(sst_native_textures))
+    if (!sst::cvars::native_textures.Get())
       return kNone;
 
     ++stats_.lookups;
-    xenos::xe_gpu_texture_fetch_t tf;
+    xenos::TextureFetch tf;
     std::memcpy(&tf, fetch, sizeof(tf));
 
     if ((fetch[0] & 3) != 2)
@@ -450,7 +716,7 @@ namespace sst::native
     }
 
     const uint32_t format = fetch[1] & 0x3F;
-    const HostFormat hf = GetHostFormat(format);
+    const HostFormat hf = Host(format);
 
     if (hf.load == Load::kNone)
     {
@@ -535,7 +801,7 @@ namespace sst::native
     if (used_signs == (1u << 1) && hf.snorm != DXGI_FORMAT_UNKNOWN)
       signed_mode = 1;
 
-    if ((used_signs & (1u << 3)) && REXCVAR_GET(sst_native_texture_srgb) && SrgbVariant(hf.unorm) != hf.unorm)
+    if ((used_signs & (1u << 3)) && sst::cvars::native_texture_srgb.Get() && SrgbVariant(hf.unorm) != hf.unorm)
       signed_mode = 2;
 
     if (used_signs & ~1u)
@@ -593,17 +859,22 @@ namespace sst::native
     t->used_frame = frame_;
 
     // Spread big loads (match start) over frames so the upload ring stays small
+#if defined(SST_APP_MEMORY_LIMITED)
+    if (!t->resident && frame_upload_bytes_ > kLimitedFrameUploads)
+#else
     if (!t->resident && frame_upload_bytes_ > kFrameUploadLimit)
+#endif
     {
       ++stats_.deferred_loads;
-      return kNone;
+      return kDeferred;
     }
 
     // Button-icon pages are uploaded again when the icons to show change (another input device)
     const bool prompt_stale = t->resident && t->prompt_page >= 0 && t->prompt_generation != prompts::Generation();
 
-    // Textures whose data hasn't changed for a while are re-checked every 8th frame only (staggered), which keeps hashing cheap in matches
-    const bool throttled = !prompt_stale && t->resident && t->stable_checks >= 60 && ((frame_ + (hash >> 61)) & 7) != 0;
+    // Textures unchanged for a while are re-checked every 8th frame (staggered); never one the game thread copied for this draw (a paused movie must show its next frame at once)
+    const bool snapshot = t->key.base_page && t->base_size && Source(t->key.base_page << 12, t->base_size) != membase_;
+    const bool throttled = !prompt_stale && !snapshot && t->resident && t->stable_checks >= 60 && ((frame_ + (hash >> 61)) & 7) != 0;
 
     if (t->checked_frame != frame_ && throttled)
     {
@@ -611,7 +882,7 @@ namespace sst::native
       ++stats_.checks_skipped;
     }
 
-    // The game thread hashed it at draw time (unchanged since its last copy): no need to read guest memory, which the game may already be rewriting for a later frame
+    // The game thread hashed it at draw time (unchanged since its last copy): no need to read guest memory, which the game may be rewriting already
     if (t->checked_frame != frame_ && t->resident && !prompt_stale && !unchanged_.empty())
     {
       for (const auto &[page, h] : unchanged_)
@@ -634,9 +905,28 @@ namespace sst::native
       }
     }
 
+    // Write watch: pages unwritten since the last unchanged check (re-hashed every kWatchReverifyFrames). Not for the game thread's copies or button icons waiting for new ones
+    const bool watch = t->checked_frame != frame_ && !snapshot && !prompt_stale && WatchUsable(*t);
+    const uint32_t stamp = watch ? WatchStamp(*t) : 0;
+
+    if (watch && t->resident && t->watch_armed && t->stable_checks >= 2 && stamp == t->watch_stamp && frame_ - t->watch_verified_frame < kWatchReverifyFrames)
+    {
+      t->checked_frame = frame_;
+      ++t->stable_checks;
+      ++stats_.watch_trusted;
+    }
+
     if (t->checked_frame != frame_)
     {
       t->checked_frame = frame_;
+
+      // (stamp, arm, then hash: a write after the stamp is either in the bytes hashed or changes the stamp)
+      if (watch)
+      {
+        WatchArm(*t);
+        ++stats_.watch_arms;
+      }
+
       const auto start = std::chrono::steady_clock::now();
       const uint64_t h = HashGuest(*t);
       stats_.hashed_bytes += uint64_t(t->base_size) + t->mip_size;
@@ -645,9 +935,36 @@ namespace sst::native
       if (t->resident && h == t->content_hash && !prompt_stale)
       {
         ++t->stable_checks;
+
+        if (watch)
+        {
+          // (written yet unchanged: the texture shares pages with busy data; after a few, it's hashed as before - no more page faults)
+          if (t->watch_armed && stamp != t->watch_stamp)
+          {
+            ++stats_.watch_false;
+
+            if (++t->watch_false_alarms > 8)
+              t->no_watch = true;
+          }
+
+          t->watch_armed = !t->no_watch;
+          t->watch_stamp = stamp;
+          t->watch_verified_frame = frame_;
+        }
+        else
+        {
+          t->watch_armed = false;
+        }
       }
       else
       {
+        if (watch && t->resident && t->watch_armed && stamp == t->watch_stamp && !watch_off_)
+        {
+          watch_off_ = true;
+          REXLOG_WARN("[sst-native] texture at {:05X}000 changed without the write watch seeing it; textures are hashed as before for this session", t->key.base_page);
+        }
+
+        t->watch_armed = false;
         t->stable_checks = 0;
 
         // Resident and changed: the game rewrites this texture's memory, so from now on the game thread copies it with every draw
@@ -722,6 +1039,21 @@ namespace sst::native
 
   void TextureCache::SetExternal(uint32_t base_page, const External &e)
   {
+    // (changed in place - the 3D scene's page, every frame: its views released once the GPU is past this frame, the game thread's watch left on)
+    if (auto it = externals_.find(base_page); it != externals_.end())
+    {
+      Deferred d;
+      d.fence = frame_fence_;
+
+      for (const auto &[view, slot] : it->second.views)
+        d.slots.push_back(slot);
+
+      deferred_.push_back(std::move(d));
+      it->second.views.clear();
+      it->second.info = e;
+      return;
+    }
+
     RemoveExternal(base_page);
     externals_[base_page].info = e;
     guest_watch::ExternalTexture(base_page, true); // the game thread stops copying its guest memory for UI draws (3.6 MB a frame for the 1280x720 one)
@@ -765,7 +1097,7 @@ namespace sst::native
     }
 
     ++stats_.external_hits;
-    const uint32_t view_key = swizzle | (uint32_t(want_volume) << 12);
+    const uint32_t view_key = swizzle | (uint32_t(want_volume) << 12) | (uint32_t(e.info.swap_rb) << 13);
 
     if (auto it = e.views.find(view_key); it != e.views.end())
       return it->second;
@@ -775,7 +1107,7 @@ namespace sst::native
     if (slot == kNone)
       return kNone;
 
-    const HostFormat hf = GetHostFormat(guest_format);
+    const HostFormat hf = Host(guest_format);
     const uint16_t data_swizzle = hf.load != Load::kNone ? hf.swizzle : kRGBA;
     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
     sd.Format = DXGI_FORMAT(e.info.dxgi_format);
@@ -784,8 +1116,12 @@ namespace sst::native
     for (uint32_t i = 0; i < 4; ++i)
     {
       const uint32_t v = (swizzle >> (3 * i)) & 7;
-      const uint32_t c = v < 4 ? (data_swizzle >> (3 * v)) & 7 : v == 5 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
-                                                                        : D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+      uint32_t c = v < 4 ? (data_swizzle >> (3 * v)) & 7 : v == 5 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
+                                                                  : D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+
+      // (red where the fetch expects blue, as the resolve would have stored them)
+      if (e.info.swap_rb && (c == 0 || c == 2))
+        c ^= 2;
       mapping |= c << (3 * i);
     }
 
@@ -809,7 +1145,7 @@ namespace sst::native
 
   uint32_t TextureCache::GetSampler(const uint32_t fetch[6], const TextureFetchUse &use)
   {
-    xenos::xe_gpu_texture_fetch_t tf;
+    xenos::TextureFetch tf;
     std::memcpy(&tf, fetch, sizeof(tf));
     auto pick = [](uint8_t over, uint32_t base)
     { return over != 3 ? uint32_t(over) : base; };
@@ -822,7 +1158,7 @@ namespace sst::native
       aniso = 0;
 
     D3D12_SAMPLER_DESC d = {};
-    const int32_t force = REXCVAR_GET(sst_native_anisotropy);
+    const int32_t force = sst::cvars::native_anisotropy.Get();
     uint32_t max_aniso = aniso >= 2 && aniso <= 5 ? 1u << (aniso - 1) : 1;
 
     if (force == 0)
@@ -830,6 +1166,20 @@ namespace sst::native
 
     if (force > 1 && min == 1 && mip != 2)
       max_aniso = uint32_t(std::min(force, 16));
+    else
+    {
+      const uint32_t cap = uint32_t(std::clamp(sst::cvars::native_anisotropy_max.Get(), 1, 16));
+
+      if (max_aniso > cap)
+      {
+        static std::atomic<uint32_t> s_logged{0};
+
+        if (s_logged.fetch_add(1) < 4)
+          REXLOG_INFO("[sst-native] anisotropic filtering: the game asked for {}x, given {}x (sst_native_anisotropy_max)", max_aniso, cap);
+
+        max_aniso = cap;
+      }
+    }
 
     if (max_aniso > 1)
     {
@@ -876,7 +1226,25 @@ namespace sst::native
 
   std::string TextureCache::StatusLine() const
   {
-    return fmt::format("textures: {} live ({} MB), {} lookups, created {}, uploads {} (re-uploads {}) {:.1f} MB in {:.1f} ms, hashed {:.1f} MB in {:.1f} ms, unsupported {}, bad {}, dimension mismatches {}, failed {}, evicted {}, loads deferred {}, checks skipped (stable) {}, loads from draw-time copies {}, unchanged per the game thread {} (not matching {}), resolved-texture reads {} (size mismatches {}), samplers {}{}{}",
-                       textures_.size(), total_bytes_ >> 20, stats_.lookups, stats_.created, stats_.uploads, stats_.reuploads, double(stats_.upload_bytes) / (1 << 20), stats_.upload_ms, double(stats_.hashed_bytes) / (1 << 20), stats_.hash_ms, stats_.unsupported, stats_.bad, stats_.dimension_mismatch, stats_.failed, stats_.evicted, stats_.deferred_loads, stats_.checks_skipped, stats_.from_snapshots, stats_.unchanged_hits, stats_.unchanged_misses, stats_.external_hits, stats_.external_mismatch, samplers_.size(), stats_.srv_full ? fmt::format(", SRV heap full x{}", stats_.srv_full) : std::string(), stats_.sampler_full ? fmt::format(", sampler heap full x{}", stats_.sampler_full) : std::string());
+    // (live memory by host format, the biggest five: what to make smaller next)
+    std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> by_format;
+
+    for (const auto &[hash, t] : textures_)
+    {
+      auto &f = by_format[uint32_t(t->dxgi_format)];
+      f.first += t->bytes;
+      ++f.second;
+    }
+
+    std::vector<std::pair<uint32_t, std::pair<uint64_t, uint32_t>>> formats(by_format.begin(), by_format.end());
+    std::sort(formats.begin(), formats.end(), [](const auto &a, const auto &b)
+              { return a.second.first > b.second.first; });
+    std::string by;
+
+    for (size_t i = 0; i < formats.size() && i < 5; ++i)
+      by += std::format("{}DXGI {} {} MB ({})", i ? ", " : "; by format: ", formats[i].first, formats[i].second.first >> 20, formats[i].second.second);
+
+    return std::format("textures: {} live ({} MB{}), {} lookups, created {}, uploads {} (re-uploads {}) {:.1f} MB in {:.1f} ms, hashed {:.1f} MB in {:.1f} ms, unsupported {}, bad {}, dimension mismatches {}, failed {}, evicted {}, loads deferred {}, checks skipped (stable) {}, loads from draw-time copies {}, unchanged per the game thread {} (not matching {}), vouched for by the write watch {} ({} arms, {} false alarms{}), resolved-texture reads {} (size mismatches {}), samplers {}{}{}",
+                       textures_.size(), total_bytes_ >> 20, by, stats_.lookups, stats_.created, stats_.uploads, stats_.reuploads, double(stats_.upload_bytes) / (1 << 20), stats_.upload_ms, double(stats_.hashed_bytes) / (1 << 20), stats_.hash_ms, stats_.unsupported, stats_.bad, stats_.dimension_mismatch, stats_.failed, stats_.evicted, stats_.deferred_loads, stats_.checks_skipped, stats_.from_snapshots, stats_.unchanged_hits, stats_.unchanged_misses, stats_.watch_trusted, stats_.watch_arms, stats_.watch_false, watch_off_ ? ", off" : "", stats_.external_hits, stats_.external_mismatch, samplers_.size(), stats_.srv_full ? std::format(", SRV heap full x{}", stats_.srv_full) : std::string(), stats_.sampler_full ? std::format(", sampler heap full x{}", stats_.sampler_full) : std::string());
   }
 }

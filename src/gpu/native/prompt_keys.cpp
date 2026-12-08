@@ -1,8 +1,8 @@
-// Native renderer: the keyboard's prompt pictures (key caps with the bound keys' names, drawn with GDI on Windows, rasterized here elsewhere, at 4x and filtered down)
+// The keyboard's prompt pictures: key caps with the bound keys' names, drawn with GDI on Windows and rasterized here elsewhere, at 4x and filtered down
 
 #include "gpu/native/prompt_art.h"
 
-#include <rex/cvar.h>
+#include "platform/cvars.h"
 
 #include <xxhash.h>
 
@@ -25,6 +25,14 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
 #include <imstb_truetype.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreText/CoreText.h>
+#endif
+#endif
 #endif
 
 namespace sst::native::prompts
@@ -168,7 +176,7 @@ namespace sst::native::prompts
     }
 
 #else
-    // Without GDI: the same shapes rasterized here (an 8-bit coverage canvas at 4x), the legends with stb_truetype and a system font (Liberation Sans Bold first: Arial's metrics)
+    // Without GDI: the same shapes rasterized here (8-bit coverage at 4x), legends with stb_truetype and a system font (Liberation Sans Bold first: Arial's metrics)
     struct Canvas
     {
       int w = 0, h = 0;
@@ -232,6 +240,37 @@ namespace sst::native::prompts
       }
     }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // iOS: ask Core Text where the font file is. Empty if it has none
+    std::string SystemFontPath(const char *postscript_name)
+    {
+      std::string out;
+      CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, postscript_name, kCFStringEncodingUTF8);
+
+      if (!name)
+        return out;
+
+      CTFontDescriptorRef desc = CTFontDescriptorCreateWithNameAndSize(name, 0.0);
+      CFRelease(name);
+
+      if (!desc)
+        return out;
+
+      if (CFURLRef url = static_cast<CFURLRef>(CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute)))
+      {
+        char path[1024] = {};
+
+        if (CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8 *>(path), sizeof(path)))
+          out = path;
+
+        CFRelease(url);
+      }
+
+      CFRelease(desc);
+      return out;
+    }
+#endif
+
     const stbtt_fontinfo *Font()
     {
       static std::once_flag once;
@@ -242,6 +281,12 @@ namespace sst::native::prompts
       std::call_once(once, []
                      {
         static const char *const kFonts[] = {
+#if defined(__APPLE__)
+            // macOS ships Arial itself (the font the Windows prompts use)
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+#endif
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
             "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
@@ -256,7 +301,18 @@ namespace sst::native::prompts
             "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
         };
 
-        for (const char *path : kFonts)
+        std::vector<std::string> paths;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        // First Arial Bold, then Helvetica Bold (a .ttc: stb_truetype reads its first face), where Core Text finds them
+        for (const char *name : {"Arial-BoldMT", "Helvetica-Bold"})
+        {
+          if (std::string p = SystemFontPath(name); !p.empty())
+            paths.push_back(p);
+        }
+#endif
+        paths.insert(paths.end(), std::begin(kFonts), std::end(kFonts));
+
+        for (const std::string &path : paths)
         {
           std::ifstream in(path, std::ios::binary);
 
@@ -275,8 +331,7 @@ namespace sst::native::prompts
       return ok ? &info : nullptr;
     }
 
-    // White text centred in the box, shrunk to fit (as the GDI version: em size = 62% / 72% of the box height, then 88% steps until
-    // it fits in 86% of the width)
+    // White text centred in the box, shrunk to fit (as GDI: em = 62% / 72% of the box height, then 88% steps until it fits in 86% of the width)
     void WhiteText(HDC dc, const std::wstring &text, int x0, int y0, int x1, int y1)
     {
       const stbtt_fontinfo *font = Font();
@@ -390,7 +445,7 @@ namespace sst::native::prompts
       bool filler = false; // unlabelled key (keyboard picture)
     };
 
-    // Keys in the style of a keyboard: light key cap with a darker rim and bottom edge, dark legend. Filler keys (the keyboard picture's other keys) are greyer and blank
+    // Keyboard-style keys: light cap, darker rim and bottom edge, dark legend. Filler keys are greyer and blank
     Image DrawKeys(uint32_t w, uint32_t h, const std::vector<KeyBox> &keys)
     {
       auto radius = [](const KeyBox &k)
@@ -463,7 +518,7 @@ namespace sst::native::prompts
     // The key bound to a pad button: the first key of the binding, named as on the keyboard
     std::wstring KeyLabel(const char *cvar)
     {
-      std::string v = rex::cvar::Query<std::string>(cvar);
+      std::string v = sst::cvars::Text(cvar);
       v = v.substr(0, v.find(','));
 
       if (const size_t plus = v.rfind('+'); plus != std::string::npos && plus + 1 < v.size())
@@ -524,7 +579,7 @@ namespace sst::native::prompts
       }
     }
 
-    // The controller page's pad picture for the keyboard: a keyboard slab whose bound keys sit where the pad's controls are, so the page's lines and highlight rings still point at them (left stick: movement keys, D-pad: arrows, Back, Start, the four face buttons; positions from the Xbox 360 picture, 472 x 337), the rest of the slab filled with blank keys
+    // The controller page's pad picture for the keyboard: bound keys where the pad's controls are (positions from the 472 x 337 Xbox 360 picture), the rest of the slab blank keys
     Image KeyboardPicture(uint32_t w, uint32_t h)
     {
       const float sx = float(w) / 472.0f, sy = float(h) / 337.0f;
@@ -665,13 +720,13 @@ namespace sst::native::prompts
     for (int i = 0; i < kTargetCount; ++i)
       if (const char *b = BindingFor(Icon(i)))
       {
-        const std::string v = rex::cvar::Query<std::string>(b);
+        const std::string v = sst::cvars::Text(b);
         h = h * 1099511628211ull ^ XXH3_64bits(v.data(), v.size());
       }
 
     for (const char *b : {"keybind_lstick_up", "keybind_lstick_down", "keybind_lstick_left", "keybind_lstick_right", "keybind_back"})
     {
-      const std::string v = rex::cvar::Query<std::string>(b);
+      const std::string v = sst::cvars::Text(b);
       h = h * 1099511628211ull ^ XXH3_64bits(v.data(), v.size());
     }
 

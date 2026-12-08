@@ -2,8 +2,8 @@
 
 #include "gpu/native/dxc.h"
 
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include <rex/platform/file.h>
+#include <rex/logging/log_category.h>
 
 #include <mutex>
 
@@ -25,7 +25,7 @@ namespace sst::native::dxc
 
     DxcCreateInstanceProc Open(gfx::ShaderFormat format)
     {
-      const std::filesystem::path path = rex::filesystem::GetExecutableFolder() / LibraryName(format);
+      const std::filesystem::path path = rex::platform::GetExecutableFolder() / LibraryName(format);
 
 #if defined(_WIN32)
       // DXIL: the copy the D3D12 provider loaded, if it did (same module); else the one next to the exe
@@ -42,7 +42,7 @@ namespace sst::native::dxc
       void *module = dlopen(path.string().c_str(), RTLD_NOW | RTLD_LOCAL);
 
       if (!module)
-        module = dlopen("libdxcompiler.so", RTLD_NOW | RTLD_LOCAL); // a system install (the Vulkan SDK's)
+        module = dlopen(LibraryName(format), RTLD_NOW | RTLD_LOCAL); // a system install (the Vulkan SDK's)
 
       if (!module)
         return nullptr;
@@ -58,7 +58,11 @@ namespace sst::native::dxc
     return format == gfx::ShaderFormat::kDxil ? "dxcompiler.dll" : "dxcompiler-spirv.dll";
 #else
     (void)format;
+#if defined(__APPLE__)
+    return "libdxcompiler.dylib";
+#else
     return "libdxcompiler.so";
+#endif
 #endif
   }
 

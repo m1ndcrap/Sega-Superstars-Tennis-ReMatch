@@ -1,4 +1,4 @@
-// Copying the vertex data a draw reads that the game rewrites. Copied with every draw that reads it, as much as it reads; static model data is read live by the render thread.
+// Copying the vertex data a draw reads that the game rewrites, with every draw that reads it; static model data is read live by the render thread.
 
 #include "gpu/native/capture.h"
 #include "gpu/native/guest_memory.h"
@@ -20,7 +20,7 @@ namespace sst::native::capture
     constexpr uint64_t kNoisyFrames = 600;          // ... for this long
     constexpr uint32_t kPhysicalView = 0xA0000000u; // where the CPU sees physical memory
 
-    // Index buffer dwords in the guest's byte order (swap mode: 0 none, 1 bytes in 16-bit halves, 2 bytes in dwords, 3 halves), into host order. One loop per mode, without branches inside, so they vectorize
+    // Index dwords in the guest's byte order (swap mode 0 none, 1 bytes in halves, 2 bytes in dwords, 3 halves) into host order; one branch-free loop per mode
     void SwapIndexWords(uint32_t *words, uint32_t count, uint32_t swap_mode)
     {
       switch (swap_mode)
@@ -150,7 +150,7 @@ namespace sst::native::capture
       if (watched_size && !ui && write_watch::Enabled() && CopyWatchedVertices(phys, std::min({watched_size, fetch_size, kMaxBuffer}), watched_size, out))
         continue;
 
-      // How much to copy: UI draws, the vertices they read (at least what the renderer saw read); 3D draws (particles, trails) often draw slices of one big dynamic buffer, so up to the last vertex this one reads. A copy that turns out too short is simply not used (the renderer reads guest memory then)
+      // How much to copy: UI draws the vertices they read; 3D draws (particles, trails) up to the last vertex read. A copy that's too short isn't used
       uint32_t want = 0;
 
       if (watched_size && ui)
@@ -183,7 +183,7 @@ namespace sst::native::capture
     cmd_.vert_count = out.n;
   }
 
-  // A 3D draw's watched buffer, with the write watch: this frame's copy of the whole range, reused while none of its pages were written. False: not handled (the buffer is being compared for a while instead)
+  // A 3D draw's watched buffer: this frame's copy of the whole range, reused while none of its pages were written. False: being compared instead
   bool Capture::CopyWatchedVertices(uint32_t phys, uint32_t size, uint32_t watched_size, VertexList &out)
   {
     VertexCapture &v = s_.vertices;
@@ -212,7 +212,7 @@ namespace sst::native::capture
     if (out.total + size > kMaxPerDraw || !GuestPhysicalReadable(phys, size))
       return true;
 
-    // Written since (or first use this frame). Many re-checks in one frame: the buffer is streamed (or shares its pages with busy data), so it goes back to compares for a while
+    // Written since (or first use this frame); many re-checks in a frame mean it's streamed: back to compares for a while
     if (last.armed)
     {
       if (health.frame != s_.frame)
@@ -255,7 +255,7 @@ namespace sst::native::capture
     return true;
   }
 
-  // [phys, phys + size): this frame's earlier copy of the buffer if the guest data hasn't changed since (a compare reads it once, a copy reads and writes it), else a new copy
+  // [phys, phys + size): this frame's earlier copy if the guest data is unchanged, else a new copy
   void Capture::CopyVertices(uint32_t phys, uint32_t size, bool ui, uint32_t watched_size, VertexList &out)
   {
     if (!size || out.total + size > kMaxPerDraw || out.Covers(phys, size) || !GuestPhysicalReadable(phys, size))

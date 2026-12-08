@@ -262,7 +262,7 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction &instr, bool bicu
     }
     else
     {
-        constName = fmt::format("s{}", instr.constIndex);
+        constName = std::format("s{}", instr.constIndex);
         constNamePtr = constName.c_str();
     }
 
@@ -341,7 +341,7 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction &instr, bool bicu
         break;
 #ifdef SST_RECOMP
     case TextureDimension::Texture3D:
-        // SST: keep the texel offsets of 3D fetches as well (shadow-map PCF taps)
+        // keep the texel offsets of 3D fetches as well (shadow-map PCF taps)
         print(", float3({}, {}, {})", instr.offsetX * 0.5f, instr.offsetY * 0.5f, instr.offsetZ * 0.5f);
         break;
 #endif
@@ -483,13 +483,13 @@ void ShaderRecompiler::recompile(const AluInstruction &instr)
 
         if (sstRelative)
         {
-            regFormatted = fmt::format("SST_CONST_REL({} + {})", reg, instr.constAddressRegisterRelative ? "a0" : "aL");
+            regFormatted = std::format("SST_CONST_REL({} + {})", reg, instr.constAddressRegisterRelative ? "a0" : "aL");
         }
         else
 #endif
             if (select)
         {
-            regFormatted = fmt::format("r{}", reg);
+            regFormatted = std::format("r{}", reg);
         }
         else
         {
@@ -504,12 +504,12 @@ void ShaderRecompiler::recompile(const AluInstruction &instr)
 #ifdef UNLEASHED_RECOMP
                     if (hasMtxProjection && strcmp(constantName, "g_MtxProjection") == 0)
                     {
-                        regFormatted = fmt::format("(iterationIndex == 0 ? mtxProjectionReverseZ[{0}] : mtxProjection[{0}])", reg - findResult->second->registerIndex);
+                        regFormatted = std::format("(iterationIndex == 0 ? mtxProjectionReverseZ[{0}] : mtxProjection[{0}])", reg - findResult->second->registerIndex);
                     }
                     else
 #endif
                     {
-                        regFormatted = fmt::format("{}({}{})", constantName, reg - findResult->second->registerIndex,
+                        regFormatted = std::format("{}({}{})", constantName, reg - findResult->second->registerIndex,
 #ifdef SST_RECOMP
                                                    // relative operands were handled above
                                                    "");
@@ -531,7 +531,7 @@ void ShaderRecompiler::recompile(const AluInstruction &instr)
 #ifndef SST_RECOMP // the flags may belong to the other constant operand
                 assert(!instr.const0Relative && !instr.const1Relative);
 #endif
-                regFormatted = fmt::format("c{}", reg);
+                regFormatted = std::format("c{}", reg);
             }
         }
 
@@ -1430,7 +1430,7 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
             out += '\t';
 
 #ifdef SST_RECOMP
-            // SST: the input's location is its index in the shader's vertex element list (sst::xenos::GetVertexInputs order). The fixed table below misses inputs this game uses (POSITION2-4, ...), and Vulkan rejects a shader that locates only some of its inputs; the native renderer builds each draw's vertex layout from the same list, so it knows every location
+            // the input's location is its index in the shader's vertex element list (sst::xenos::GetVertexInputs order). The fixed table below misses inputs this game uses (POSITION2-4, ...), and Vulkan rejects a shader that locates only some of its inputs; the native renderer builds each draw's vertex layout from the same list, so it knows every location
             print("[[vk::location({})]] ", i);
 #else
             for (auto &usageLocation : USAGE_LOCATIONS)
@@ -1558,7 +1558,7 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
         {
             auto vertexShader = reinterpret_cast<const VertexShader *>(shader);
             value = vertexShader->vertexElementsAndInterpolators[vertexShader->field18 + vertexShader->vertexElementCount + i];
-            interpolators.emplace(i, fmt::format("o{}{}", USAGE_VARIABLES[uint32_t(interpolator.usage)], uint32_t(interpolator.usageIndex)));
+            interpolators.emplace(i, std::format("o{}{}", USAGE_VARIABLES[uint32_t(interpolator.usage)], uint32_t(interpolator.usageIndex)));
         }
     }
 
@@ -1644,6 +1644,10 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
     uint32_t instrAddress = 0;
     uint32_t instrSize = shader->size;
     bool simpleControlFlow = true;
+#ifdef SST_RECOMP
+    // Port: the control-flow indices something jumps to (a jump, a loop's way back) - the only `case` labels of the pc state machine below
+    std::unordered_map<uint32_t, uint32_t> jumpTargets;
+#endif
 
     while (instrAddress < instrSize)
     {
@@ -1682,8 +1686,17 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
                 else
                     ++ifEndLabels[cfInstr.condJmp.address];
 
+#ifdef SST_RECOMP
+                ++jumpTargets[cfInstr.condJmp.address];
+#endif
                 break;
             }
+
+#ifdef SST_RECOMP
+            case ControlFlowOpcode::LoopEnd:
+                ++jumpTargets[cfInstr.loopEnd.address];
+                break;
+#endif
             }
 
             if (address != 0)
@@ -1707,7 +1720,7 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
         // on Intel: PS 8E16CA25A35B980E) loops long enough that Windows resets the GPU (device removed / TDR). Every jump is one pass
         // here; real shaders take a few dozen (8 lights per loop, a few jumps per light). 4096 was still too slow on a UHD 630.
         out += "\tuint sstLoopGuard = 0;\n";
-        out += "\twhile (++sstLoopGuard <= 256u)\n";
+        out += "\twhile (sstLoopGuard <= 256u)\n";
 #else
         out += "\twhile (true)\n";
 #endif
@@ -1732,9 +1745,23 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
             if (!simpleControlFlow)
             {
                 indentation = 3;
-                // (SST cache versions 8-12 used an if-chain here, "if (pc <= N) { ... }"; 13 went back to the switch. The Intel GPU
+                // (In SST cache versions 8-12, an if-chain was used here, "if (pc <= N) { ... }"; 13 went back to the switch. The Intel GPU
                 // hangs blamed on it were the cube map scratch array - see CubeMapData in shader_common.h, cache version 14.)
+#ifdef SST_RECOMP
+                // A label only where something jumps to (and 0), reached from the instruction before it through the loop
+                // ("pc = N; continue;"), not by falling through. A label every instruction, fallen into, made DXC copy everything after
+                // each jump's case into that case: 80 KB of SPIR-V and 630-770 KB of Metal for the game's light-loop pixel shaders
+                // (PS a6d495dd168e869c...), multi-second compiles and the iOS compiler's crashes. Same flow, a fraction of the code.
+                if (pc == 0 || jumpTargets.count(pc))
+                {
+                    if (pc != 0)
+                        println("\t\t\tpc = {};\n\t\t\tcontinue;", pc);
+
+                    println("\t\tcase {}:", pc);
+                }
+#else
                 println("\t\tcase {}:", pc);
+#endif
             }
             else
             {
@@ -1817,6 +1844,9 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
                     out += "\t\t\t++aL;\n";
                     println("\t\t\tif (aL < i{}.x)", uint32_t(cfInstr.loopEnd.loopId));
                     out += "\t\t\t{\n";
+#ifdef SST_RECOMP
+                    out += "\t\t\t\t++sstLoopGuard;\n";
+#endif
                     println("\t\t\t\tpc = {};", uint32_t(cfInstr.loopEnd.address));
                     out += "\t\t\t\tcontinue;\n";
                     out += "\t\t\t}\n";
@@ -1828,6 +1858,10 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
                 if (cfInstr.condJmp.isUnconditional)
                 {
                     assert(!simpleControlFlow);
+#ifdef SST_RECOMP
+                    if (cfInstr.condJmp.address < pc) // (pc: this instruction's index + 1)
+                        out += "\t\t\t++sstLoopGuard;\n";
+#endif
                     println("\t\t\tpc = {};", uint32_t(cfInstr.condJmp.address));
                     out += "\t\t\tcontinue;\n";
                 }
@@ -1858,6 +1892,10 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
                     else
                     {
                         out += "\t\t\t{\n";
+#ifdef SST_RECOMP
+                        if (cfInstr.condJmp.address < pc)
+                            out += "\t\t\t\t++sstLoopGuard;\n";
+#endif
                         println("\t\t\t\tpc = {};", uint32_t(cfInstr.condJmp.address));
                         out += "\t\t\t\tcontinue;\n";
                         out += "\t\t\t}\n";
@@ -1945,7 +1983,7 @@ void ShaderRecompiler::recompile(const uint8_t *shaderData, const std::string_vi
                 if (isPixelShader)
                 {
 #ifdef SST_RECOMP
-                    // SST: in the loop form the alpha test runs once after the loop (below), not at each exit inside it
+                    // in the loop form the alpha test runs once after the loop (below), not at each exit inside it
                     if (simpleControlFlow)
 #endif
                     {

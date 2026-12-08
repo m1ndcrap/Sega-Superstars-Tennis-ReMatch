@@ -1,15 +1,36 @@
-// Native renderer: a draw's vertex input: the layout from the vertex shader's fetches, the indices, the vertex streams and their uploads
+// Vertex layouts, indices, streams and uploads
 
 #include "gpu/native/draw_context.h"
+#include "game/court_data.h"
+#include "gpu/native/parallel_pool.h"
 #include "gpu/native/guest_watch.h"
 #include "gpu/native/renderer_debug.h"
 #include "gpu/native/write_watch.h"
+
+#include <bit>
+#include <unordered_set>
+#include <chrono>
+#include <cstring>
 
 namespace sst::native
 {
   using namespace renderer_detail;
 
-  // Vertex inputs, from the vertex shader's *live* fetch instructions: the Xbox D3D patches format / offset / stride / fetch constant / swizzle into the microcode when it binds the declaration (draw-time flush), so this is exactly what the GPU would fetch. Each input is decoded on the CPU (DecodeElement) into 4 x 32 bits; swizzle changes the patch made relative to the original instruction become the component order
+  // Cached layout for a shader and its live fetch words
+  struct Renderer::LayoutCacheEntry
+  {
+    std::vector<uint32_t> words;
+    Renderer::DrawContext::FetchStream streams[kMaxStreams] = {};
+    uint32_t stream_count = 0;
+    std::vector<Renderer::DrawContext::HostElement> host;
+    std::vector<gfx::InputElement> layout;
+    bool computed = false, remapped = false;
+    int position = -1;
+    uint64_t hash_input[Renderer::DrawContext::kLayoutHashWords] = {};
+    uint32_t hash_words = 0;
+  };
+
+  // Decode live D3D-patched fetches into four 32-bit components, remapping swizzles.
   bool Renderer::BuildVertexLayout(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -39,6 +60,49 @@ namespace sst::native
 
     const uint32_t virtual_size = (uint32_t(vs_entry->container[4]) << 24) | (uint32_t(vs_entry->container[5]) << 16) | (uint32_t(vs_entry->container[6]) << 8) | vs_entry->container[7];
 
+    // Cache by shader and live fetch words; unpatched fetches depend on the declaration.
+    const bool cacheable = sst::cvars::native_layout_cache.Get() && !capture_active_;
+    thread_local std::vector<uint32_t> live_words;
+    uint64_t layout_key = 0;
+
+    if (cacheable)
+    {
+      live_words.clear();
+      live_words.push_back(uint32_t(vs_entry->hash));
+      live_words.push_back(uint32_t(vs_entry->hash >> 32));
+      live_words.push_back(uint32_t(uintptr_t(vs_entry)));
+      live_words.push_back(uint32_t(uint64_t(uintptr_t(vs_entry)) >> 32));
+
+      for (const auto &in : vs_entry->vertex_inputs)
+      {
+        const uint32_t at = live_ucode + vs_entry->ucode_offset + 12u * in.address;
+        live_words.push_back(be32(base, at));
+        live_words.push_back(be32(base, at + 4));
+        live_words.push_back(be32(base, at + 8));
+      }
+
+      layout_key = XXH3_64bits(live_words.data(), live_words.size() * sizeof(uint32_t));
+
+      if (const auto it = layout_cache_.find(layout_key); it != layout_cache_.end() && it->second->words == live_words)
+      {
+        const LayoutCacheEntry &c = *it->second;
+        std::copy(c.streams, c.streams + c.stream_count, fetch_streams);
+        fetch_stream_count = c.stream_count;
+        host_elements = c.host;
+        layout = c.layout;
+        computed_fetch = c.computed;
+        position_element = c.position;
+        std::copy(c.hash_input, c.hash_input + c.hash_words, layout_hash_input);
+        layout_words = c.hash_words;
+        stats_.fetch_remapped += c.remapped;
+        ++stats_.layout_cache_hits;
+        d.clk.Switch(kPhOther);
+        return true;
+      }
+    }
+
+    bool any_unpatched = false;
+
     auto stream_index = [&](uint32_t slot, uint32_t stride) -> int
     {
       for (uint32_t i = 0; i < fetch_stream_count; ++i)
@@ -59,17 +123,17 @@ namespace sst::native
     std::sort(inputs.begin(), inputs.end(), [](const auto &x, const auto &y)
               { return x.address < y.address; });
 
-    // Shaders whose full vfetches don't fetch with the plain vertex index (r0.x) - e.g. particle quads reading one record per 4 vertices - get their element indices from running the shader on the CPU
+    // Compute non-r0.x fetch indices on the CPU (e.g. one record per particle quad).
     uint32_t full_fetch_addr = 0;
     layout.reserve(inputs.size());
     host_elements.reserve(inputs.size());
-    int full_stream = -1; // the last full vfetch (mini fetches share its constant)
+    int full_stream = -1; // Last full fetch; mini fetches share its constant
 
-    // The live fetch instructions. D3D's bind-time patch rewrites whole vfetch instructions - destination register included - and may assign the declaration's elements to the fetch slots in a different order than the container lists them. So each input is matched to the live instruction that writes the same register as the original instruction did, not to the one at the same address
+    // Match patched fetches by destination register, since D3D may reorder them.
     struct LiveFetch
     {
-      uint32_t addr, l0, l1, l2; // live (patched)
-      uint32_t o0, o1;           // original (container)
+      uint32_t addr, l0, l1, l2; // Patched words
+      uint32_t o0, o1;           // Original container words
     };
 
     std::vector<LiveFetch> live_fetches;
@@ -127,9 +191,9 @@ namespace sst::native
       if (!self)
         continue;
 
-      const uint32_t o1 = self->o1 ? self->o1 : self->l1; // original swizzle
+      const uint32_t o1 = self->o1 ? self->o1 : self->l1; // Original swizzle
 
-      // Live instruction writing the original destination register
+      // Match the original destination register
       const LiveFetch *match = self;
 
       if (self->o0 && (self->o0 & 0x1F) == 0)
@@ -163,10 +227,11 @@ namespace sst::native
 
       const uint32_t l0 = match->l0, l1 = match->l1, l2 = match->l2;
 
-      // Left unpatched by D3D (format 0, stride 0): laid out from the declaration below
+      // Unpatched fetch (format and stride 0): use the declaration
       const bool unpatched = (l0 & 0x1F) == 0 && ((l1 >> 16) & 0x3F) == 0 && (l2 & 0xFF) == 0;
+      any_unpatched |= unpatched;
 
-      // Its full fetch (a mini fetch uses the last full fetch before it)
+      // Mini fetches use the preceding full fetch
       const LiveFetch *full = nullptr;
 
       if ((l0 & 0x1F) == 0 && !((l1 >> 30) & 1))
@@ -188,7 +253,7 @@ namespace sst::native
         full_stream = stream_index(slot, (full->l2 & 0xFF) * 4);
         full_fetch_addr = full->addr;
 
-        // Source register bits 5-10 (+ relative bit 11), source swizzle 30-31
+        // Source register: bits 5-10; relative: 11; swizzle: 30-31
         if (((full->l0 >> 5) & 0x7F) != 0 || ((full->l0 >> 30) & 3) != 0)
           computed_fetch = true;
       }
@@ -200,8 +265,9 @@ namespace sst::native
       HostElement h;
       h.stream = -1;
       h.fetch_addr = 0;
+      h.usage = in.usage;
 
-      // A vertex fetch D3D left unpatched (format 0, stride 0 - as compiled): seen on the movie quad (CriMovieControl, DrawVerticesUP). Its layout comes from the bound vertex declaration instead
+      // Use the bound declaration for unpatched fetches (e.g. CriMovieControl).
       bool from_decl = false;
 
       if (unpatched)
@@ -216,7 +282,7 @@ namespace sst::native
           f.out = !UsageIsUint(in.usage) ? FetchElement::Out::kFloat : in.usage == 2 ? FetchElement::Out::kUint
                                                                                      : FetchElement::Out::kFloatBits;
 
-          // Input component c reads element component c; missing ones read 0 (w: 1), as D3D's own patch fills them
+          // Missing components default to 0, except w = 1.
           for (int c = 0; c < 4; ++c)
           {
             f.sel[c] = uint8_t(c < int(di.components) ? c : c == 3 ? 5
@@ -242,7 +308,7 @@ namespace sst::native
         f.no_zero = (l1 >> 14) & 1;
         f.exp_adjust = int32_t(l1 << 2) >> 26;
 
-        // The shader was translated from the original instruction: destination i reads input component o_i there, and hardware component l_i after the patch, so input component o_i must hold hardware component l_i
+        // Map original input component o_i to patched hardware component l_i.
         bool conflict = false;
         uint8_t set = 0;
 
@@ -251,9 +317,9 @@ namespace sst::native
           const uint32_t o = (o1 >> (3 * i)) & 7, l = (l1 >> (3 * i)) & 7;
 
           if (o >= 4)
-            continue; // the shader doesn't read the input for this destination
+            continue; // Unused input component
 
-          // Patched destination 6 (invalid) / 7 (keep: the register's previous value, zero for a fetch into a fresh register) read as 0
+          // Treat patched selectors 6 (invalid) and 7 (keep) as zero.
           const uint8_t hw = uint8_t(l >= 6 ? 4 : l);
 
           if ((set >> o) & 1)
@@ -277,7 +343,7 @@ namespace sst::native
         }
 
         if (capture_active_)
-          capture_detail += fmt::format(" {}{}[live {:08X} {:08X} {:08X} orig {:08X} fmt {} sel {}{}{}{} off {}]", element.SemanticName, element.SemanticIndex, l0, l1, l2, o1, f.format, f.sel[0], f.sel[1], f.sel[2], f.sel[3], offset * 4);
+          capture_detail += std::format(" {}{}[live {:08X} {:08X} {:08X} orig {:08X} fmt {} sel {}{}{}{} off {}]", element.SemanticName, element.SemanticIndex, l0, l1, l2, o1, f.format, f.sel[0], f.sel[1], f.sel[2], f.sel[3], offset * 4);
 
         if (LogOnce(0xE200000000000000ull | (uint64_t(in.usage) << 40) | (uint64_t(l1 & 0x3FFFFFFF))))
           REXLOG_INFO("[sst-native] vertex input {}{}: format {} {} {} exp {} swizzle {:03X}->{:03X} (sel {}{}{}{}) offset {} stride {}", element.SemanticName, element.SemanticIndex, f.format, f.is_signed ? "signed" : "unsigned", f.normalized ? "norm" : "int", f.exp_adjust, o1 & 0xFFF, l1 & 0xFFF, f.sel[0], f.sel[1], f.sel[2], f.sel[3], offset * 4, (l2 & 0xFF) * 4);
@@ -304,7 +370,7 @@ namespace sst::native
         element.AlignedByteOffset = 0;
       }
 
-      // Its shader input location: the input's index in the shader's own list (the translator numbers them so, for Vulkan)
+      // Vulkan input location follows the original shader input order.
       uint32_t location = 0;
 
       for (size_t i = 0; i < vs_entry->vertex_inputs.size(); ++i)
@@ -332,11 +398,32 @@ namespace sst::native
         REXLOG_INFO("[sst-native] VS {:016X}: the bound declaration moved inputs to other fetch slots; inputs matched to the live fetches by destination register", vs_entry->hash);
     }
 
+    if (cacheable && !any_unpatched)
+    {
+      if (layout_cache_.size() >= 16384)
+        layout_cache_.clear();
+
+      std::shared_ptr<LayoutCacheEntry> &slot = layout_cache_[layout_key];
+      slot = std::make_shared<LayoutCacheEntry>();
+      LayoutCacheEntry &c = *slot;
+      c.words = live_words;
+      std::copy(fetch_streams, fetch_streams + fetch_stream_count, c.streams);
+      c.stream_count = fetch_stream_count;
+      c.host = host_elements;
+      c.layout = layout;
+      c.computed = computed_fetch;
+      c.position = position_element;
+      std::copy(layout_hash_input, layout_hash_input + layout_words, c.hash_input);
+      c.hash_words = layout_words;
+      c.remapped = remapped;
+      ++stats_.layout_cache_misses;
+    }
+
     d.clk.Switch(kPhOther);
     return true;
   }
 
-  // Indices, decoded with the index buffer's own swap mode: DrawIndexedVertices puts (Common >> 29) & 3 into the index DMA's swap field (0 none, 1 8in16, 2 8in32, 3 16in32), so 16-bit indices are not always 8in16. Also the vertex range they reference
+  // Decode indices and vertex range using Common bits 29-30: 0 none, 1 8in16, 2 8in32, 3 16in32.
   bool Renderer::ReadIndices(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -354,7 +441,7 @@ namespace sst::native
     bool &index_hit = d.index_hit;
     d.clk.Switch(kPhIndices);
 
-    // (the geometry cache records copies)
+    // Geometry cache needs an open command list for copies.
     if (!recording_)
       BeginFrame();
 
@@ -382,13 +469,13 @@ namespace sst::native
       if (LogOnce(0xC100000000000000ull | (index32 ? 4 : 0) | index_endian))
         REXLOG_INFO("[sst-native] index buffer: {}-bit, swap mode {} (Common {:08X})", index32 ? 32 : 16, index_endian, common);
 
-      // Swap whole dwords around the referenced range, then read little-endian
+      // Swap aligned dwords, then read little-endian indices.
       const uint32_t isz = index32 ? 4 : 2;
       const uint32_t first_byte = call.start * isz;
       const uint32_t aligned_begin = first_byte & ~3u;
       const uint32_t aligned_end = (first_byte + call.count * isz + 3) & ~3u;
 
-      // Freed by the game while this draw waited (a model loading): skip it
+      // Skip index data freed while the draw was queued.
       if (!GuestReadable(ib_addr + aligned_begin, aligned_end - aligned_begin))
       {
         ++stats_.skip_data;
@@ -401,10 +488,12 @@ namespace sst::native
 
       ib_src = GuestPtr(base, ib_addr + aligned_begin);
       ib_src_bytes = aligned_end - aligned_begin;
+      d.index_endian = index_endian;
+      d.ib_first = first_byte - aligned_begin;
       const uint32_t restart = index32 ? 0xFFFFFFFFu : 0xFFFFu;
       const bool strip = call.prim == 6 || call.prim == 3;
 
-      // Geometry cache (see the vertex data step): converted indices and their range stay in video memory while the guest index data is unchanged
+      // Cache converted indices and vertex ranges while guest data is unchanged.
       if (!convert && GeoCacheUsable())
       {
         const uint64_t words[5] = {ib_addr, call.start, call.count, (uint64_t(index32) << 8) | (uint64_t(index_endian) << 4) | uint64_t(strip), 0x1D1D1D1Dull};
@@ -424,7 +513,7 @@ namespace sst::native
         }
         else
         {
-          // Write watch (physical views only): stamp, arm, then hash, a write after the stamp is either in the data hashed or changes the stamp
+          // Physical write watch: stamp, arm, then hash to detect intervening writes.
           const uint32_t ib_phys = ib_addr & 0x1FFFFFFFu;
           const bool watch = ib_addr >= 0xA0000000u && ib_addr < 0xE0000000u && !ientry->no_watch && GeoWatchUsable();
           const uint32_t stamp = watch ? write_watch::Stamp(ib_phys + aligned_begin, aligned_end - aligned_begin) : 0;
@@ -482,8 +571,11 @@ namespace sst::native
 
       if (!index_hit)
       {
-        std::vector<uint8_t> raw(aligned_end - aligned_begin);
-        SwapVertexData(index_endian, GuestPtr(base, ib_addr + aligned_begin), raw.data(), raw.size());
+        // Reuse thread-local storage to avoid per-draw zeroing.
+        thread_local std::vector<uint8_t> raw;
+        if (raw.size() < aligned_end - aligned_begin)
+          raw.resize(aligned_end - aligned_begin);
+        SwapVertexData(index_endian, GuestPtr(base, ib_addr + aligned_begin), raw.data(), aligned_end - aligned_begin);
         const uint8_t *src = raw.data() + (first_byte - aligned_begin);
         indices.resize(call.count);
 
@@ -538,7 +630,7 @@ namespace sst::native
     return true;
   }
 
-  // Vertex data: resolve each fetch constant to its guest memory (or the game thread's copy of it)
+  // Resolve fetch constants to guest memory or draw-time copies.
   bool Renderer::ResolveVertexStreams(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -553,7 +645,7 @@ namespace sst::native
     bool &reads_morph = d.reads_morph;
     d.clk.Switch(kPhVertices);
 
-    // Immediate-mode data (BeginVertices/EndVertices): the game's particle helper writes one record per sprite but draws 4 quad-list vertices per record, so its shaders must derive the record index from the vertex index in a way the instruction scan above doesn't see (most likely by rewriting r0 before the vfetch). These draws are few and small: always take the element indices from running the shader on the CPU
+    // Immediate particles use one record per four vertices; always compute fetch indices on the CPU.
     if (call.immediate && !host_elements.empty())
       computed_fetch = true;
 
@@ -568,7 +660,7 @@ namespace sst::native
 
       if (call.up_data && fs.slot == 95)
       {
-        // DrawVerticesUP: stream 0 data comes from the caller's buffer
+        // DrawVerticesUP: stream 0 uses the caller buffer
         if (!PlausibleAddress(call.up_data) || !GuestReadable(call.up_data, call.up_stride * (call.start + call.count)))
         {
           ++stats_.skip_data;
@@ -605,7 +697,7 @@ namespace sst::native
           return false;
         }
 
-        WaitMemexports(phys, phys + size); // background morph output this draw reads
+        WaitMemexports(phys, phys + size); // Wait for background morph output
 
         for (const auto &[mb, me] : memexport_ranges_)
         {
@@ -616,7 +708,7 @@ namespace sst::native
           }
         }
 
-        // Diagnostics for draws reading morph output: is it this frame's, and does the draw stay inside what the morph wrote?
+        // Check whether draws read current morph output within its written range.
         {
           const uint64_t read_begin = uint64_t(phys) + uint64_t(first_vertex) * fs.stride;
           const uint64_t read_end = uint64_t(phys) + (uint64_t(first_vertex) + vertex_count) * fs.stride;
@@ -639,6 +731,7 @@ namespace sst::native
             if (!inside)
             {
               ++stats_.morph_consumer_overrun;
+              NoteMorphPartialRead(read_begin, read_end);
 
               if (LogOnce(0xC700000000000000ull ^ (uint64_t(phys) << 16) ^ read_end))
                 REXLOG_WARN("[sst-native] draw reads past morph output: fetch {:08X} stride {} vertices {}+{} (bytes {:08X}-{:08X})", phys, fs.stride, first_vertex, vertex_count, uint32_t(read_begin), uint32_t(read_end));
@@ -650,7 +743,30 @@ namespace sst::native
             {
               if (read_begin < me && read_end > mb)
               {
+                // Reuse last frame's CPU output or decode GPU-only output directly.
+                if (sst::cvars::gpu_morph_prev.Get())
+                {
+                  const GpuMorphOutput *o = PrevGpuOutput(read_begin, read_end);
+
+                  if (o && !o->gpu_only)
+                  {
+                    ++stats_.morph_prev_cpu;
+                    break;
+                  }
+
+                  if (o && o->gpu && read_begin >= o->begin && read_end <= uint64_t(o->begin) + o->size && !computed_fetch)
+                  {
+                    reads_morph = true;
+                    d.morph_prev_gpu = true;
+                    d.morph_prev_begin = read_begin;
+                    d.morph_prev_end = read_end;
+                    ++stats_.morph_prev_gpu;
+                    break;
+                  }
+                }
+
                 ++stats_.morph_consumer_stale;
+                NoteMorphPartialRead(read_begin, read_end, true);
 
                 if (LogOnce(0xC800000000000000ull ^ (uint64_t(phys) << 16)))
                   REXLOG_WARN("[sst-native] draw reads morph output written last frame, not this one (yet): fetch {:08X} stride {} vertices {}+{}", phys, fs.stride, first_vertex, vertex_count);
@@ -680,8 +796,7 @@ namespace sst::native
         return false;
       }
 
-      // The game thread's copy of the start of this buffer from when the draw was issued (UI sprites: the game rewrites their vertices between draws, and read live a frame later they hold another sprite's). Used when it covers every vertex this draw reads (not for morph output: the renderer
-      // writes that itself, after the game thread copied the buffer)
+      // Use draw-time vertex copies if they cover the read range and are not morph output.
       if (resolved[i].phys && !computed_fetch && !reads_morph)
       {
         for (uint32_t c = 0; c < draw_vertex_copy_count_; ++c)
@@ -702,7 +817,7 @@ namespace sst::native
     return true;
   }
 
-  // Decodes the referenced vertex range into one host stream (16 bytes per input) and binds it
+  // Decode and bind one host stream (16 bytes per input).
   bool Renderer::UploadVertices(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -734,7 +849,7 @@ namespace sst::native
     {
       const uint32_t host_stride = uint32_t(16 * host_elements.size());
 
-      // Geometry cache: decoded vertices stay in video memory while the guest data they came from is unchanged (checked by hash on every use). Data that keeps changing (morph output, dynamic buffers) is marked dynamic and decoded every time as before
+      // Cache decoded vertices by data hash; decode dynamic data each draw.
       GeoEntry *ventry = nullptr;
       uint64_t vhash = 0;
       bool vhit = false;
@@ -786,13 +901,13 @@ namespace sst::native
         }
         else
         {
-          // Write watch: the streams' referenced ranges (physical), stamped, armed, then hashed, a write after the stamp is either in the data hashed or changes the stamp
+          // Stamp, arm, then hash referenced physical ranges to detect intervening writes.
           bool watch = !ventry->no_watch && GeoWatchUsable();
           uint32_t stamp = 0;
 
           for (uint32_t i = 0; watch && i < fetch_stream_count; ++i)
           {
-            if (!resolved[i].phys || resolved[i].src != physical_membase_ + resolved[i].phys) // (not the game thread's draw-time copy: it can be older than the last check)
+            if (!resolved[i].phys || resolved[i].src != physical_membase_ + resolved[i].phys) // Exclude potentially stale draw-time copies
               watch = false;
             else
               stamp += write_watch::Stamp(uint32_t(resolved[i].phys + uint64_t(first_vertex) * fetch_streams[i].stride), vertex_count * fetch_streams[i].stride) * (2 * i + 1);
@@ -816,14 +931,19 @@ namespace sst::native
               ++stats_.geo_watch_arms;
             }
 
-            // One hashing state, reused (creating one per draw allocated)
+            // Reuse the hash state to avoid allocations.
             static thread_local XXH3_state_t *st = XXH3_createState();
+            const auto hash_start = std::chrono::steady_clock::now();
             XXH3_64bits_reset(st);
 
             for (uint32_t i = 0; i < fetch_stream_count; ++i)
+            {
               XXH3_64bits_update(st, resolved[i].src + size_t(first_vertex) * fetch_streams[i].stride, size_t(vertex_count) * fetch_streams[i].stride);
+              stats_.vtx_hash_bytes += size_t(vertex_count) * fetch_streams[i].stride;
+            }
 
             vhash = XXH3_64bits_digest(st);
+            stats_.vtx_hash_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hash_start).count();
 
             if (ventry->hash == vhash && ventry->generation == geo_generation_ && ventry->size)
             {
@@ -847,7 +967,7 @@ namespace sst::native
 
               if (changed && ++ventry->changes >= 2)
               {
-                ventry->dynamic = true; // keeps changing: stop caching it
+                ventry->dynamic = true; // Stop caching dynamic data
                 ventry = nullptr;
               }
               else
@@ -859,6 +979,92 @@ namespace sst::native
         }
       }
 
+      // Reuse decoded morph vertices within a frame until an overlapping memexport write.
+      uint64_t morph_key = 0;
+      uint32_t morph_begin = UINT32_MAX, morph_end = 0;
+
+      if (reads_morph && !computed_fetch && !rect_list && !call.up_data && !capture_active_ && sst::cvars::native_morph_reuse.Get())
+      {
+        if (morph_frame_id_ != submitted_)
+        {
+          morph_frame_id_ = submitted_;
+          morph_decoded_.clear();
+          memexport_writes_.clear();
+        }
+
+        uint64_t words[4 * kMaxStreams + 8 * 16 + 4];
+        uint32_t n = 0;
+        bool ok = true;
+        words[n++] = first_vertex;
+        words[n++] = vertex_count;
+        words[n++] = host_stride;
+
+        for (const HostElement &h : host_elements)
+        {
+          if (n + 3 > std::size(words))
+          {
+            ok = false;
+            break;
+          }
+
+          const FetchElement &f = h.fetch;
+          words[n++] = (uint64_t(f.format) << 32) | (uint64_t(f.is_signed) << 24) | (uint64_t(f.normalized) << 16) | (uint64_t(f.no_zero) << 8) | uint64_t(uint8_t(f.out));
+          words[n++] = (uint64_t(uint32_t(f.exp_adjust)) << 32) | f.offset;
+          words[n++] = (uint64_t(f.sel[0]) << 56) | (uint64_t(f.sel[1]) << 48) | (uint64_t(f.sel[2]) << 40) | (uint64_t(f.sel[3]) << 32) | uint32_t(h.stream);
+        }
+
+        for (uint32_t i = 0; ok && i < fetch_stream_count; ++i)
+        {
+          const uint64_t phys = resolved[i].phys;
+
+          if (!phys || resolved[i].src != physical_membase_ + phys || n + 2 > std::size(words))
+          {
+            ok = false;
+            break;
+          }
+
+          words[n++] = (phys << 8) | resolved[i].endian;
+          words[n++] = fetch_streams[i].stride;
+          const uint64_t b = phys + uint64_t(first_vertex) * fetch_streams[i].stride;
+          const uint64_t e = b + uint64_t(vertex_count) * fetch_streams[i].stride;
+          morph_begin = uint32_t(std::min<uint64_t>(morph_begin, b));
+          morph_end = uint32_t(std::min<uint64_t>(std::max<uint64_t>(morph_end, e), UINT32_MAX));
+        }
+
+        if (ok && morph_begin < morph_end)
+        {
+          morph_key = XXH3_64bits(words, n * sizeof(uint64_t)) | 1;
+
+          if (auto it = morph_decoded_.find(morph_key); it != morph_decoded_.end())
+          {
+            bool written = false;
+
+            for (const MemexportWrite &w : memexport_writes_)
+              if (w.seq > it->second.seq && w.begin < it->second.end && it->second.begin < w.end)
+              {
+                written = true;
+                break;
+              }
+
+            if (!written)
+            {
+              ++stats_.vtx_morph_reused;
+              stats_.vtx_morph_reused_vertices += vertex_count;
+              capture_host_ = nullptr;
+              list_->SetVertexBuffer(0, it->second.gpu, it->second.size, host_stride);
+              list_->SetVertexBuffer(kZeroInputSlot, zero_buffer_->gpu, 256, 0);
+              return true;
+            }
+
+            morph_decoded_.erase(it);
+          }
+        }
+        else
+        {
+          morph_key = 0;
+        }
+      }
+
       if (vhit)
       {
         ++stats_.geo_vertex_hits;
@@ -867,6 +1073,29 @@ namespace sst::native
       }
       else
       {
+        // Decode morph output on the GPU; sample CPU decodes for comparison.
+        bool gpu_check = false;
+        const gfx::GpuAddress gpu_vb = reads_morph && !computed_fetch && !rect_list && !call.up_data ? GpuDecodeVertices(d, host_stride, &gpu_check) : 0;
+
+        // If previous GPU output cannot be decoded, run that memexport on the CPU next frame.
+        if (d.morph_prev_gpu && !gpu_vb)
+        {
+          ++stats_.morph_prev_gpu_failed;
+          NoteMorphPartialRead(d.morph_prev_begin, d.morph_prev_end, true);
+        }
+
+        if (gpu_vb && !gpu_check)
+        {
+          capture_host_ = nullptr;
+          list_->SetVertexBuffer(0, gpu_vb, vertex_count * host_stride, host_stride);
+
+          if (morph_key && morph_decoded_.size() < 4096)
+            morph_decoded_[morph_key] = {gpu_vb, vertex_count * host_stride, memexport_write_seq_, morph_begin, morph_end};
+
+          list_->SetVertexBuffer(kZeroInputSlot, zero_buffer_->gpu, 256, 0);
+          return true;
+        }
+
         const Upload up = Allocate(size_t(vertex_count) * host_stride, 16);
 
         if (!up.cpu)
@@ -876,6 +1105,19 @@ namespace sst::native
         }
 
         uint32_t *out = reinterpret_cast<uint32_t *>(up.cpu);
+        const auto decode_start = std::chrono::steady_clock::now();
+
+        // Count decoded vertices by reason
+        if (computed_fetch)
+          stats_.vtx_decoded_computed += vertex_count;
+        else if (reads_morph)
+          stats_.vtx_decoded_morph += vertex_count;
+        else if (ventry)
+          stats_.vtx_decoded_miss += vertex_count;
+        else if (GeoCacheUsable() && !call.up_data && !rect_list)
+          stats_.vtx_decoded_dynamic += vertex_count;
+        else
+          stats_.vtx_decoded_uncacheable += vertex_count;
 
         if (computed_fetch && ComputeFetchRecords(base, call, vs_obj, vs_entry, first_vertex, vertex_count))
         {
@@ -912,18 +1154,154 @@ namespace sst::native
           if (computed_fetch && LogOnce(0xCC00000000000000ull ^ vs_entry->hash))
             REXLOG_WARN("[sst-native] VS {:016X}: running it on the CPU for its fetch indices failed; vertices fetched in order instead", vs_entry->hash);
 
-          for (uint32_t v = 0; v < vertex_count; ++v)
+          // Fast path: mask/OR 32-bit float words (no exponent adjustment, endian 0 or 2); otherwise use DecodeElement.
+          struct PlanElem
           {
-            for (const HostElement &h : host_elements)
+            const uint8_t *base; // First vertex element
+            size_t stride;
+            uint32_t off[4], keep[4], konst[4]; // word i = (load(base + off[i]) & keep[i]) | konst[i]
+            uint32_t swap;                      // Byte-swap loads (8-in-32)
+            const FetchElement *decode;         // Non-null: use DecodeElement with endian
+            uint32_t endian;
+          };
+
+          PlanElem plan[16];
+          size_t plan_n = 0;
+          bool fast = sst::cvars::native_vertex_fast_path.Get() && host_elements.size() <= 16;
+          uint32_t fast_elements = 0;
+
+          for (const HostElement &h : host_elements)
+          {
+            if (!fast)
+              break;
+
+            const FetchElement &f = h.fetch;
+            const ResolvedStream &rs = resolved[h.stream];
+            const size_t stride = fetch_streams[h.stream].stride;
+            const uint8_t *vertex0 = rs.src + size_t(first_vertex) * stride;
+            // Xenos float formats: 36 scalar, 37 float2, 57 float3, 38 float4
+            const int n = f.format == 36 ? 1 : f.format == 37 ? 2
+                                           : f.format == 57   ? 3
+                                           : f.format == 38   ? 4
+                                                              : 0;
+            PlanElem &e = plan[plan_n++];
+            e = {};
+            e.stride = stride;
+
+            if (!n || f.exp_adjust || f.out == FetchElement::Out::kUint || (rs.endian != 0 && rs.endian != 2))
             {
-              const FetchStream &fs = fetch_streams[h.stream];
-              const ResolvedStream &rs = resolved[h.stream];
-              DecodeElement(h.fetch, rs.endian, rs.src + size_t(first_vertex + v) * fs.stride, out);
-              out += 4;
+              e.base = vertex0;
+              e.decode = &f;
+              e.endian = rs.endian;
+              continue;
+            }
+
+            ++fast_elements;
+            e.base = vertex0 + f.offset;
+            e.swap = rs.endian == 2;
+
+            for (int i = 0; i < 4; ++i)
+            {
+              const uint8_t sel = f.sel[i] < 6 ? f.sel[i] : 4;
+
+              if (sel < n)
+              {
+                e.off[i] = 4u * sel;
+                e.keep[i] = ~0u;
+              }
+              else
+              {
+                e.konst[i] = sel == 5 ? 0x3F800000u : 0u; // Mask out the first loaded word
+              }
+            }
+          }
+
+          // Log morph draws without fast-path elements once per vertex shader.
+          if (!fast_elements && reads_morph && vs_entry && LogOnce(0xCD00000000000000ull ^ vs_entry->hash))
+          {
+            std::string elems;
+
+            for (const HostElement &h : host_elements)
+              elems += std::format(" fmt {} endian {} exp {} out {};", h.fetch.format, resolved[h.stream].endian, h.fetch.exp_adjust, int(h.fetch.out));
+
+            REXLOG_INFO("[sst-native] vertex fast path: morph-output draw (VS {:016X}) has no float elements it can take:{}", vs_entry->hash, elems);
+          }
+
+          fast = fast && fast_elements;
+
+          if (fast)
+          {
+            const auto decode = [&plan, plan_n](uint32_t v0, uint32_t v1, uint32_t *o)
+            {
+              for (uint32_t v = v0; v < v1; ++v)
+              {
+                for (size_t k = 0; k < plan_n; ++k)
+                {
+                  const PlanElem &e = plan[k];
+                  const uint8_t *p = e.base + size_t(v) * e.stride;
+
+                  if (e.decode)
+                  {
+                    DecodeElement(*e.decode, e.endian, p, o);
+                  }
+                  else
+                  {
+                    for (int i = 0; i < 4; ++i)
+                    {
+                      uint32_t x;
+                      std::memcpy(&x, p + e.off[i], 4);
+                      x = e.swap ? __builtin_bswap32(x) : x;
+                      o[i] = (x & e.keep[i]) | e.konst[i];
+                    }
+                  }
+
+                  o += 4;
+                }
+              }
+            };
+
+            // Split large decodes across workers and caller; wait before returning.
+            const uint32_t words = uint32_t(plan_n) * 4;
+
+            if (vertex_count >= kParallelDecodeMin && sst::cvars::native_parallel_decode.Get() && !capture_active_)
+            {
+              if (!decode_pool_)
+                decode_pool_ = std::make_unique<ParallelPool>(2);
+
+              const uint32_t parts = std::min(decode_pool_->threads() + 1, (vertex_count + kParallelDecodeMin / 2 - 1) / (kParallelDecodeMin / 2));
+              const uint32_t chunk = (vertex_count + parts - 1) / parts;
+              decode_pool_->Run(parts, [&](uint32_t part)
+                                {
+                const uint32_t v0 = part * chunk, v1 = std::min(vertex_count, v0 + chunk);
+
+                if (v0 < v1)
+                  decode(v0, v1, out + size_t(v0) * words); });
+              ++stats_.vtx_parallel_draws;
+            }
+            else
+            {
+              decode(0, vertex_count, out);
+            }
+
+            out += size_t(vertex_count) * words;
+            stats_.vtx_decoded_fast += vertex_count;
+          }
+          else
+          {
+            for (uint32_t v = 0; v < vertex_count; ++v)
+            {
+              for (const HostElement &h : host_elements)
+              {
+                const FetchStream &fs = fetch_streams[h.stream];
+                const ResolvedStream &rs = resolved[h.stream];
+                DecodeElement(h.fetch, rs.endian, rs.src + size_t(first_vertex + v) * fs.stride, out);
+                out += 4;
+              }
             }
           }
         }
 
+        stats_.vtx_decode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_start).count();
         DebugAfterVertexDecode(d, up.cpu);
         capture_host_ = capture_active_ ? reinterpret_cast<const float *>(up.cpu) : nullptr;
         gfx::GpuAddress vb_address = up.gpu;
@@ -931,7 +1309,7 @@ namespace sst::native
 
         if (rect_list)
         {
-          // RECTLIST: each 3 vertices are corners of a rectangle; the GPU makes the 4th. Find the right-angle corner c (by the positions) and add the opposite corner a + b - c (all float inputs, which the full-screen passes' vertex shaders pass through or transform linearly)
+          // RECTLIST: find the right-angle corner c; reconstruct the fourth vertex as a + b - c.
           const uint32_t rects = vertex_count / 3;
           const uint32_t floats = host_stride / 4;
           const Upload ex = Allocate(size_t(std::max(rects, 1u)) * 4 * host_stride, 16);
@@ -989,7 +1367,16 @@ namespace sst::native
           vb_size = rects * 4 * host_stride;
         }
 
+        if (gpu_vb && !rect_list)
+        {
+          GpuDecodeCheck(up.cpu, vb_size);
+          vb_address = gpu_vb;
+        }
+
         list_->SetVertexBuffer(0, vb_address, vb_size, host_stride);
+
+        if (morph_key && !rect_list && morph_decoded_.size() < 4096)
+          morph_decoded_[morph_key] = {vb_address, vb_size, memexport_write_seq_, morph_begin, morph_end};
 
         if (ventry)
         {
@@ -1003,7 +1390,7 @@ namespace sst::native
     return true;
   }
 
-  // The index buffer: RECTLIST / TRIFAN / QUADLIST converted to triangle lists, cached, or swapped and uploaded
+  // Convert RECTLIST / TRIFAN / QUADLIST, then cache or upload indices.
   bool Renderer::UploadIndices(DrawContext &d)
   {
     const DrawCall &call = d.call;
@@ -1039,7 +1426,7 @@ namespace sst::native
     }
     else if (convert)
     {
-      // Source indices relative to first_vertex
+      // Indices relative to first_vertex
       auto source = [&](uint32_t i) -> uint32_t
       {
         return call.indexed ? indices[i] - vmin : i;
@@ -1068,6 +1455,10 @@ namespace sst::native
       list_->SetIndexBuffer(up.gpu, uint32_t(converted.size() * 4), DXGI_FORMAT_R32_UINT);
       draw_count = uint32_t(converted.size());
       draw_indexed = true;
+    }
+    else if (call.indexed && BindLod(d))
+    {
+      // Welded / simplified model indices (model_lod.h)
     }
     else if (call.indexed && index_hit)
     {
@@ -1106,6 +1497,333 @@ namespace sst::native
       }
     }
 
+    return true;
+  }
+
+  // Build model LOD off-thread (sst_native_lod_budget): weld eligible triangle lists; simplify courts/NPCs at MEDIUM or LOW, characters at LOW. True: indices bound and draw_count set.
+  bool Renderer::BindLod(DrawContext &d)
+  {
+    const DrawCall &call = d.call;
+    const int detail = std::clamp(sst::cvars::model_detail.Get(), 0, 2);
+    // Simplify morph snapshots at LOW; never weld changing morph vertices.
+    const bool morph = d.reads_morph;
+    const bool weld = sst::cvars::native_weld.Get() && !morph;
+
+    if ((!weld && detail >= 2) || (morph && detail != 0) || !call.indexed || d.convert || d.rect_list || call.prim != 4 || d.computed_fetch || !d.ientry || !d.ihash || !d.ib_src || !(in_scene_pass_ || in_shadow_pass_) || !d.fetch_stream_count || d.vmax < d.vmin || call.count < 3)
+      return false;
+
+    const uint32_t stream_base = FirstStreamPhys(d);
+    const uint32_t file = ModelFileId(stream_base);
+
+    if (!file || file >= model_names_.size() || model_names_[file].empty())
+      return false;
+
+    const std::string &name = model_names_[file];
+    const bool skinned = Skinned(d.vs_entry);
+    // Unknown model files: allow only non-morph skinned NPC draws.
+    const bool unknown_file = name.rfind("(not a known", 0) == 0;
+
+    if (name[0] == '(' && !(unknown_file && skinned && !morph))
+      return false;
+
+    const bool character = name.rfind("characters\\", 0) == 0;
+    const bool npc = skinned && !morph && (unknown_file || name.rfind("stadium\\", 0) == 0);
+    // Court vertices must start and end within the same model file.
+    const bool court = !npc && name.rfind("stadium\\", 0) == 0 && d.fetch_stream_count &&
+                       ModelFileId(stream_base + d.first_vertex * d.fetch_streams[0].stride) == file &&
+                       ModelFileId(stream_base + (d.first_vertex + (d.vmax - d.vmin) + 1) * d.fetch_streams[0].stride - 1) == file;
+    // Use tighter error for selected characters to prevent intersecting parts (sst_model_lod_tight_chars / sst_model_lod_error_tight).
+    bool tight = false;
+
+    if (character)
+    {
+      const std::string list = sst::cvars::model_lod_tight_chars.Get();
+      size_t at = 0;
+
+      while (at < list.size() && !tight)
+      {
+        size_t end = list.find(',', at);
+
+        if (end == std::string::npos)
+          end = list.size();
+
+        const std::string who = list.substr(at, end - at);
+        tight = !who.empty() && name.find("characters\\" + who + "\\") == 0;
+        at = end + 1;
+      }
+    }
+
+    bool simplify = ((court || npc) && detail <= 1) || (character && detail == 0);
+
+    if (morph && !character)
+      return false;
+
+    // Restrict simplification to opaque draws to avoid warped skies and alpha-tested details.
+    if (simplify && sst::cvars::model_lod_opaque_only.Get())
+    {
+      const PipelineKey &key = d.key;
+      int kept = -1;
+
+      // Allow blended, depth-writing court draws only with sst_model_lod_blended_court.
+      const bool blended = key.color_mask && (key.blend & 0xFFFF) != 0x0001;
+
+      // Log excluded blended draws
+      if (blended && key.depth_write && !(court && sst::cvars::model_lod_blended_court.Get()))
+      {
+        static std::unordered_set<uint64_t> s_seen;
+        static uint32_t s_logged = 0;
+
+        if (s_logged < 24 && s_seen.insert(d.ihash ^ uint64_t(call.count) << 40).second)
+        {
+          ++s_logged;
+          REXLOG_INFO("[sst-native] model detail: a blended draw with depth writes from {} ({}{}, {} triangles, VS {:016X}, vertices at {:08X}) - {}", name,
+                      court ? "court" : npc     ? "animated"
+                                    : character ? "character"
+                                                : "other",
+                      skinned ? ", skinned" : "", call.count / 3,
+                      d.vs_entry ? d.vs_entry->hash : 0, FirstStreamPhys(d),
+                      court && sst::cvars::model_lod_blended_court.Get() ? "simplified" : "kept whole");
+        }
+      }
+
+      if ((d.colorcontrol >> 3) & 1)
+        kept = 0;
+      else if (blended && (!key.depth_write || !court || !sst::cvars::model_lod_blended_court.Get()))
+        kept = 1;
+      else if (!key.depth_enable || !key.depth_write)
+        kept = 2;
+      else if (in_scene_pass_ && (key.depth_bias || key.slope_bias != 0.0f))
+        kept = 3;
+
+      if (kept >= 0)
+      {
+        ++stats_.lod_kept[kept];
+        simplify = false;
+      }
+    }
+
+    if (simplify)
+    {
+      ++stats_.lod_simplified[court ? 0 : npc ? 1
+                                              : 2];
+      stats_.lod_unknown_files += npc && unknown_file;
+    }
+
+    // Include vertex bytes in unknown-file keys to detect reused memory.
+    if (unknown_file && !simplify)
+      return false;
+
+    if (!weld && !simplify)
+      return false;
+
+    if (!lod_builder_)
+      lod_builder_ = std::make_unique<model_lod::Builder>();
+
+    // Invalidate LOD results when loaded model files change.
+    if (const uint32_t loads = sst::court::GpuFileLoads(); loads != lod_file_loads_)
+    {
+      lod_file_loads_ = loads;
+      lod_entries_.clear();
+    }
+
+    // Collect completed builds
+    {
+      thread_local std::vector<model_lod::Result> results;
+      results.clear();
+      lod_builder_->Take(results);
+
+      for (model_lod::Result &r : results)
+      {
+        auto it = lod_entries_.find(r.key);
+
+        if (it == lod_entries_.end())
+          continue;
+
+        LodEntry &e = it->second;
+
+        // Retry unwritten morph snapshots up to eight times.
+        if (r.retry)
+        {
+          e.state = 4;
+          ++e.retries;
+          continue;
+        }
+
+        e.state = r.useful ? 2 : 3;
+        e.indices = std::move(r.indices);
+        e.tris_before = r.triangles_before;
+        e.tris_after = r.triangles_after;
+        ++stats_.lod_built;
+        stats_.lod_build_ms += r.ms;
+        stats_.lod_useless += !r.useful;
+
+        if (r.useful && lod_logged_ < 24)
+        {
+          ++lod_logged_;
+          REXLOG_INFO("[sst-native] model detail: a draw of {}: {} -> {} triangles, {} -> {} vertices shaded (error {:.4f}, {:.2f} ms)", name, r.triangles_before, r.triangles_after,
+                      r.vertices_before, r.vertices_after, r.error, r.ms);
+        }
+      }
+    }
+
+    // LOD ratios and error limits by model type
+    const float ratio = float(court ? sst::cvars::model_lod_ratio.Get() : npc ? sst::cvars::model_lod_ratio_npc.Get()
+                                                                              : sst::cvars::model_lod_ratio_char.Get());
+    const float error = float(court ? sst::cvars::model_lod_error_court.Get() : npc ? sst::cvars::model_lod_error_npc.Get()
+                                                                            : tight ? sst::cvars::model_lod_error_tight.Get()
+                                                                                    : sst::cvars::model_lod_error.Get());
+    uint64_t content = 0;
+
+    if (unknown_file && d.fetch_stream_count && d.resolved[0].src)
+    {
+      const uint64_t begin = uint64_t(d.first_vertex) * d.fetch_streams[0].stride, bytes = uint64_t(d.vmax - d.vmin + 1) * d.fetch_streams[0].stride;
+
+      if (begin + bytes <= d.resolved[0].size)
+        content = XXH3_64bits(d.resolved[0].src + begin, size_t(bytes));
+    }
+
+    uint64_t words[16 + 3 * kMaxStreams] = {d.ihash, call.start, call.count, call.base_vertex, d.vmin, d.vmax, d.index32, d.key.layout_hash, uint64_t(weld) | uint64_t(simplify) << 1,
+                                            std::bit_cast<uint32_t>(ratio), std::bit_cast<uint32_t>(error), lod_file_loads_, d.fetch_stream_count, content,
+                                            std::bit_cast<uint64_t>(sst::cvars::model_lod_uv_weight.Get()), 0};
+    size_t nw = 16;
+
+    for (uint32_t i = 0; i < d.fetch_stream_count && i < kMaxStreams; ++i)
+    {
+      words[nw++] = d.resolved[i].phys;
+      words[nw++] = d.fetch_streams[i].stride;
+      words[nw++] = d.resolved[i].endian;
+    }
+
+    const uint64_t key = XXH3_64bits(words, nw * sizeof(uint64_t));
+    auto [it, added] = lod_entries_.try_emplace(key);
+    LodEntry &e = it->second;
+
+    if (added || (e.state == 4 && e.retries < 8))
+    {
+      const uint32_t count = d.vmax - d.vmin + 1;
+
+      if (lod_frame_ != submitted_)
+      {
+        lod_frame_ = submitted_;
+        lod_budget_used_ = 0;
+      }
+
+      if (lod_budget_used_ + count > uint32_t(std::max(sst::cvars::native_lod_budget.Get(), 1000)) || lod_entries_.size() > 50000)
+      {
+        if (added)
+          lod_entries_.erase(it); // Retry next frame
+
+        return false;
+      }
+
+      lod_budget_used_ += count;
+      auto job = std::make_unique<model_lod::Job>();
+      job->key = key;
+      job->weld = weld;
+      job->simplify = simplify;
+      job->loose = simplify && (character || npc);
+      job->snapshot = morph;
+      job->ratio = ratio;
+      job->error = error;
+      job->uv_weight = float(std::max(sst::cvars::model_lod_uv_weight.Get(), 0.0));
+      job->vertex_count = count;
+      job->vmin = d.vmin;
+
+      // Indices relative to vmin, copied or decoded using the guest swap mode.
+      job->indices.resize(call.count);
+
+      if (d.indices.size() == call.count)
+      {
+        for (uint32_t i = 0; i < call.count; ++i)
+          job->indices[i] = d.indices[i] - d.vmin;
+      }
+      else
+      {
+        thread_local std::vector<uint8_t> raw;
+        raw.resize(d.ib_src_bytes);
+        SwapVertexData(d.index_endian, d.ib_src, raw.data(), d.ib_src_bytes);
+        const uint8_t *src = raw.data() + d.ib_first;
+
+        for (uint32_t i = 0; i < call.count; ++i)
+        {
+          uint32_t v;
+
+          if (d.index32)
+          {
+            std::memcpy(&v, src + 4 * i, 4);
+          }
+          else
+          {
+            uint16_t h;
+            std::memcpy(&h, src + 2 * i, 2);
+            v = h;
+          }
+
+          job->indices[i] = v >= d.vmin && v <= d.vmax ? v - d.vmin : 0;
+        }
+      }
+
+      for (uint32_t i = 0; i < d.fetch_stream_count && i < kMaxStreams; ++i)
+      {
+        model_lod::Stream s;
+        s.stride = d.fetch_streams[i].stride;
+        s.endian = d.resolved[i].endian;
+        const uint64_t begin = uint64_t(d.first_vertex) * s.stride, bytes = uint64_t(count) * s.stride;
+
+        if (d.resolved[i].src && begin + bytes <= d.resolved[i].size)
+        {
+          s.bytes.resize(size_t(bytes) + 16, 0);
+          std::memcpy(s.bytes.data(), d.resolved[i].src + begin, size_t(bytes));
+        }
+
+        job->streams.push_back(std::move(s));
+      }
+
+      for (size_t h = 0; h < d.host_elements.size(); ++h)
+      {
+        const DrawContext::HostElement &he = d.host_elements[h];
+
+        if (he.stream < 0)
+          continue;
+
+        if (int(h) == d.position_element)
+          job->position = int(job->elements.size());
+
+        job->elements.push_back({he.fetch, he.stream, he.usage});
+      }
+
+      e.state = 1;
+      ++stats_.lod_jobs;
+      lod_builder_->Submit(std::move(job));
+      return false;
+    }
+
+    if (e.state != 2 || e.indices.empty())
+      return false;
+
+    const uint32_t bytes = uint32_t(e.indices.size() * 4);
+
+    if (e.geo.size == bytes && e.geo.generation == geo_generation_)
+    {
+      list_->SetIndexBuffer(GeoAddress(e.geo), bytes, DXGI_FORMAT_R32_UINT);
+    }
+    else
+    {
+      const Upload up = Allocate(bytes, 16);
+
+      if (!up.cpu)
+        return false;
+
+      std::memcpy(up.cpu, e.indices.data(), bytes);
+      list_->SetIndexBuffer(up.gpu, bytes, DXGI_FORMAT_R32_UINT);
+      GeoStore(e.geo, up, bytes);
+    }
+
+    d.draw_count = uint32_t(e.indices.size());
+    d.draw_indexed = true;
+    ++stats_.lod_draws;
+    stats_.lod_triangles_before += e.tris_before;
+    stats_.lod_triangles_after += e.tris_after;
     return true;
   }
 }

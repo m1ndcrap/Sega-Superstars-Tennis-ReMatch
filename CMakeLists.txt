@@ -1,27 +1,47 @@
 # sst_rematch - ReXGlue Recompiled Project
 
-# SDK boilerplate lives in generated/rexglue.cmake
-
 cmake_minimum_required(VERSION 3.25)
-project(sst_rematch LANGUAGES CXX)
+# The release version (GitHub release tag v<version>): bump it here for each release
+project(sst_rematch VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-include(generated/rexglue.cmake)
+set(REXSDK_DIR "" CACHE PATH "ReXGlue SDK v0.12.0 source tree")
+include(cmake/sdk_copy.cmake)
+
+if(REXSDK_DIR)
+  add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+else()
+  find_package(rexglue 0.12.0 REQUIRED CONFIG)
+endif()
+
+# Runs codegen (generated/default) as part of the build
+rexglue_project(sst_rematch OUTPUT_DIR generated/default)
+
+# iOS can't run codegen without a host rexglue tool, so it needs generated/ from a desktop build
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
+  get_target_property(_sst_codegen_tool rex::rexglue IMPORTED_LOCATION)
+  if(_sst_codegen_tool STREQUAL "/usr/bin/true")
+    message(FATAL_ERROR "sst_rematch: generated/default has no recompiled code, and this iOS build has no host rexglue tool to make it. "
+                        "Copy the generated folder from a Windows, Linux or macOS build of this tree, or set REXGLUE_HOST_REXGLUE to a Linux / macOS rexglue")
+  endif()
+endif()
 
 # Sources
 set(SSTREMATCH_SOURCES
   src/main.cpp
-  src/audio/silent_fallback.cpp
   src/gpu/d3d_trace.cpp
   src/menu/graphics_menu.cpp
+  src/menu/extras_settings.cpp
   src/menu/video_settings.cpp
   src/menu/video_page.cpp
   src/menu/natives.cpp
   src/menu/controls_page.cpp
   src/menu/script_start.cpp
   src/menu/scene_files.cpp
+  src/menu/scene_hud_patches.cpp
+  src/menu/scene_menu_patches.cpp
   src/menu/menu_texts.cpp
   src/menu/camera_aspect.cpp
   src/menu/achievements.cpp
@@ -33,32 +53,101 @@ set(SSTREMATCH_SOURCES
   src/menu/scene_format.cpp
   src/menu/scene_widen.cpp
   src/menu/scene_rows.cpp
+  src/menu/scene_settings_row.cpp
   src/menu/scene_achievements.cpp
   src/menu/script_asm.cpp
   src/menu/main_menu_quit.cpp
+  src/menu/settings_row.cpp
   src/menu/vs_screen.cpp
+  src/menu/touch_menus.cpp
+  src/menu/touch/common.cpp
+  src/menu/touch/main_menu.cpp
+  src/menu/touch/char_select.cpp
+  src/menu/touch/match_setup.cpp
+  src/menu/touch/option_lists.cpp
+  src/menu/touch/results.cpp
+  src/menu/touch/pause_menu.cpp
+  src/menu/touch/match_hud.cpp
+  src/menu/touch/ball_hud.cpp
+  src/menu/touch/message_box.cpp
+  src/menu/touch/name_entry.cpp
+  src/menu/touch/ball_menu.cpp
+  src/menu/touch/mission_list.cpp
+  src/menu/touch/generic_menus.cpp
+  src/menu/touch/input_trace.cpp
+  src/menu/planet_map.cpp
   src/menu/shadow_aspect.cpp
   src/movie/movie_debug.cpp
   src/movie/movie_audio.cpp
+  src/movie/movie_native.cpp
+  src/movie/movie_hw_apple.cpp
+  src/movie/movie_hw_linux.cpp
+  src/movie/movie_hw_win.cpp
   src/input/devices.cpp
   src/input/key_bindings.cpp
+  src/input/touch_controls.cpp
+  src/input/touch/common.cpp
+  src/input/touch/layout.cpp
+  src/input/touch/help_panel.cpp
+  src/input/touch/layout_editor.cpp
+  src/input/touch/menu_widgets.cpp
+  src/input/touch/events.cpp
+  src/input/touch/pad_state.cpp
+  src/input/touch/pad_draw.cpp
+  src/input/haptics.cpp
   src/game/court_collision.cpp
+  src/game/frame_rate.cpp
+  src/game/effects_reset.cpp
+  src/game/music_trace.cpp
+  src/game/ring_monitor_fritz.cpp
+  src/game/virtua_squad_aim.cpp
+  src/game/court_detail.cpp
+  src/game/heap_guard.cpp
   src/game/hit_history_guard.cpp
   src/debug/crash_log.cpp
+  src/debug/thread_dump.cpp
+  src/debug/guest_heaps.cpp
+  src/perf/cpu_waits.cpp
+  src/perf/thread_cpu.cpp
+  src/perf/thermal.cpp
   src/debug/scene_guard.cpp
   src/input/cursor.cpp
   src/input/lightbar.cpp
   src/window/window_fit.cpp
 )
 
-# The native renderer uses D3D12 or Vulkan on Windows, Vulkan on Linux
-if(UNIX AND NOT APPLE AND REXGLUE_USE_VULKAN)
+# Where the recomp keeps its files
+list(APPEND SSTREMATCH_SOURCES src/platform/paths.cpp src/platform/cvars.cpp)
+
+# The native renderer uses D3D12 or Vulkan on Windows, Vulkan on Linux and macOS (MoltenVK), Metal on iOS. SST_NATIVE_POSIX covers all but Windows...
+# SST_NATIVE_LINUX / SST_NATIVE_MAC the parts that differ (iOS takes the macOS paths, plus SST_NATIVE_IOS)
+if(UNIX)
+  set(SST_NATIVE_POSIX ON)
+else()
+  set(SST_NATIVE_POSIX OFF)
+endif()
+
+if(SST_NATIVE_POSIX AND NOT APPLE)
   set(SST_NATIVE_LINUX ON)
 else()
   set(SST_NATIVE_LINUX OFF)
 endif()
 
-if(WIN32 OR SST_NATIVE_LINUX)
+if(SST_NATIVE_POSIX AND APPLE)
+  set(SST_NATIVE_MAC ON)
+else()
+  set(SST_NATIVE_MAC OFF)
+endif()
+
+# iOS (preset ios-arm64-release): the macOS code paths (SST_NATIVE_MAC) plus SST_NATIVE_IOS for what differs
+# Nothing built here can run on the Mac doing the build, so there is no shader baking and no DXC. The SPIR-V shader packs come from a macOS (or Linux / Windows Vulkan) build (SST_SPIRV_PACK_DIR), and only shaders in them are drawn
+if(SST_NATIVE_MAC AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(SST_NATIVE_IOS ON)
+else()
+  set(SST_NATIVE_IOS OFF)
+endif()
+
+if(WIN32 OR SST_NATIVE_POSIX)
   # Game-thread capture (native, capture*, write_watch), render thread, renderer*
   list(APPEND SSTREMATCH_SOURCES
     src/gpu/native/native.cpp
@@ -69,6 +158,7 @@ if(WIN32 OR SST_NATIVE_LINUX)
     src/gpu/native/render_thread.cpp
     src/gpu/native/write_watch.cpp
     src/gpu/native/dxc.cpp
+    src/gpu/native/gfx/hlsl_kernels.cpp
     src/gpu/native/renderer.cpp
     src/gpu/native/renderer_targets.cpp
     src/gpu/native/renderer_present.cpp
@@ -79,18 +169,26 @@ if(WIN32 OR SST_NATIVE_LINUX)
     src/gpu/native/renderer_constants.cpp
     src/gpu/native/renderer_textures.cpp
     src/gpu/native/renderer_geometry.cpp
+    src/gpu/native/app_memory.cpp
     src/gpu/native/renderer_memexport.cpp
+    src/gpu/native/renderer_gpu_memexport.cpp
     src/gpu/native/renderer_profile.cpp
     src/gpu/native/renderer_debug.cpp
     src/gpu/native/shader_cache.cpp
     src/gpu/native/vertex_format.cpp
     src/gpu/native/memexport.cpp
+    src/gpu/native/memexport_gpu.cpp
     src/gpu/native/cpu_shader.cpp
     src/gpu/native/ucode_analysis.cpp
-    src/gpu/native/xenos_ucode_tables.cpp
     src/gpu/native/texture_cache.cpp
     src/gpu/native/guest_watch.cpp
     src/gpu/native/hitch_profiler.cpp
+    src/gpu/native/model_lod.cpp
+    src/gpu/native/shadow_skip.cpp
+    src/gpu/native/shadow_skip_hooks.cpp
+    src/gpu/native/renderer_backdrop.cpp
+    thirdparty/meshoptimizer/simplifier.cpp
+    thirdparty/meshoptimizer/allocator.cpp
     src/gpu/native/prompts.cpp
     src/gpu/native/prompt_image.cpp
     src/gpu/native/prompt_keys.cpp
@@ -105,9 +203,24 @@ if(WIN32 OR SST_NATIVE_LINUX)
     )
   endif()
 
-  # Vulkan backend of the native renderer (sst_gpu_api = vulkan), with an SDK built with REXGLUE_USE_VULKAN
-  if(REXGLUE_USE_VULKAN)
+  # Vulkan backend of the native renderer (sst_gpu_api = vulkan) for all platforms other than iOS since iOS only has the Metal backend
+  if(NOT SST_NATIVE_IOS)
     list(APPEND SSTREMATCH_SOURCES src/gpu/native/gfx/vulkan/vulkan_gfx.cpp)
+    set(SST_VULKAN_RENDERER ON)
+  else()
+    set(SST_VULKAN_RENDERER OFF)
+  endif()
+
+  # iOS only has the Metal backend and the graphics driver's Metal provider (src/gpu/driver/metal_presenter.cpp)
+  if(SST_NATIVE_IOS)
+    list(APPEND SSTREMATCH_SOURCES
+      src/gpu/native/gfx/metal/metal_gfx.cpp
+      src/gpu/native/gfx/metal/metal_shaders.cpp
+      src/gpu/native/gfx/metal/metal_cpp.cpp
+    )
+    set(SST_METAL ON)
+  else()
+    set(SST_METAL OFF)
   endif()
 else()
   list(APPEND SSTREMATCH_SOURCES src/gpu/native/native_stub.cpp)
@@ -121,15 +234,48 @@ else()
   add_executable(sst_rematch ${SSTREMATCH_SOURCES})
 endif()
 
+target_compile_definitions(sst_rematch PRIVATE SST_VERSION="${sst_rematch_VERSION}")
 target_include_directories(sst_rematch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-if(WIN32 OR SST_NATIVE_LINUX)
+# The simplifier featured in meshoptimizer... This creates low poly models at runtime that can be toggled on to help with performance/power usage on mobile/low end devices
+target_include_directories(sst_rematch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/meshoptimizer)
+
+if(SST_METAL)
+  set(_spvc "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/spirv-cross")
+  add_library(sst_spirv_cross STATIC
+    ${_spvc}/spirv_cfg.cpp
+    ${_spvc}/spirv_cross.cpp
+    ${_spvc}/spirv_cross_parsed_ir.cpp
+    ${_spvc}/spirv_glsl.cpp
+    ${_spvc}/spirv_msl.cpp
+    ${_spvc}/spirv_parser.cpp
+  )
+  target_include_directories(sst_spirv_cross PUBLIC "${_spvc}")
+  target_compile_options(sst_spirv_cross PRIVATE -w)
+  target_link_libraries(sst_rematch PRIVATE sst_spirv_cross)
+  target_include_directories(sst_rematch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/metal-cpp")
+  target_compile_definitions(sst_rematch PRIVATE SST_HAS_METAL=1)
+  set_source_files_properties(src/gpu/native/gfx/metal/metal_gfx.cpp src/gpu/native/gfx/metal/metal_cpp.cpp src/gpu/driver/metal_presenter.cpp PROPERTIES COMPILE_OPTIONS "-fblocks")
+  target_link_libraries(sst_rematch PRIVATE "-framework Foundation")
+endif()
+
+# The converted movies' hardware decoder using VideoToolbox's C API
+if(APPLE)
+  target_link_libraries(sst_rematch PRIVATE "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+endif()
+
+if(WIN32 OR SST_NATIVE_POSIX)
   target_compile_definitions(sst_rematch PRIVATE SST_NATIVE_RENDERER=1)
+endif()
+
+if(SST_VULKAN_RENDERER)
+  target_compile_definitions(sst_rematch PRIVATE SST_HAS_VULKAN_RENDERER=1)
 endif()
 
 # src/input/lightbar.cpp writes the PlayStation pads' HID output reports; src/window/window_fit.cpp subclasses the game window (comctl32)
 if(WIN32)
   target_link_libraries(sst_rematch PRIVATE hid setupapi ole32 comctl32)
+  target_link_libraries(sst_rematch PRIVATE mfplat mfuuid d3d11) # the converted movies' decoder (src/movie/movie_hw_win.cpp: Media Foundation, DXVA)
 endif()
 
 # Linker map next to the exe: turns the "sst_rematch.exe+0x..." frames of a crash report (sst_crash.txt) into function names
@@ -137,79 +283,73 @@ if(WIN32 AND (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"))
   target_link_options(sst_rematch PRIVATE "LINKER:/MAP:$<TARGET_FILE_DIR:sst_rematch>/sst_rematch.map")
 endif()
 
-# src/input/devices.cpp builds the SDK's input drivers itself; sdl_input_driver.h includes SDL3's headers (types only - the driver code lives in rexruntime)
-if(TARGET SDL3::SDL3)
-  target_include_directories(sst_rematch PRIVATE $<TARGET_PROPERTY:SDL3::SDL3,INTERFACE_INCLUDE_DIRECTORIES>)
-elseif(REXSDK_DIR)
-  target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/thirdparty/sdl3/include)
-endif()
+# SDL3 (the window, input, the iOS app events): the SDK's shared copy (the one its UI driver uses)
+target_link_libraries(sst_rematch PRIVATE SDL3::SDL3)
 
-# This native renderer GPU plugin is the SDK's generic GPU front end (command buffer, registers, fences, interrupts, vsync, swap) with our backend, which draws nothing itself: the native renderer (src/gpu/native) records the game's D3D calls instead. It is the only GPU on Windows. The SDK's emulated GPU (rexgpu-xenos) is not built or shipped there; other platforms, which have no D3D12, still use it
-if(WIN32 OR SST_NATIVE_LINUX)
+# The native renderer's graphics driver is a code module of the exe (src/gpu/driver) built on the SDK's shared Xenos code (rexgpu-xenos-base: PM4, registers, fences, interrupts, vblanks) and its host presenters, with a command processor that draws nothing while the native renderer (src/gpu/native)
+# records the game's D3D calls instead, and the driver presents its frame
+if(WIN32 OR SST_NATIVE_POSIX)
   if(NOT REXSDK_DIR)
-    message(FATAL_ERROR "sst_rematch: the native renderer's GPU plugin is built from the SDK sources; set REXSDK_DIR")
+    message(FATAL_ERROR "sst_rematch: the graphics driver is built from the SDK sources; set REXSDK_DIR")
   endif()
 
-  if(TARGET rexgpu-xenos)
-    set_target_properties(rexgpu-xenos PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  set(_sdk_host "${REXSDK_DIR}/src/gpu/xenos/host")
+  target_sources(sst_rematch PRIVATE src/gpu/driver/sst_graphics_system.cpp src/gpu/driver/sst_driver_module.cpp)
+
+  # Presenter: Vulkan (Linux and/or Windows), D3D12 (Windows), Metal (iOS)
+  if(NOT SST_NATIVE_IOS)
+    target_sources(sst_rematch PRIVATE
+      ${_sdk_host}/vulkan/linked_type_descriptor_set_allocator.cpp
+      ${_sdk_host}/vulkan/vulkan_moltenvk.cpp
+      ${_sdk_host}/vulkan/single_layout_descriptor_set_pool.cpp
+      ${_sdk_host}/vulkan/ui_sampler.cpp
+      ${_sdk_host}/vulkan/vulkan_device.cpp
+      ${_sdk_host}/vulkan/vulkan_immediate_drawer.cpp
+      ${_sdk_host}/vulkan/vulkan_instance.cpp
+      ${_sdk_host}/vulkan/vulkan_mem_alloc.cpp
+      ${_sdk_host}/vulkan/vulkan_presenter.cpp
+      ${_sdk_host}/vulkan/vulkan_provider.cpp
+      ${_sdk_host}/vulkan/vulkan_submission_tracker.cpp
+      ${_sdk_host}/vulkan/vulkan_upload_buffer_pool.cpp
+      ${_sdk_host}/vulkan/vulkan_objects.cpp
+    )
+    target_link_libraries(sst_rematch PRIVATE rex-vma rex-vulkan-headers)
   endif()
-
-  set(SST_GPU_PLUGINS sst)
-else()
-  set(SST_GPU_PLUGINS xenos)
-endif()
-
-if(WIN32 OR SST_NATIVE_LINUX)
-  set(_sdk_gpu "${REXSDK_DIR}/src/graphics")
-  add_library(rexgpu-sst SHARED
-    # SDK generic GPU sources (same list as rexgpu-xenos, minus its plugin_main.cpp and the emulation backends)
-    ${_sdk_gpu}/flags.cpp
-    ${_sdk_gpu}/register_file.cpp
-    ${_sdk_gpu}/registers.cpp
-    ${_sdk_gpu}/pipeline/shader/shader.cpp
-    ${_sdk_gpu}/format/ucode.cpp
-    ${_sdk_gpu}/sampler_info.cpp
-    ${_sdk_gpu}/graphics_system.cpp
-    ${_sdk_gpu}/command_processor.cpp
-    ${_sdk_gpu}/util/draw_extent_estimator.cpp
-    ${_sdk_gpu}/util/draw.cpp
-    ${_sdk_gpu}/packet_disassembler.cpp
-    ${_sdk_gpu}/primitive_processor.cpp
-    ${_sdk_gpu}/pipeline/render_target/cache.cpp
-    ${_sdk_gpu}/shared_memory.cpp
-    ${_sdk_gpu}/pipeline/texture/cache.cpp
-    ${_sdk_gpu}/pipeline/shader/interpreter.cpp
-    ${_sdk_gpu}/pipeline/shader/translator.cpp
-    ${_sdk_gpu}/pipeline/shader/translator_disasm.cpp
-    # our backend
-    src/gpu/plugin/sst_graphics_system.cpp
-  )
-  set_target_properties(rexgpu-sst PROPERTIES
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN ON
-    # Match rex::system::LoadGpuPlugin's per-config file names
-    DEBUG_POSTFIX "d"
-    RELWITHDEBINFO_POSTFIX "rd"
-  )
-  target_include_directories(rexgpu-sst PRIVATE ${REXSDK_DIR}/thirdparty/renderdoc ${REXSDK_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_compile_options(rexgpu-sst PRIVATE -Wno-unused-variable)
-
-  # Same rule as rexgpu-xenos: link rexruntime only, never the OBJECT libs
-  target_link_libraries(rexgpu-sst PRIVATE rex::runtime xxHash::xxhash)
 
   if(WIN32)
-    target_link_libraries(rexgpu-sst PRIVATE d3d12 dxgi dxguid)
+    target_sources(sst_rematch PRIVATE
+      ${_sdk_host}/d3d12/d3d12_cpu_descriptor_pool.cpp
+      ${_sdk_host}/d3d12/d3d12_descriptor_heap_pool.cpp
+      ${_sdk_host}/d3d12/d3d12_immediate_drawer.cpp
+      ${_sdk_host}/d3d12/d3d12_presenter.cpp
+      ${_sdk_host}/d3d12/d3d12_provider.cpp
+      ${_sdk_host}/d3d12/d3d12_submission_tracker.cpp
+      ${_sdk_host}/d3d12/d3d12_upload_buffer_pool.cpp
+      ${_sdk_host}/d3d12/d3d12_objects.cpp
+    )
+    target_link_libraries(sst_rematch PRIVATE d3d12 dxgi dxguid)
   endif()
-  rexglue_apply_target_settings(rexgpu-sst)
 
-  # Linker map next to the DLL (crash reports name rexgpu-sst.dll+0x... frames)
-  if(WIN32 AND (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"))
-    target_link_options(rexgpu-sst PRIVATE "LINKER:/MAP:$<TARGET_FILE_DIR:rexgpu-sst>/rexgpu-sst.map")
+  # The SDK's sources build with its own warnings off
+  set_source_files_properties(${_sdk_host}/vulkan/vulkan_mem_alloc.cpp PROPERTIES COMPILE_OPTIONS "-w")
+
+  # The achievements page's icons: PNGs in the title data, decoded as the SDK's overlay does
+  target_sources(sst_rematch PRIVATE ${REXSDK_DIR}/src/ui/overlay/image_decode.cpp)
+  set_source_files_properties(${REXSDK_DIR}/src/ui/overlay/image_decode.cpp PROPERTIES INCLUDE_DIRECTORIES "${REXSDK_DIR}/thirdparty/stb")
+  target_compile_definitions(sst_rematch PRIVATE REX_GPU_XENOS_STATIC)
+  target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/src ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/renderdoc ${REXSDK_DIR})
+  target_link_libraries(sst_rematch PRIVATE rexgpu-xenos-base rexgpu xxHash::xxhash)
+
+  # iOS driver's Metal provider and presenter
+  if(SST_NATIVE_IOS)
+    target_sources(sst_rematch PRIVATE src/gpu/driver/metal_presenter.cpp)
+    target_compile_definitions(sst_rematch PRIVATE SST_DRIVER_METAL=1)
+    target_link_libraries(sst_rematch PRIVATE "-framework QuartzCore" "-framework CoreGraphics")
   endif()
 endif()
 
 # Native renderer: shader translation
-if(WIN32 OR SST_NATIVE_LINUX)
+if(WIN32 OR SST_NATIVE_POSIX)
   # Vendored XenosRecomp translator (thirdparty/xenosrecomp/README.md)
   set(_xr "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/xenosrecomp")
 
@@ -230,14 +370,60 @@ if(WIN32 OR SST_NATIVE_LINUX)
   target_precompile_headers(sst_xenosrecomp PRIVATE ${_xr}/sst_prefix.h)
   target_compile_options(sst_xenosrecomp PRIVATE -Wno-switch -Wno-unused-variable -Wno-null-arithmetic -Wno-unused-function)
 
-  if(TARGET fmt::fmt)
-    target_link_libraries(sst_xenosrecomp PRIVATE fmt::fmt)
-  else()
-    find_package(fmt REQUIRED)
-    target_link_libraries(sst_xenosrecomp PRIVATE fmt::fmt)
-  endif()
-
   target_link_libraries(sst_rematch PRIVATE sst_xenosrecomp xxHash::xxhash)
+
+  # The renderer's own shaders (FXAA, FPS counter, debug shading)
+  set(_rs_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/renderer_shaders")
+  set(_rs_gen "${_xr_gen}/renderer_shaders")
+  set(_rs_list
+    "blit_vs|vs_6_0|blit.vs.hlsl|0"
+    "blit_ps|ps_6_0|blit.ps.hlsl|1"
+    "blit_ms_ps|ps_6_0|blit_ms.ps.hlsl|2"
+    "blit_fxaa_ps|ps_6_0|blit_fxaa.ps.hlsl|1"
+    "blit_text_ps|ps_6_0|blit_text.ps.hlsl|1"
+    "blit_bspline_ps|ps_6_0|blit_bspline.ps.hlsl|1"
+    "blit_depth_ps|ps_6_0|blit_depth.ps.hlsl|1"
+    "touch_ps|ps_6_0|touch.ps.hlsl|1"
+    "debug_ps|ps_6_0|debug.ps.hlsl|0")
+  file(MAKE_DIRECTORY "${_rs_gen}")
+  file(READ "${_rs_dir}/blit_prelude.hlsli" _rs_prelude)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_rs_dir}/blit_prelude.hlsli")
+  set(_rs_inc "// Generated by CMakeLists.txt from src/gpu/native/renderer_shaders\n")
+  set(_rs_table "")
+  set(_rs_names "")
+  set(_rs_profiles "")
+
+  foreach(_rs IN LISTS _rs_list)
+    string(REPLACE "|" ";" _rs "${_rs}")
+    list(GET _rs 0 _rs_name)
+    list(GET _rs 1 _rs_profile)
+    list(GET _rs 2 _rs_file)
+    list(GET _rs 3 _rs_mode)
+    file(READ "${_rs_dir}/${_rs_file}" _rs_body)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_rs_dir}/${_rs_file}")
+    set(_rs_full "")
+
+    if(_rs_mode EQUAL 2)
+      string(APPEND _rs_full "#define BLIT_MS\n")
+    endif()
+
+    if(_rs_mode GREATER 0)
+      string(APPEND _rs_full "${_rs_prelude}")
+    endif()
+
+    string(APPEND _rs_full "${_rs_body}")
+    file(CONFIGURE OUTPUT "${_rs_gen}/${_rs_name}.hlsl" CONTENT "${_rs_full}" @ONLY)
+    file(READ "${_rs_gen}/${_rs_name}.hlsl" _rs_hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _rs_bytes "${_rs_hex}")
+    string(APPEND _rs_inc "static const char kRendererShader_${_rs_name}[] = {${_rs_bytes}0};\n")
+    string(APPEND _rs_table "    {\"${_rs_name}\", L\"${_rs_profile}\", kRendererShader_${_rs_name}},\n")
+    list(APPEND _rs_names "${_rs_name}")
+    list(APPEND _rs_profiles "${_rs_profile}")
+  endforeach()
+
+  string(APPEND _rs_inc "static const RendererShaderSource kRendererShaderSources[] = {\n${_rs_table}};\n")
+  file(CONFIGURE OUTPUT "${_xr_gen}/renderer_shader_sources.inc" CONTENT "${_rs_inc}" @ONLY)
+  target_include_directories(sst_rematch PRIVATE "${_xr_gen}")
 endif()
 
 # Linux: the runtime shader compiler is libdxcompiler.so from a DirectXShaderCompiler release (SPIR-V), downloaded once (or taken from SST_DXC_SPIRV_DIR, the unpacked release) and copied next to the exe; its headers (dxcapi.h, WinAdapter.h) are used too
@@ -271,6 +457,248 @@ if(SST_NATIVE_LINUX)
     )
   else()
     message(FATAL_ERROR "sst_rematch: no DXC release for the Vulkan renderer (headers + libdxcompiler.so). Set SST_DXC_SPIRV_DIR to an unpacked linux_dxc_*.tar.gz from https://github.com/microsoft/DirectXShaderCompiler/releases")
+  endif()
+endif()
+
+# For macOS, the runtime shader compiler is libdxcompiler.dylib (SPIR-V). DirectXShaderCompiler publishes no macOS release, so it comes from SST_DXC_SPIRV_DIR. The needed files are copied next to the Windows exe.
+# For iOS, there is no runtime shader compiler, but dxc.cpp still needs DXC's headers (dxcapi.h, WinAdapter.h) from SST_DXC_SPIRV_DIR, a macOS build folder's dxc-spirv (SST_SPIRV_PACK_DIR/), the Vulkan SDK, or the headers of the Linux DXC releases
+if(SST_NATIVE_IOS)
+  target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/thirdparty/renderdoc)
+  set(SST_DXC_SPIRV_DIR "" CACHE PATH "iOS: a folder with include/dxc/dxcapi.h (DXC's headers only)")
+
+  # The packs are the same files from any Vulkan build (macOS, Linux, or Windows with Vulkan on)
+  if(CMAKE_HOST_APPLE)
+    set(_sst_pack_default "${CMAKE_CURRENT_SOURCE_DIR}/out/build/mac-amd64-release/shaders")
+  else()
+    set(_sst_pack_default "${CMAKE_CURRENT_SOURCE_DIR}/out/build/linux-amd64-release/shaders")
+  endif()
+
+  set(SST_SPIRV_PACK_DIR "${_sst_pack_default}" CACHE PATH "iOS: folder with spirv.pack / spirv_fast.pack from a macOS, Linux or Windows Vulkan build of the same game files")
+  set(_dxs "")
+
+  get_filename_component(_sst_pack_parent "${SST_SPIRV_PACK_DIR}" DIRECTORY)
+  foreach(_dxs_try IN ITEMS "${SST_DXC_SPIRV_DIR}" "${_sst_pack_parent}/dxc-spirv" "${CMAKE_CURRENT_SOURCE_DIR}/out/build/mac-arm64-release/dxc-spirv" "${CMAKE_CURRENT_SOURCE_DIR}/out/build/mac-amd64-release/dxc-spirv" "${CMAKE_CURRENT_SOURCE_DIR}/out/build/linux-amd64-release/dxc-spirv" "$ENV{VULKAN_SDK}" "${CMAKE_BINARY_DIR}/dxc-headers")
+    if(_dxs_try AND EXISTS "${_dxs_try}/include/dxc/dxcapi.h" AND EXISTS "${_dxs_try}/include/dxc/WinAdapter.h")
+      set(_dxs "${_dxs_try}")
+      break()
+    endif()
+  endforeach()
+
+  if(NOT _dxs)
+    set(_dxs_url "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505/linux_dxc_2025_05_24.x86_64.tar.gz")
+    message(STATUS "sst_rematch: downloading DXC's headers (from the Linux release) from ${_dxs_url}")
+    file(DOWNLOAD "${_dxs_url}" "${CMAKE_BINARY_DIR}/dxc-headers.tar.gz" EXPECTED_HASH SHA256=b99655f65215287825fcdd49102b17e2a1608eff79ffaf9457514c2676892aa5 STATUS _dxs_status)
+    list(GET _dxs_status 0 _dxs_code)
+
+    if(_dxs_code EQUAL 0)
+      file(ARCHIVE_EXTRACT INPUT "${CMAKE_BINARY_DIR}/dxc-headers.tar.gz" DESTINATION "${CMAKE_BINARY_DIR}/dxc-headers")
+      set(_dxs "${CMAKE_BINARY_DIR}/dxc-headers")
+    endif()
+  endif()
+
+  if(NOT _dxs OR NOT EXISTS "${_dxs}/include/dxc/dxcapi.h")
+    message(FATAL_ERROR "sst_rematch: no DXC headers for the iOS build. Set SST_DXC_SPIRV_DIR to a folder with include/dxc/dxcapi.h (a macOS build's dxc-spirv folder)")
+  endif()
+
+  message(STATUS "sst_rematch: DXC headers from ${_dxs} (iOS: no runtime shader compiler)")
+  target_include_directories(sst_rematch PRIVATE "${_dxs}/include/dxc")
+
+  target_link_libraries(sst_rematch PRIVATE "-framework CoreText" "-framework CoreFoundation" "-framework Metal" objc)
+
+  # The SPIR-V shader packs
+  set(_sst_ios_packs "")
+  foreach(_p IN ITEMS spirv.pack spirv_fast.pack)
+    if(EXISTS "${SST_SPIRV_PACK_DIR}/${_p}")
+      list(APPEND _sst_ios_packs "${SST_SPIRV_PACK_DIR}/${_p}")
+    endif()
+  endforeach()
+
+  if(_sst_ios_packs)
+    message(STATUS "sst_rematch: iOS shader packs from ${SST_SPIRV_PACK_DIR}")
+    add_custom_command(TARGET sst_rematch POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_sst_ios_packs} "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+      VERBATIM
+    )
+  else()
+    message(WARNING "sst_rematch: no spirv.pack in ${SST_SPIRV_PACK_DIR} (SST_SPIRV_PACK_DIR). iOS can't compile shaders, so the game would draw nothing: point SST_SPIRV_PACK_DIR at the shaders folder of a macOS, Linux or Windows-Vulkan build (spirv.pack, spirv_fast.pack)")
+  endif()
+
+  # The renderer's own shaders, precompiled to SPIR-V with the build machine's DXC cmd compiler and embedded
+  set(SST_DXC_CLI "" CACHE FILEPATH "iOS: the build machine's dxc executable, for the renderer's own shaders (default: <DXC folder>/bin/dxc)")
+  set(_dxc_cli "${SST_DXC_CLI}")
+
+  if(NOT _dxc_cli AND EXISTS "${_dxs}/bin/dxc")
+    set(_dxc_cli "${_dxs}/bin/dxc")
+  endif()
+
+  if(NOT _dxc_cli)
+    find_program(_dxc_cli_found NAMES dxc HINTS "$ENV{VULKAN_SDK}/bin")
+    set(_dxc_cli "${_dxc_cli_found}")
+  endif()
+
+  if(NOT _dxc_cli)
+    message(FATAL_ERROR "sst_rematch: no dxc executable for the renderer's own shaders. Set SST_DXC_CLI (bin/dxc of a DirectXShaderCompiler release or the Vulkan SDK)")
+  endif()
+
+  message(STATUS "sst_rematch: renderer shaders precompiled with ${_dxc_cli}")
+  set(_rs_spvs "")
+
+  foreach(_rs_name _rs_profile IN ZIP_LISTS _rs_names _rs_profiles)
+    set(_rs_args -T ${_rs_profile} -E main -Qstrip_debug -spirv -fvk-use-dx-layout -fspv-target-env=vulkan1.2)
+
+    if(_rs_profile MATCHES "^vs")
+      list(APPEND _rs_args -fvk-invert-y)
+    endif()
+
+    add_custom_command(
+      OUTPUT "${_rs_gen}/${_rs_name}.spv"
+      COMMAND "${_dxc_cli}" ${_rs_args} "${_rs_gen}/${_rs_name}.hlsl" -Fo "${_rs_gen}/${_rs_name}.spv"
+      DEPENDS "${_rs_gen}/${_rs_name}.hlsl"
+      COMMENT "Compiling renderer shader ${_rs_name} (SPIR-V)"
+      VERBATIM
+    )
+    list(APPEND _rs_spvs "${_rs_gen}/${_rs_name}.spv")
+  endforeach()
+
+  add_custom_command(
+    OUTPUT "${_xr_gen}/renderer_shaders_spirv.inc"
+    COMMAND ${CMAKE_COMMAND} "-DOUT=${_xr_gen}/renderer_shaders_spirv.inc" "-DDIR=${_rs_gen}" "-DNAMES=${_rs_names}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_renderer_spirv.cmake"
+    DEPENDS ${_rs_spvs} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_renderer_spirv.cmake"
+    COMMENT "Embedding the renderer's SPIR-V"
+    VERBATIM
+  )
+  add_custom_target(sst_renderer_spirv DEPENDS "${_xr_gen}/renderer_shaders_spirv.inc")
+  add_dependencies(sst_rematch sst_renderer_spirv)
+  target_compile_definitions(sst_rematch PRIVATE SST_PREBUILT_RENDERER_SPIRV=1)
+  set_source_files_properties(src/gpu/native/renderer.cpp PROPERTIES OBJECT_DEPENDS "${_xr_gen}/renderer_shaders_spirv.inc")
+
+  # Pre-converts SPIR-V shaders to Metal source at build time using the host-compiled msl_bake tool. Includes recorded shader requests from SST_SPIRV_PACK_DIR and pixel shaders with standard options. Missing shaders fall back to runtime conversion on the device.
+  option(SST_MSL_PACK "iOS: convert the shader packs' SPIR-V to Metal source at build time (shaders/msl.pack)" ON)
+  set(SST_HOST_CXX "" CACHE FILEPATH "iOS: the build machine's C++ compiler, for tools run during the build (default: c++ / g++ / clang++ on PATH)")
+  set(_sst_msl_pack_file "")
+
+  if(SST_MSL_PACK AND _sst_ios_packs)
+    set(_host_cxx "${SST_HOST_CXX}")
+
+    if(NOT _host_cxx)
+      find_program(_sst_host_cxx_found NAMES c++ g++ clang++${SST_LLVM_SUFFIX} clang++ NO_CMAKE_FIND_ROOT_PATH)
+      set(_host_cxx "${_sst_host_cxx_found}")
+    endif()
+
+    if(NOT _host_cxx)
+      message(WARNING "sst_rematch: no C++ compiler for the build machine (SST_HOST_CXX): no MSL pack - the phone converts every shader itself")
+    else()
+      set(_mb_dir "${CMAKE_BINARY_DIR}/host_tools/msl_bake")
+      file(MAKE_DIRECTORY "${_mb_dir}")
+      set(_mb_headers
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/gfx/metal/metal_shaders.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/gfx/metal/msl_pack.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/native/shader_pack.h")
+      set(_mb_objs "")
+
+      foreach(_src IN ITEMS
+          thirdparty/spirv-cross/spirv_cfg.cpp thirdparty/spirv-cross/spirv_cross.cpp thirdparty/spirv-cross/spirv_cross_parsed_ir.cpp
+          thirdparty/spirv-cross/spirv_glsl.cpp thirdparty/spirv-cross/spirv_msl.cpp thirdparty/spirv-cross/spirv_parser.cpp
+          src/gpu/native/gfx/metal/metal_shaders.cpp tools/msl_bake/msl_bake.cpp)
+        get_filename_component(_n "${_src}" NAME_WE)
+        add_custom_command(
+          OUTPUT "${_mb_dir}/${_n}.o"
+          COMMAND "${_host_cxx}" -std=c++17 -O2 -w -DSST_MSL_FOR_IOS=1 "-I${CMAKE_CURRENT_SOURCE_DIR}/src" "-I${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/spirv-cross"
+                  -c "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" -o "${_mb_dir}/${_n}.o"
+          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" ${_mb_headers}
+          COMMENT "Compiling ${_n} for the build machine (sst_msl_bake)"
+          VERBATIM
+        )
+        list(APPEND _mb_objs "${_mb_dir}/${_n}.o")
+      endforeach()
+
+      add_custom_command(
+        OUTPUT "${_mb_dir}/sst_msl_bake"
+        COMMAND "${_host_cxx}" ${_mb_objs} -o "${_mb_dir}/sst_msl_bake" -pthread
+        DEPENDS ${_mb_objs}
+        COMMENT "Linking sst_msl_bake (build machine)"
+        VERBATIM
+      )
+
+      file(GLOB _msl_requests CONFIGURE_DEPENDS "${SST_SPIRV_PACK_DIR}/msl_requests*.txt")
+      set(_mb_args --out "${_xr_gen}/msl.pack")
+
+      foreach(_p IN LISTS _sst_ios_packs)
+        list(APPEND _mb_args --pack "${_p}")
+      endforeach()
+
+      foreach(_p IN LISTS _rs_spvs)
+        list(APPEND _mb_args --spv "${_p}")
+      endforeach()
+
+      foreach(_p IN LISTS _msl_requests)
+        list(APPEND _mb_args --requests "${_p}")
+      endforeach()
+
+      if(EXISTS "${SST_SPIRV_PACK_DIR}/spirv_fast.pack")
+        list(APPEND _mb_args --pixel-defaults "${SST_SPIRV_PACK_DIR}/spirv_fast.pack")
+      else()
+        list(APPEND _mb_args --pixel-defaults "${SST_SPIRV_PACK_DIR}/spirv.pack")
+      endif()
+
+      list(LENGTH _msl_requests _msl_request_files)
+      message(STATUS "sst_rematch: MSL pack made at build time (${_host_cxx}; ${_msl_request_files} msl_requests*.txt in ${SST_SPIRV_PACK_DIR})")
+
+      add_custom_command(
+        OUTPUT "${_xr_gen}/msl.pack"
+        COMMAND "${_mb_dir}/sst_msl_bake" ${_mb_args}
+        DEPENDS "${_mb_dir}/sst_msl_bake" ${_sst_ios_packs} ${_rs_spvs} ${_msl_requests}
+        COMMENT "Converting the shaders to Metal source (msl.pack)"
+        VERBATIM
+      )
+      add_custom_target(sst_msl_pack DEPENDS "${_xr_gen}/msl.pack")
+      set(_sst_msl_pack_file "${_xr_gen}/msl.pack")
+    endif()
+  endif()
+endif()
+
+if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
+  target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/thirdparty/renderdoc)
+  set(SST_DXC_SPIRV_DIR "" CACHE PATH "Folder with lib/libdxcompiler.dylib and include/dxc (SPIR-V back end) for the Vulkan renderer (default: the Vulkan SDK's, else built from source into the build folder)")
+  option(SST_DXC_BUILD "macOS: build DXC from source when no copy is found (once, ~15-30 min)" ON)
+  set(_dxs "")
+
+  foreach(_dxs_try IN ITEMS "${SST_DXC_SPIRV_DIR}" "${CMAKE_BINARY_DIR}/dxc-spirv" "$ENV{VULKAN_SDK}")
+    if(_dxs_try AND EXISTS "${_dxs_try}/lib/libdxcompiler.dylib" AND EXISTS "${_dxs_try}/include/dxc/dxcapi.h")
+      set(_dxs "${_dxs_try}")
+      break()
+    endif()
+  endforeach()
+
+  if(NOT _dxs AND SST_DXC_BUILD)
+    if(CMAKE_OSX_ARCHITECTURES)
+      set(_dxs_arch "${CMAKE_OSX_ARCHITECTURES}")
+    else()
+      set(_dxs_arch "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    endif()
+
+    message(STATUS "sst_rematch: no libdxcompiler.dylib found: building DXC v1.8.2505 from source into ${CMAKE_BINARY_DIR}/dxc-spirv (once; ~15-30 min)")
+    execute_process(
+      COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_dxc_macos.sh" "${CMAKE_BINARY_DIR}/dxc-spirv" "${_dxs_arch}"
+      RESULT_VARIABLE _dxs_result
+    )
+
+    if(_dxs_result EQUAL 0 AND EXISTS "${CMAKE_BINARY_DIR}/dxc-spirv/lib/libdxcompiler.dylib")
+      set(_dxs "${CMAKE_BINARY_DIR}/dxc-spirv")
+    endif()
+  endif()
+
+  if(_dxs)
+    message(STATUS "sst_rematch: shader compiler (SPIR-V) from ${_dxs}")
+    target_include_directories(sst_rematch PRIVATE "${_dxs}/include/dxc")
+    set(_dxs_bin "${_dxs}/lib")
+    add_custom_command(TARGET sst_rematch POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dxs}/lib/libdxcompiler.dylib" "$<TARGET_FILE_DIR:sst_rematch>"
+      VERBATIM
+    )
+  else()
+    message(FATAL_ERROR "sst_rematch: no DXC (libdxcompiler.dylib) for the Vulkan renderer. Install the LunarG Vulkan SDK (VULKAN_SDK set), run tools/build_dxc_macos.sh <folder> and set SST_DXC_SPIRV_DIR to that folder, or leave SST_DXC_BUILD on")
   endif()
 endif()
 
@@ -311,46 +739,39 @@ if(WIN32)
     message(WARNING "sst_rematch: dxcompiler.dll/dxil.dll not found; set SST_DXC_DIR. " "The native renderer can't compile new shaders without them.")
   endif()
 
-  # Vulkan: shaders compile to SPIR-V, which the Windows SDK's DXC can't produce. A DirectXShaderCompiler release can as it is downloaded once (or taken from SST_DXC_SPIRV_DIR, the unpacked release) and its dxcompiler.dll is copied next to the exe as dxcompiler-spirv.dll
-  if(REXGLUE_USE_VULKAN)
-    # rex/ui/vulkan/provider.h includes the SDK's renderdoc header (its include path isn't exported)
-    if(REXSDK_DIR)
-      target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/thirdparty/renderdoc)
-    endif()
+  # For vulkan, the shaders compile to SPIR-V, which the Windows SDK's DXC can't produce. A DirectXShaderCompiler release can as it is downloaded once and its dxcompiler.dll is copied next to the exe as dxcompiler-spirv.dll...
+  set(SST_DXC_SPIRV_DIR "" CACHE PATH "Unpacked DirectXShaderCompiler release (SPIR-V back end) for the Vulkan renderer (default: downloaded into the build folder)")
+  set(_dxs "${SST_DXC_SPIRV_DIR}")
 
-    set(SST_DXC_SPIRV_DIR "" CACHE PATH "Unpacked DirectXShaderCompiler release (SPIR-V back end) for the Vulkan renderer (default: downloaded into the build folder)")
-    set(_dxs "${SST_DXC_SPIRV_DIR}")
+  if(NOT _dxs)
+    set(_dxs "${CMAKE_BINARY_DIR}/dxc-spirv")
 
-    if(NOT _dxs)
-      set(_dxs "${CMAKE_BINARY_DIR}/dxc-spirv")
+    if(NOT EXISTS "${_dxs}/bin/x64/dxcompiler.dll")
+      set(_dxs_url "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505/dxc_2025_05_24.zip")
+      message(STATUS "sst_rematch: downloading DXC (SPIR-V) from ${_dxs_url}")
+      file(DOWNLOAD "${_dxs_url}" "${CMAKE_BINARY_DIR}/dxc-spirv.zip" EXPECTED_HASH SHA256=81380f3eca156d902d6404fd6df9f4b0886f576ff3e18b2cc10d3075ffc9d119 STATUS _dxs_status)
+      list(GET _dxs_status 0 _dxs_code)
 
-      if(NOT EXISTS "${_dxs}/bin/x64/dxcompiler.dll")
-        set(_dxs_url "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505/dxc_2025_05_24.zip")
-        message(STATUS "sst_rematch: downloading DXC (SPIR-V) from ${_dxs_url}")
-        file(DOWNLOAD "${_dxs_url}" "${CMAKE_BINARY_DIR}/dxc-spirv.zip" EXPECTED_HASH SHA256=81380f3eca156d902d6404fd6df9f4b0886f576ff3e18b2cc10d3075ffc9d119 STATUS _dxs_status)
-        list(GET _dxs_status 0 _dxs_code)
-
-        if(_dxs_code EQUAL 0)
-          file(ARCHIVE_EXTRACT INPUT "${CMAKE_BINARY_DIR}/dxc-spirv.zip" DESTINATION "${_dxs}")
-        endif()
+      if(_dxs_code EQUAL 0)
+        file(ARCHIVE_EXTRACT INPUT "${CMAKE_BINARY_DIR}/dxc-spirv.zip" DESTINATION "${_dxs}")
       endif()
     endif()
+  endif()
 
-    if(EXISTS "${_dxs}/bin/x64/dxcompiler.dll")
-      set(_dxs_bin "${_dxs}/bin/x64")
-      add_custom_command(TARGET sst_rematch POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dxs}/bin/x64/dxcompiler.dll" "$<TARGET_FILE_DIR:sst_rematch>/dxcompiler-spirv.dll"
-        VERBATIM
-      )
-    else()
-      message(WARNING "sst_rematch: no SPIR-V shader compiler (DXC release) - the Vulkan renderer can't compile shaders. Set SST_DXC_SPIRV_DIR to an unpacked release from https://github.com/microsoft/DirectXShaderCompiler/releases")
-    endif()
+  if(EXISTS "${_dxs}/bin/x64/dxcompiler.dll")
+    set(_dxs_bin "${_dxs}/bin/x64")
+    add_custom_command(TARGET sst_rematch POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dxs}/bin/x64/dxcompiler.dll" "$<TARGET_FILE_DIR:sst_rematch>/dxcompiler-spirv.dll"
+      VERBATIM
+    )
+  else()
+    message(WARNING "sst_rematch: no SPIR-V shader compiler (DXC release) - the Vulkan renderer can't compile shaders. Set SST_DXC_SPIRV_DIR to an unpacked release from https://github.com/microsoft/DirectXShaderCompiler/releases")
   endif()
 
 endif()
 
-# Build-time shader compilation, for D3D12 (Windows) and Vulkan (Windows with REXGLUE_USE_VULKAN, Linux)
-if(WIN32 OR SST_NATIVE_LINUX)
+# Build-time shader compilation, for D3D12 (Windows) and Vulkan (Windows, Linux, macOS)
+if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS))
   # Build-time shader compilation (tools/shader_bake): translates and compiles every shader in the game's ShaderCache files (and every spec variant the renderer can ask for) during the build, and embeds the DXIL in the exe as RCDATA "SST_SHADER_PACK". Players never compile these shaders: no first-launch stutter and no missing materials while a slow CPU catches up. The pack is built from your own game files, like the recompiled code itself. Shaders the game generates at runtime (not in any game file) still compile on first use, ahead of everything else
   option(SST_SHADER_BAKE "Precompile the game's shaders at build time and embed them in the exe" ON)
 
@@ -454,7 +875,7 @@ if(WIN32 OR SST_NATIVE_LINUX)
   endif()
 
   # SPIR-V packs (Vulkan): the same shaders for the Vulkan renderer, one module per shader (variants are specialization constants), as files next to the exe (shaders/spirv.pack, shaders/spirv_fast.pack). Without them the Vulkan renderer compiles shaders on first use
-  if(REXGLUE_USE_VULKAN AND SST_SHADER_BAKE AND _bake_inputs AND _dxs_bin)
+  if(NOT SST_NATIVE_IOS AND SST_SHADER_BAKE AND _bake_inputs AND _dxs_bin)
     set(_spv_packs "${_xr_gen}/spirv.pack")
     add_custom_command(
       OUTPUT "${_xr_gen}/spirv.pack"
@@ -486,44 +907,10 @@ if(WIN32 OR SST_NATIVE_LINUX)
   endif()
 endif()
 
-# Recompiled CPU code + GPU plugins staged next to the exe
-rexglue_setup_target(sst_rematch GPU_PLUGINS ${SST_GPU_PLUGINS})
+# Recompiled code + SDK's libraries next to the exe
+rexglue_setup_target(sst_rematch)
 
-# The native renderer's Vulkan backend needs features the SDK's Vulkan device doesn't enable on its own (buffer device addresses, bindless descriptor arrays): rexglue-sst.patch at the repo root adds them. With the SDK from source (REXSDK_DIR), warn when it isn't applied. (An installed SDK package must be built from a patched source tree)
-if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/ui/vulkan/vulkan_device.cpp")
-  file(READ "${REXSDK_DIR}/src/ui/vulkan/vulkan_device.cpp" _sst_vk_device)
-  string(FIND "${_sst_vk_device}" "sst_rematch native renderer" _sst_vk_patched)
-
-  if(_sst_vk_patched EQUAL -1)
-    message(WARNING "sst_rematch: the ReXGlue SDK at ${REXSDK_DIR} is missing rexglue-sst.patch (Vulkan features for the native renderer). Apply it with:\n  git -C \"${REXSDK_DIR}\" apply \"${CMAKE_CURRENT_SOURCE_DIR}/rexglue-sst.patch\"")
-  endif()
-endif()
-
-# XMA decoder fixes (rexglue-sst-xma.patch, on top of rexglue-sst.patch): end-of-stream padding no longer leaves a context stuck (which caused eggman's superstar sounds to end in a weird stutter), the last frame is played out at the end of input, junk after a sound decodes as silence
-if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/src/audio/xma_context.cpp")
-  file(READ "${REXSDK_DIR}/src/audio/xma_context.cpp" _sst_xma_context)
-  string(FIND "${_sst_xma_context}" "no more frames start in this packet" _sst_xma_patched)
-
-  if(_sst_xma_patched EQUAL -1)
-    message(WARNING "sst_rematch: the ReXGlue SDK at ${REXSDK_DIR} is missing the current rexglue-sst-xma.patch (XMA audio dropouts). Undo an older copy and apply it with:\n  git -C \"${REXSDK_DIR}\" checkout -- src/audio include/rex/audio\n  git -C \"${REXSDK_DIR}\" apply \"${CMAKE_CURRENT_SOURCE_DIR}/rexglue-sst-xma.patch\"")
-  endif()
-endif()
-
-# Linux: the exe finds its shared libraries next to itself ($ORIGIN), but the SDK stages them only on Windows and macOS. Copy librexruntime.so and libTracyClient.so there too, so the build folder runs as it is
-if(UNIX AND NOT APPLE)
-  foreach(_sst_lib rex::runtime rexruntime rex::TracyClient TracyClient)
-    if(TARGET ${_sst_lib})
-      get_target_property(_sst_lib_type ${_sst_lib} TYPE)
-
-      if(_sst_lib_type STREQUAL "SHARED_LIBRARY")
-        add_custom_command(TARGET sst_rematch POST_BUILD
-          COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${_sst_lib}> $<TARGET_FILE_DIR:sst_rematch>)
-      endif()
-    endif()
-  endforeach()
-endif()
-
-# Linux package: `cmake --build <build> --target sst_package_linux` stages <build>/package/sst_rematch_linux (the exe, its libraries, the shader packs, a launcher and a menu-entry script; never game data) and packs it as sst_rematch_linux.tar.gz next to it
+# Linux package: 'cmake --build <build> --target sst_package_linux' stages <build>/package/sst_rematch_linux (the exe, its libraries, the shader packs, a launcher and a menu-entry script) and packs it as sst_rematch_linux.tar.gz next to it
 if(SST_NATIVE_LINUX)
   add_custom_target(sst_package_linux
     COMMAND ${CMAKE_COMMAND} -DEXE_DIR=$<TARGET_FILE_DIR:sst_rematch> -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux
@@ -534,7 +921,85 @@ if(SST_NATIVE_LINUX)
   )
 endif()
 
-# SDK-from-source (REXSDK_DIR) builds don't propagate imgui's include path, but rex/rex_app.h includes <imgui.h>. Headers only: imgui's code already lives in rexruntime, and linking imgui::imgui here would add a second copy
+# Windows package: 'cmake --build <build> --target sst_package_windows' stages <build>/package/sst_rematch_windows (the exe, its DLLs minus the emulated xenos GPU DLLs, the Vulkan shader packs, and the Visual C++ runtime from the VS developer shell's VCToolsRedistDir) and zips it as sst_rematch_windows.zip next to it, with the linker map beside it
+if(WIN32)
+  set(_sst_crt "")
+  if(DEFINED ENV{VCToolsRedistDir})
+    file(GLOB _sst_crt "$ENV{VCToolsRedistDir}/x64/Microsoft.VC14*.CRT")
+  endif()
+  add_custom_target(sst_package_windows
+    COMMAND ${CMAKE_COMMAND} -DEXE_DIR=$<TARGET_FILE_DIR:sst_rematch> -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows
+            -DOUT_DIR=${CMAKE_BINARY_DIR}/package -DNAME=sst_rematch_windows "-DCRT_DIR=${_sst_crt}" -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/package.cmake
+    DEPENDS sst_rematch
+    COMMENT "Packaging the Windows build"
+    VERBATIM
+  )
+endif()
+
+# macOS package: 'cmake --build <build> --target sst_package_macos' stages <build>/package/sst_rematch_macos/SST Rematch.app (the exe, its libraries, MoltenVK, the shader packs) and zips it as sst_rematch_macos.zip next to it
+if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(_sst_min_macos "13.3")
+  else()
+    set(_sst_min_macos "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  endif()
+
+  add_custom_target(sst_package_macos
+    COMMAND ${CMAKE_COMMAND} -DEXE_DIR=$<TARGET_FILE_DIR:sst_rematch> -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos
+            -DOUT_DIR=${CMAKE_BINARY_DIR}/package -DNAME=sst_rematch_macos -DMIN_MACOS=${_sst_min_macos} -DVERSION=${sst_rematch_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/package.cmake
+    DEPENDS sst_rematch
+    COMMENT "Packaging the macOS build"
+    VERBATIM
+  )
+endif()
+
+# iOS package: 'cmake --build <build> --target sst_package_ios' stages <build>/package/Payload/SST Rematch.app (the exe, the SDK's libraries as frameworks, the shader packs) and zips it as sst_rematch_ios.ipa. It is unsigned if installed with xtool / AltStore / SideStore / Sideloadly but one can
+# sign it with the player's Apple ID when installing
+if(SST_NATIVE_IOS)
+  if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(_sst_min_ios "16.4")
+  else()
+    set(_sst_min_ios "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  endif()
+
+  set(_sst_ios_sdk_version "")
+  if(CMAKE_OSX_SYSROOT MATCHES "iPhoneOS([0-9.]+)\\.sdk")
+    set(_sst_ios_sdk_version "${CMAKE_MATCH_1}")
+  endif()
+
+  option(SST_IOS_INCREASED_MEMORY "iOS package: ask for the increased-memory-limit entitlement (needs ldid on Linux; the sideloading tool and Apple ID must allow it)" OFF)
+  option(SST_IOS_EXTENDED_VA "iOS package: ask for the extended-virtual-addressing entitlement - more address space for allocations (needs ldid on Linux; the sideloading tool and Apple ID must allow it)" OFF)
+
+  # The shader packs copied again on every packaging; the copy after sst_rematch's link runs only when the exe changes, so new packs in SST_SPIRV_PACK_DIR alone never reached the app
+  set(_sst_pack_copy "")
+
+  if(_sst_ios_packs)
+    set(_sst_pack_copy COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:sst_rematch>/shaders"
+                       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_sst_ios_packs} "$<TARGET_FILE_DIR:sst_rematch>/shaders")
+  endif()
+
+  if(_sst_msl_pack_file)
+    list(APPEND _sst_pack_copy COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_sst_msl_pack_file}" "$<TARGET_FILE_DIR:sst_rematch>/shaders")
+  else()
+    list(APPEND _sst_pack_copy COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:sst_rematch>/shaders/msl.pack")
+  endif()
+
+  add_custom_target(sst_package_ios
+    ${_sst_pack_copy}
+    COMMAND ${CMAKE_COMMAND} -DEXE_DIR=$<TARGET_FILE_DIR:sst_rematch> -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/packaging/ios -DENTITLE=${SST_IOS_INCREASED_MEMORY} -DENTITLE_VA=${SST_IOS_EXTENDED_VA}
+"-DSDK_VERSION=${_sst_ios_sdk_version}" "-DLLVM_SUFFIX=${SST_LLVM_SUFFIX}"
+            -DOUT_DIR=${CMAKE_BINARY_DIR}/package -DNAME=sst_rematch_ios -DMIN_IOS=${_sst_min_ios} -DVERSION=${sst_rematch_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/ios/package.cmake
+    DEPENDS sst_rematch
+    COMMENT "Packaging the iOS build"
+    VERBATIM
+  )
+
+  if(TARGET sst_msl_pack)
+    add_dependencies(sst_package_ios sst_msl_pack)
+  endif()
+endif()
+
+# imgui's headers for achievements overlay
 if(TARGET imgui)
   target_include_directories(sst_rematch PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()

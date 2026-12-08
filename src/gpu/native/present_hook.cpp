@@ -1,10 +1,10 @@
-// sst_rematch - VSync control
+// VSync control
 
 #include "gpu/native/present_hook.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ui/d3d12/d3d12_provider.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
+#include "gpu/xenos/host/d3d12/d3d12_provider.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,8 +15,8 @@
 #include <windows.h>
 #include <wrl/client.h>
 
-REXCVAR_DECLARE(bool, sst_vsync);
-REXCVAR_DEFINE_BOOL(sst_present_stats, true, "SST", "Log what the display actually showed every 600 presents (DXGI frame statistics): refreshes, new frames shown, frames replaced before being shown");
+SST_CVAR_DECLARE(bool, vsync);
+SST_CVAR(bool, present_stats, true, "Log what the display actually showed every 600 presents (DXGI frame statistics): refreshes, new frames shown, frames replaced before being shown");
 
 namespace sst::native
 {
@@ -32,7 +32,7 @@ namespace sst::native
     std::once_flag g_once;
     std::atomic<int> g_last_mode{-1}; // logged state: 0 vsync, 1 tearing, 2 tearing unsupported
 
-    // What reached the screen (--sst_present_stats): per logging period, the display refreshes that passed, the presents that were shown and the presents issued. Refreshes without a new frame are frames shown twice; issued but never shown are frames replaced (dropped) before their refresh. Also when in the refresh each Present call came (DWM's vblank clock): calls close to the next vblank are the ones at risk
+    // What reached the screen (--sst_present_stats): per period, refreshes passed, presents shown and presents issued (refreshes without a new frame = repeats, issued but not shown = dropped), and each Present's place in the refresh
     struct PresentStats
     {
       bool init = false, have_base = false;
@@ -157,7 +157,7 @@ namespace sst::native
 
     HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain *swap_chain, UINT sync_interval, UINT flags)
     {
-      const bool vsync = REXCVAR_GET(sst_vsync);
+      const bool vsync = sst::cvars::vsync.Get();
       int mode = 0;
 
       if (vsync)
@@ -192,7 +192,7 @@ namespace sst::native
       QueryPerformanceCounter(&called);
       const HRESULT hr = g_original(swap_chain, sync_interval, flags);
 
-      if (REXCVAR_GET(sst_present_stats) && !(flags & DXGI_PRESENT_TEST))
+      if (sst::cvars::present_stats.Get() && !(flags & DXGI_PRESENT_TEST))
         RecordPresent(swap_chain, sync_interval, int64_t(called.QuadPart));
 
       return hr;
@@ -203,7 +203,7 @@ namespace sst::native
       return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    void Install(const rex::ui::d3d12::D3D12Provider &provider)
+    void Install(const rex::gpu::d3d12::D3D12Provider &provider)
     {
       IDXGIFactory2 *factory = provider.GetDXGIFactory();
       ID3D12CommandQueue *queue = provider.GetDirectQueue();
@@ -254,7 +254,7 @@ namespace sst::native
         vtable[kPresentSlot] = reinterpret_cast<void *>(&HookedPresent);
         VirtualProtect(&vtable[kPresentSlot], sizeof(void *), old_protect, &old_protect);
         FlushInstructionCache(GetCurrentProcess(), &vtable[kPresentSlot], sizeof(void *));
-        REXLOG_INFO("[sst-native] VSync control installed (currently {})", REXCVAR_GET(sst_vsync) ? "on" : "off");
+        REXLOG_INFO("[sst-native] VSync control installed (currently {})", sst::cvars::vsync.Get() ? "on" : "off");
       }
       else
       {
@@ -266,7 +266,7 @@ namespace sst::native
     }
   }
 
-  void InstallPresentHook(const rex::ui::d3d12::D3D12Provider &provider)
+  void InstallPresentHook(const rex::gpu::d3d12::D3D12Provider &provider)
   {
     std::call_once(g_once, [&]
                    { Install(provider); });

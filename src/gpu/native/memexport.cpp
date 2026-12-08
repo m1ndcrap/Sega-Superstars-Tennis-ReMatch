@@ -1,4 +1,4 @@
-// Running memory-export vertex shaders on the CPU: splitting big draws across worker threads, the background queue, and skipping runs whose inputs and output are unchanged. The interpreter itself is cpu_shader.cpp.
+// Memory-export vertex shaders on the CPU: worker-thread splitting, the background queue, and skipping unchanged runs (interpreter: cpu_shader.cpp).
 // Derived from Xenia's ShaderInterpreter and memexport translators (copyright 2022 Ben Vanik, all rights reserved, released under the BSD license (ReXGlue SDK adaptation by Tom Clay, 2026)).
 
 #include "gpu/native/memexport.h"
@@ -7,10 +7,11 @@
 #include "gpu/native/cpu_shader_values.h"
 #include "gpu/native/ucode_analysis.h"
 
-#include <rex/graphics/format/ucode.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/ucode.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
 
-#include <fmt/format.h>
+#include <format>
 #include <xxhash.h>
 
 #include <algorithm>
@@ -85,7 +86,7 @@ namespace sst::native
       Work(fn, parts);
       std::unique_lock lock(mutex);
 
-      // Also wait for workers to leave the job, so none can pick up a part index of the next job with this one's function.
+      // Also wait for workers to leave the job, so none picks up a part index of the next job with this one's function
       done.wait(lock, [&]
                 { return remaining == 0 && active == 0; });
       job = nullptr;
@@ -248,13 +249,15 @@ namespace sst::native
     const uint32_t dwords = uint32_t(job.ucode.size());
     const bool output_ok = job.hash_size && uint64_t(job.hash_begin) + job.hash_size <= kGuestPhysicalSize;
 
+    bool hash_output = output_ok;
+
     if (job.use_cache && output_ok)
     {
-      XXH3_state_t *st = XXH3_createState();
+      thread_local XXH3_state_t *st = XXH3_createState(); // (one per thread for good: the queue thread runs every job)
       XXH3_64bits_reset(st);
       XXH3_64bits_update(st, job.ucode.data(), job.ucode.size() * 4);
 
-      // Only the constants the shader reads (the rest of the file holds whatever other shaders left there, which changes between passes).
+      // Only the constants the shader reads (the rest holds whatever other shaders left, which changes between passes)
       uint64_t used[4];
 
       if (job.constants.size() >= 1024 && FloatConstantsRead(job.ucode.data(), dwords, used))
@@ -273,33 +276,88 @@ namespace sst::native
       XXH3_64bits_update(st, job.indices.data(), job.indices.size() * 4);
       uint32_t slots[16];
       const uint32_t nslots = VertexFetchSlots(job.ucode.data(), dwords, slots, 16);
-      bool hashed = true;
 
       for (uint32_t i = 0; i < nslots; ++i)
-      {
         XXH3_64bits_update(st, &job.fetch[2 * slots[i]], 8);
-        const uint32_t phys = job.fetch[2 * slots[i]] & 0x1FFFFFFCu;
-        const uint32_t size = job.fetch[2 * slots[i] + 1] & 0x03FFFFFCu;
 
-        if (size > (8u << 20) || uint64_t(phys) + size > kGuestPhysicalSize)
+      job.small_hash = XXH3_64bits_digest(st);
+
+      if (job.has_previous && job.small_hash != job.previous_small_hash)
+      {
+        // Changed already: no skip possible, and nothing hashed that only a skip would need
+        job.input_hash = job.output_hash = 0;
+        hash_output = false;
+      }
+      else
+      {
+        bool hashed = true;
+
+        for (uint32_t i = 0; i < nslots; ++i)
         {
-          hashed = false;
+          const uint32_t phys = job.fetch[2 * slots[i]] & 0x1FFFFFFCu;
+          const uint32_t size = job.fetch[2 * slots[i] + 1] & 0x03FFFFFCu;
+
+          if (size > (8u << 20) || uint64_t(phys) + size > kGuestPhysicalSize)
+          {
+            hashed = false;
+            break;
+          }
+
+          XXH3_64bits_update(st, membase_ + phys, size);
+        }
+
+        job.input_hash = hashed ? XXH3_64bits_digest(st) : 0;
+
+        if (hashed && job.has_previous && job.previous_input_hash && job.input_hash == job.previous_input_hash && job.previous_output_hash &&
+            XXH3_64bits(membase_ + job.hash_begin, job.hash_size) == job.previous_output_hash)
+        {
+          job.ok = job.skipped = true;
+          job.output_hash = job.previous_output_hash;
+          job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          return;
+        }
+      }
+    }
+
+    // GPU check: the inputs (each vertex fetch slot's whole buffer, up to 8 MB each, 16 MB in all) and the output range as they are now
+    const bool verify = job.verify && job.verify_size && uint64_t(job.verify_begin) + job.verify_size <= kGuestPhysicalSize;
+
+    if (verify)
+    {
+      job.verify_ready = true;
+      job.verify_input.clear();
+
+      for (auto &s : job.verify_slots)
+        s[0] = 0xFFFFFFFFu, s[1] = s[2] = 0;
+
+      uint32_t slots[16];
+      const uint32_t nslots = VertexFetchSlots(job.ucode.data(), dwords, slots, 16);
+
+      for (uint32_t i = 0; i < nslots && job.verify_ready && job.verify_inputs; ++i)
+      {
+        const uint32_t slot = slots[i];
+
+        if (slot >= 96)
+          continue;
+
+        const uint32_t phys = job.fetch[2 * slot] & 0x1FFFFFFCu;
+        const uint32_t size = job.fetch[2 * slot + 1] & 0x03FFFFFCu;
+        const uint64_t end = std::min<uint64_t>(uint64_t(phys) + size, kGuestPhysicalSize);
+
+        if (size > (8u << 20) || job.verify_input.size() + size > (16u << 20))
+        {
+          job.verify_ready = false;
           break;
         }
 
-        XXH3_64bits_update(st, membase_ + phys, size);
+        job.verify_slots[slot][0] = uint32_t(job.verify_input.size());
+        job.verify_slots[slot][1] = phys;
+        job.verify_slots[slot][2] = uint32_t(end > phys ? end - phys : 0);
+        job.verify_input.insert(job.verify_input.end(), membase_ + phys, membase_ + phys + job.verify_slots[slot][2]);
       }
 
-      job.input_hash = hashed ? XXH3_64bits_digest(st) : 0;
-      XXH3_freeState(st);
-
-      if (hashed && job.has_previous && job.input_hash == job.previous_input_hash && XXH3_64bits(membase_ + job.hash_begin, job.hash_size) == job.previous_output_hash)
-      {
-        job.ok = job.skipped = true;
-        job.output_hash = job.previous_output_hash;
-        job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return;
-      }
+      if (job.verify_ready && job.verify_inputs)
+        job.verify_before.assign(membase_ + job.verify_begin, membase_ + job.verify_begin + job.verify_size);
     }
 
     VsConstants vc;
@@ -309,8 +367,11 @@ namespace sst::native
     vc.fetch_constants = job.fetch;
     job.ok = Run(job.ucode.data(), dwords, vc, job.indices.data(), uint32_t(job.indices.size()), &job.stats);
 
-    if (job.ok && output_ok)
+    if (job.ok && hash_output)
       job.output_hash = XXH3_64bits(membase_ + job.hash_begin, job.hash_size);
+
+    if (verify && job.verify_ready && job.ok)
+      job.verify_after.assign(membase_ + job.verify_begin, membase_ + job.verify_begin + job.verify_size);
 
     job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }

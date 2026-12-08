@@ -3,22 +3,35 @@
 #include "gpu/native/capture.h"
 #include "gpu/native/write_watch.h"
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include <bit>
 
 #if defined(__SSE4_1__)
 #include <smmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 namespace sst::native::capture
 {
   namespace
   {
-    // Whether two device-block chunks differ (sizes are multiples of 32 bytes), inline SSE: called ~40 times per draw call, where a library memcmp's call and setup overhead counts
+    // Whether two device-block chunks differ (sizes are multiples of 32 bytes), inline SSE / NEON: ~40 calls a draw
     inline bool ChunkDiffers(const uint8_t *a, const uint8_t *b, uint32_t size)
     {
-#if !defined(__SSE4_1__)
+#if defined(__ARM_NEON) && !defined(__SSE4_1__)
+      uint8x16_t acc = vdupq_n_u8(0);
+
+      for (uint32_t k = 0; k < size; k += 32)
+      {
+        const uint8x16_t x0 = veorq_u8(vld1q_u8(a + k), vld1q_u8(b + k));
+        const uint8x16_t x1 = veorq_u8(vld1q_u8(a + k + 16), vld1q_u8(b + k + 16));
+        acc = vorrq_u8(acc, vorrq_u8(x0, x1));
+      }
+
+      return vmaxvq_u8(acc) != 0;
+#elif !defined(__SSE4_1__)
       return std::memcmp(a, b, size) != 0;
 #else
       __m128i acc = _mm_setzero_si128();
@@ -166,7 +179,7 @@ namespace sst::native::capture
       Microcode(vs);
   }
 
-  // Device-block chunks worth comparing for this call: everything but the VS / PS float constant chunks the bound shaders don't read (as the renderer reports it: guest_watch::ConstantUse chunk masks). The compare is ~23 KB of reads per call and 8 KB of it is constants, many of them unused by any one shader. Chunks not compared keep their old value in both the snapshot and the render thread's copy, so they stay in step and are sent as soon as a shader that reads them is drawn
+  // Device-block chunks worth comparing: all but the VS / PS float constant chunks the bound shaders don't read (guest_watch::ConstantUse). Skipped chunks keep their old value on both sides, so they're sent once a shader reads them
   uint64_t Capture::ConstantChunks(uint32_t dev)
   {
     constexpr uint32_t kVsFirst = (kDevVSConstants - kDevSnapBegin) / kDevChunk, kPsFirst = (kDevPSConstants - kDevSnapBegin) / kDevChunk; // 3, 19
@@ -262,7 +275,7 @@ namespace sst::native::capture
     s_.perf.snapshot_bytes += bytes;
   }
 
-  // The vertex shader object's microcode pointer (D3D may rebind the object to a differently patched copy) and the live microcode: the object keeps a copy of the container header at +0x368 (+8: physical part size). Reused within the frame while unchanged; microcode in the 0xA0000000 / 0xC0000000 views (physical = address - view base) is write-watched, so an unchanged one isn't compared
+  // The VS object's microcode pointer (D3D may rebind to a differently patched copy) and its live microcode (container header copy at +0x368, +8 physical size); reused within the frame while unchanged, write-watched in the 0xA0000000 / 0xC0000000 views
   void Capture::Microcode(uint32_t vs)
   {
     MicrocodeCapture &mc = s_.microcode;

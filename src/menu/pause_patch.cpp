@@ -1,6 +1,7 @@
-// Adds a VIDEO row to the in-match pause menu
+// Pause menu VIDEO row patch
 
 #include "menu/pause_patch.h"
+#include "menu/video_settings.h"
 #include "menu/scene_format.h"
 #include "menu/script_asm.h"
 
@@ -22,26 +23,27 @@ namespace sst::menu::pause
 
   namespace
   {
-    // the scene's objects (PauseMenu, Xbox)
+    // Xbox PauseMenu objects
     constexpr std::array<uint32_t, 6> kRowGroups = {0x67D16D27, 0x8A139936, 0x8D0D485A, 0xF8A9F905, 0x29150F3E, 0x8DB964AC};
     constexpr std::array<uint32_t, 6> kRowLabels = {0x33FF8B92, 0x8F98A65B, 0x28150F7C, 0x2408EA3F, 0x112267F4, 0xEACC3DFA};
-    constexpr uint32_t kRetryRow = 0x8A139936;                                       // template for the new row
-    constexpr uint32_t kValueText = 0xA18E2471;                                      // CONTROLLER's value ("TYPE A")
+    constexpr uint32_t kRetryRow = 0x8A139936;                                       // New row template
+    constexpr uint32_t kValueText = 0xA18E2471;                                      // CONTROLLER value ("TYPE A")
     constexpr std::array<uint32_t, 3> kPanel = {0x30EF67A8, 0xC9A9E37B, 0xCE5A4A4D}; // edges, body
 
-    // The confirmation dialog for the full panel (F73595A0): body, then the YES / NO bar group, cursor group and YES / NO texts
+    // Confirmation dialog (F73595A0): body, YES / NO bar, cursor and texts
     constexpr uint32_t kDialogBody = 0x0944873D;
     constexpr std::array<uint32_t, 4> kDialogLower = {0xE8F65357, 0x20A4C7FB, 0x97B856AC, 0x778A36F5};
-    constexpr uint32_t kValueFont = 0x2207B8BE; // has 0-9 (the row font only has 1-4)
-    constexpr float kValueScale = 1.15f;        // its glyphs are smaller than the row font's
+    constexpr uint32_t kValueFont = 0x2207B8BE; // Digits 0-9 (row font: 1-4)
+    constexpr float kValueScale = 1.15f;        // Compensate for smaller glyphs
 
-    // New objects (hashes chosen outside the scene's)
+    // New, unused object hashes
     constexpr uint32_t kNewRow = 0x53560006;
-    constexpr uint32_t kNewRowChild = 0x53560010; // + 0..3, copies of RETRY's children
-    // The VIDEO page's scroll bar (pause_patch.h)
-    constexpr uint32_t kPanelGroup = 0x26F7E3DD; // the panel (edges, body); its colour fades the menu in and out
-    constexpr uint32_t kDarkStrip = 0x0944873D;  // the confirmation dialog's body: a dark blue strip (texture 85FE4B82)
-    constexpr uint32_t kPlayerTag = 0x400E36C4;  // the "1P" tag (texture 71F80B5B); the scroll thumb uses the 3P tag's texture
+    constexpr uint32_t kNewRowChild = 0x53560010; // + 0..3: cloned RETRY children
+
+    // VIDEO scroll bar (pause_patch.h)
+    constexpr uint32_t kPanelGroup = 0x26F7E3DD; // Panel group controls menu fade
+    constexpr uint32_t kDarkStrip = 0x0944873D;  // Dark blue dialog body (texture 85FE4B82)
+    constexpr uint32_t kPlayerTag = 0x400E36C4;  // 1P tag (texture 71F80B5B); thumb uses 3P texture
 
     struct Track
     {
@@ -56,11 +58,11 @@ namespace sst::menu::pause
       uint32_t type;
       Bytes blob;                     // GROP: header only (0x1C bytes)
       std::vector<uint32_t> children; // GROP
-      uint32_t order;                 // original position (new objects go last)
+      uint32_t order;                 // Original order; append new objects
     };
   }
 
-  // scene
+  // Scene patch
   std::optional<Bytes> PatchDat(const uint8_t *data, size_t size, Relocs &relocs, std::string &error, uint32_t thumb_tex)
   {
     auto chunks_opt = ReadChunks(data, size, error);
@@ -166,7 +168,7 @@ namespace sst::menu::pause
       }
     }
 
-    // Everything this patch touches must be there (this is the known file)
+    // Validate required objects and tracks
     auto need = [&](uint32_t h, uint32_t type)
     {
       auto it = objects.find(h);
@@ -207,28 +209,34 @@ namespace sst::menu::pause
       return error = "unexpected RETRY row / already patched", std::nullopt;
 
     auto key_y = [&](uint32_t h)
-    {
-      return RdF(tracks[h].keys.data() + 0x10);
-    };
+    { return RdF(tracks[h].keys.data() + 0x10); };
 
     const float dy = key_y(kRowGroups[5]) - key_y(kRowGroups[4]);
 
     if (!(dy > 0.03f && dy < 0.08f))
       return error = "row spacing", std::nullopt;
 
-    // VIDEO goes where RETURN TO CHARACTER SELECT was; that row and RETURN TO MAIN MENU move down one spacing (kVisualOrder)
-    const float new_y = key_y(kRowGroups[4]);
+    // Insert VIDEO at its visual position and shift subsequent rows (kVisualOrder)
+    float row_y[6];
 
-    auto move_y = [&](uint32_t h, float by)
+    for (int r = 0; r < 6; ++r)
+      row_y[r] = key_y(kRowGroups[r]);
+
+    const float new_y = row_y[LineOf(kVideoRow)];
+
+    auto move_at = [&](uint32_t h, size_t at, float by)
     {
       Track &t = tracks[h];
 
       for (uint16_t k = 0; k < t.count; ++k)
       {
         uint8_t *key = t.keys.data() + k * t.KeySize();
-        WrF(key + 0x10, RdF(key + 0x10) + by);
+        WrF(key + at, RdF(key + at) + by);
       }
     };
+
+    auto move_y = [&](uint32_t h, float by)
+    { move_at(h, 0x10, by); };
 
     uint32_t order = 0x7FFF0000;
 
@@ -244,10 +252,11 @@ namespace sst::menu::pause
       tracks[to] = tracks[from];
     };
 
-    // The new row: RETRY's group and children, one spacing below the last row
+    // Clone RETRY group and children for VIDEO
     clone(kRetryRow, kNewRow);
 
     objects[kNewRow].children.clear();
+
     {
       const std::vector<uint32_t> kids = objects[kRetryRow].children;
 
@@ -268,7 +277,7 @@ namespace sst::menu::pause
         WrF(t.keys.data() + k * t.KeySize() + 0x10, new_y);
     }
 
-    // The new row's label is its TEXT child
+    // Find the new TEXT label
     uint32_t new_label = 0;
 
     for (uint32_t h : objects[kNewRow].children)
@@ -280,7 +289,7 @@ namespace sst::menu::pause
     if (new_label != kNewRowChild + 3)
       return error = "RETRY row layout", std::nullopt;
 
-    // Spare label + value texts for every row (blank until the VIDEO page)
+    // Blank label / value texts for VIDEO
     for (int r = 0; r < kRows; ++r)
     {
       const uint32_t row = r < 6 ? kRowGroups[r] : kNewRow;
@@ -304,48 +313,65 @@ namespace sst::menu::pause
       objects[row].children.push_back(sv);
     }
 
-    move_y(kRowGroups[4], dy);
-    move_y(kRowGroups[5], dy);
+    // Phones: hide CONTROLS value and arrows
+    if (video::kPhone)
+    {
+      for (uint32_t h : {kValueText, 0x8F3B2FFBu, 0x2A449F8Fu})
+      {
+        if (!tracks.count(h))
+          return error = "CONTROLLER row parts", std::nullopt;
 
-    // The panel grows by one row
+        move_at(h, 0xC, kScrollHiddenX);
+      }
+    }
+
+    for (int r = 0; r < 6; ++r)
+    {
+      if (RowHidden(r))
+        move_at(kRowGroups[r], 0xC, kScrollHiddenX); // Phones: move off-screen right
+      else if (LineOf(r) != r)
+        move_y(kRowGroups[r], row_y[0] + float(LineOf(r)) * dy - row_y[r]);
+    }
+
+    // Resize panel to fit visible rows
+    const float grow = float(kLines - 6) * dy;
+
     for (uint32_t h : kPanel)
-      tracks[h].h += dy;
+      tracks[h].h += grow;
 
-    // So does the confirmation dialog over it (RETRY / RETURN TO ...): its body gets one row taller, the YES / NO bar, buttons and cursor move down
+    // Resize confirmation dialog and move YES / NO controls
     {
       Track &body = tracks[kDialogBody];
 
       for (uint16_t k = 0; k < body.count; ++k)
       {
         uint8_t *key = body.keys.data() + k * body.KeySize();
-        WrF(key + 0x18, RdF(key + 0x18) + dy / body.h);
+        WrF(key + 0x18, RdF(key + 0x18) + grow / body.h);
       }
 
       for (uint32_t h : kDialogLower)
-        move_y(h, dy);
+        move_y(h, grow);
     }
 
-    // The VIDEO page's scroll bar: a group in the panel (hidden until the page shows it) with a dark track along the panel's right side, over the rows, and a yellow thumb with one key per scroll position
+    // Hidden VIDEO scroll group: dark track and yellow thumb with per-position keys
     {
       if (!need(kPanelGroup, Tag("GROP")) || !need(kDarkStrip, Tag("TXTR")) || !need(kPlayerTag, Tag("TXTR")) || objects.count(kScrollGroup))
         return error = "scroll bar parts not found", std::nullopt;
 
       auto first_key = [&](uint32_t h)
-      {
-        return Bytes(tracks[h].keys.begin(), tracks[h].keys.begin() + tracks[h].KeySize());
-      };
+      { return Bytes(tracks[h].keys.begin(), tracks[h].keys.begin() + tracks[h].KeySize()); };
 
-      // In the panel group's space (the panel pieces are its children). The panel texture is 300 texels tall: the title bar and its white line take rows 0-42, the bottom bar's white line starts at row 286; the right edge piece's last 10 / 21 texels are its dark rim
+      // Panel texture: 300 texels high, title rows 0-42, bottom line at 286; right rim 10/21 texels
       const float body_y = RdF(tracks[kPanel[1]].keys.data() + 0x10), body_h = tracks[kPanel[1]].h;
       const float edge_x = RdF(tracks[kPanel[2]].keys.data() + 0xC), edge_w = tracks[kPanel[2]].w;
       const float y0 = body_y + body_h * 43.0f / 300.0f + 0.003f, height = body_h * (286.0f - 43.0f) / 300.0f - 0.006f;
-      const float width = 0.0065f, x = edge_x + edge_w - width; // flush with the panel's right edge
+      const float width = 0.011f, x = edge_x + edge_w - width; // Right edge; touch-friendly width
       const float thumb_h = height * float(kScrollVisible) / float(kScrollCount);
 
       if (!(height > 0.15f && height < 0.6f && x > 0.5f && x < 1.0f))
         return error = "scroll bar layout", std::nullopt;
 
-      // Group: a copy of the panel group's header, no children of its own but the two pieces
+      // Clone panel header with only track and thumb children
       Object g = objects[kPanelGroup];
       g.order = order++;
       Wr32(g.blob.data(), kScrollGroup);
@@ -375,8 +401,7 @@ namespace sst::menu::pause
         tracks[kScrollGroup] = std::move(t);
       }
 
-      // A TXTR copy with texture `tex` and keys {label, frame, y} at x, scaled to width x h
-      // layer: draw order (blob +0x28, lower is in front): the panel is 60, row arrows 48, the row cursor 32
+      // Clone TXTR with {label, frame, y} keys and scaled size. Layer (+0x28): lower draws in front (panel 60, arrows 48, cursor 32).
       auto piece = [&](uint32_t from, uint32_t to, uint32_t tex, uint32_t layer, float h, uint32_t colour, const std::vector<std::pair<uint32_t, float>> &keys)
       {
         clone(from, to);
@@ -393,7 +418,7 @@ namespace sst::menu::pause
           Wr32(key.data(), label);
           Wr32(key.data() + 4, frame);
 
-          // The sprite is scaled about its pivot (blob +0x2C / +0x30, from the key's position): put the scaled box's top left at (x, y)
+          // Position scaled sprite at (x, y), accounting for pivot (+0x2C / +0x30)
           const float sx = width / t.w, sy = h / t.h;
           const float px = RdF(objects[to].blob.data() + 0x2C), py = RdF(objects[to].blob.data() + 0x30);
           Wr32(key.data() + 8, colour);
@@ -414,10 +439,10 @@ namespace sst::menu::pause
       for (int i = 0; i <= kScrollCount - kScrollVisible; ++i)
         positions.push_back({kScrollPos + uint32_t(i), y0 + (height - thumb_h) * float(i) / float(kScrollCount - kScrollVisible)});
 
-      piece(kPlayerTag, kScrollThumb, thumb_tex, 46, thumb_h, 0xFFFFFFFFu, positions); // in front of the track
+      piece(kPlayerTag, kScrollThumb, thumb_tex, 46, thumb_h, 0xFFFFFFFFu, positions); // Above track
     }
 
-    // rebuild KFRM
+    // Rebuild KFRM
     {
       Bytes k;
       Put32(k, uint32_t(tracks.size()));
@@ -446,7 +471,7 @@ namespace sst::menu::pause
       relocs.chunks.push_back({Tag("KFRM"), rel});
     }
 
-    // rebuild OBJS (objects keep their order; new ones go last)
+    // Rebuild OBJS; append new objects
     {
       std::vector<std::pair<uint32_t, uint32_t>> by_order; // order, hash
 
@@ -501,7 +526,7 @@ namespace sst::menu::pause
       relocs.chunks.push_back({Tag("OBJS"), rel});
     }
 
-    // SCNE: the new row is a top-level object
+    // SCNE: add top-level row
     {
       Bytes &s = scne->data;
 
@@ -582,14 +607,14 @@ namespace sst::menu::pause
 
   namespace
   {
-    constexpr uint16_t kGlobalHighlight = 2; // keyframe labels: [0] intro, [1] off, [2] on
+    constexpr uint16_t kGlobalHighlight = 2; // Keys: [0] intro, [1] off, [2] on
     constexpr uint16_t kGlobalRows = 3;      // row groups
     constexpr uint16_t kGlobalInput = 4;     // per-player input channels
     constexpr int16_t kSlotCursor = 4, kSlotConfirm = 9, kSlotPlayer = 13;
     constexpr uint32_t kTitle = 0x689DE25C, kTitleText = 0xF9A54306; // "PAUSE"
 
-    // Hidden while the VIDEO page is up: row labels, CONTROLLER / VIBRATION values and arrows
-    constexpr std::array<uint32_t, 13> kHide = {0x33FF8B92, 0x8F98A65B, 0x28150F7C, 0x2408EA3F, 0x112267F4, 0xEACC3DFA, kNewRowChild + 3 /* the VIDEO row's label */, 0xA18E2471, 0xAF864C0C, 0x8F3B2FFB, 0x2A449F8F, 0xCD44A386, 0xD7D8B275};
+    // Hide row labels, CONTROLLER / VIBRATION values and arrows on VIDEO
+    constexpr std::array<uint32_t, 13> kHide = {0x33FF8B92, 0x8F98A65B, 0x28150F7C, 0x2408EA3F, 0x112267F4, 0xEACC3DFA, kNewRowChild + 3 /* VIDEO label */, 0xA18E2471, 0xAF864C0C, 0x8F3B2FFB, 0x2A449F8F, 0xCD44A386, 0xD7D8B275};
     constexpr uint32_t kSndMove = 0xFB699F5A, kSndSelect = 0x46987907, kSndBack = 0x9FB7A417;
   }
 
@@ -605,7 +630,7 @@ namespace sst::menu::pause
     if ((functab | t2 | t3 | debug) & 3)
       return error = "module alignment", std::nullopt;
 
-    // Globals: rows array, untouched (lazily relocated globals have bit 7 clear)
+    // Validate unrelocated rows global (bit 7 set)
     const uint32_t nglob = Rd32(m + t2);
 
     if (nglob <= kGlobalInput || t2 + 4 + 5 * nglob > t3)
@@ -630,7 +655,7 @@ namespace sst::menu::pause
         return error = "rows array contents", std::nullopt;
     }
 
-    // "Select pressed": pushabs 7; pushi 4; index; op eq; jf NEXT; then pushabs 9; pushabs 4; index (confirmation text for the row) - replaced by a jump to the trampoline
+    // Select handler: match input check and confirmation text lookup; jump to trampoline
     static const uint8_t kSig[] = {0x29, 0x00, 0x07, 0x01, 0x00, 0x00, 0x00, 0x04, 0x23, 0x0D, 0x14, 0x14, 0xFF, 0xFF, 0x29, 0x00, 0x09, 0x29, 0x00, 0x04, 0x23};
     size_t found = 0, at = 0;
 
@@ -648,11 +673,11 @@ namespace sst::menu::pause
     if (found != 1)
       return error = "select handler not found", std::nullopt;
 
-    const uint32_t jf_next = uint32_t(at) + 14; // after the jf
+    const uint32_t jf_next = uint32_t(at) + 14; // After jf
     const uint32_t next = jf_next + uint32_t(int16_t(Rd16(m + at + 12)));
     const uint32_t patch_at = jf_next; // pushabs 9; pushabs 4; index (7 bytes)
 
-    // Up / down: the cursor (abs 4) steps through the rows in kVisualOrder. The game's code: pushabs 4; pushi 1; op sub|add; stabs 4; then the wrap to [abs 10, abs 10 + abs 11). Replaced by abs4 = native step(abs4, -1|+1, abs10, abs11), padded with nops
+    // Replace cursor step and wrap with abs4 = native step(abs4, -1|+1, abs10, abs11); pad with nops
     struct Nav
     {
       std::vector<int> sig; // -1 = any byte
@@ -691,7 +716,7 @@ namespace sst::menu::pause
       nav_sites.push_back({uint32_t(hit), &n});
     }
 
-    // the trampoline, appended to the code
+    // Append trampoline to code
     Asm a(functab);
     const uint32_t tramp = a.pc();
     const int back = a.label(), loop = a.label(), no_redraw = a.label(), same = a.label();
@@ -738,17 +763,13 @@ namespace sst::menu::pause
     auto fixed = [&](int r)
     {
       return [&a, r]
-      {
-        a.pushi(r);
-      };
+      { a.pushi(r); };
     };
 
     auto from_result = [&](int k)
     {
       return [&, k]
-      {
-        result(k);
-      };
+      { result(k); };
     };
 
     auto sound = [&](uint32_t h)
@@ -764,17 +785,9 @@ namespace sst::menu::pause
       call(4, 15, 2);
     };
 
-    // Row r's spare texts show the page's line at r's place, top to bottom
+    // Draw spare texts in visual row order
     auto line_of = [](int r)
-    {
-      for (int v = 0; v < kRows; ++v)
-      {
-        if (kVisualOrder[v] == r)
-          return v;
-      }
-
-      return r;
-    };
+    { return LineOf(r); };
 
     auto redraw = [&]
     {
@@ -790,6 +803,23 @@ namespace sst::menu::pause
       }
     };
 
+    // Phones: CONTROLS reuses VIDEO page code with a temporary VIDEO cursor
+    if (video::kPhone)
+    {
+      const int not_controls = a.label();
+      a.pushabs(kSlotCursor);
+      a.pushi(kControlsRow);
+      a.op(20); // eq
+      a.jump(0x14, not_controls);
+      call(0x53, kNativeTouchNext, 0);
+      a.pushi(kVideoRow);
+      a.stabs(kSlotCursor);
+      a.here(not_controls);
+    }
+
+    auto page_row = [&]
+    { call(0x53, kNativePageRow, 0, true); };
+
     a.pushabs(kSlotCursor);
     a.pushi(kVideoRow);
     a.op(20); // eq
@@ -804,9 +834,9 @@ namespace sst::menu::pause
     }
 
     set_text(kTitle, [&]
-             { a.pushh(kTextVideo); });
+             { call(0x53, kNativePageTitle, 0, true); });
 
-    highlight(fixed(kVideoRow), false);
+    highlight(page_row, false);
     highlight(fixed(0), true);
     redraw();
 
@@ -814,7 +844,7 @@ namespace sst::menu::pause
     a.pushi(0);
     a.yield();
 
-    // Input event, as the pause menu reads it: 3:18(input[9:193(player) * 3])
+    // Pause input: 3:18(input[9:193(player) * 3])
     a.pushg(kGlobalInput);
     a.pushabs(kSlotPlayer);
     a.op(3); // toint
@@ -854,9 +884,11 @@ namespace sst::menu::pause
     result(3);
     a.jump(0x14, loop);
 
-    // Leave: back to the pause menu, cursor on VIDEO
+    // Return to pause menu and restore opening row (VIDEO / CONTROLS)
     highlight(from_result(1), false);
-    highlight(fixed(kVideoRow), true);
+    highlight(page_row, true);
+    page_row();
+    a.stabs(kSlotCursor);
 
     for (int r = 0; r < kRows; ++r)
     {
@@ -878,7 +910,7 @@ namespace sst::menu::pause
 
     a.jump_abs(0x15, next);
 
-    // Any other row: the game's own code
+    // Other rows use original code
     a.here(back);
     a.pushabs(kSlotConfirm);
     a.pushabs(kSlotCursor);
@@ -895,8 +927,8 @@ namespace sst::menu::pause
 
     const uint32_t d1 = uint32_t(tcode.size());
 
-    // new module; [0, functab) code (patched) | trampoline | [functab, t3) function table and globals | new rows array | [t3, end) symbols and debug info
-    const uint32_t new_arr_elems = t3 + d1; // after the old globals block
+    // Module: patched code | trampoline | function table and globals | new rows array | symbols and debug info
+    const uint32_t new_arr_elems = t3 + d1; // After original globals
     const uint32_t d2 = 7 * 8 + 0x14;
     Bytes out(m, m + functab);
     out.insert(out.end(), tcode.begin(), tcode.end());
@@ -918,7 +950,7 @@ namespace sst::menu::pause
     Put32(out, 0x80000007);
     out.insert(out.end(), m + t3, m + msize);
 
-    // Code: jump to the trampoline instead of reading the confirmation text
+    // Replace confirmation text lookup with trampoline jump
     {
       const int32_t rel = int32_t(tramp) - int32_t(patch_at + 3);
       out[patch_at] = 0x15;
@@ -947,7 +979,7 @@ namespace sst::menu::pause
       std::copy(code.begin(), code.end(), out.begin() + at_nav);
     }
 
-    // Header and the rows global
+    // Update header and rows global
     Wr32(out.data() + 4, functab + d1);
     Wr32(out.data() + 8, t2 + d1);
     Wr32(out.data() + 12, t3 + d1 + d2);
@@ -955,7 +987,7 @@ namespace sst::menu::pause
     const uint32_t new_slot = slot + d1;
     Wr32(out.data() + new_slot, new_arr - new_slot);
 
-    // Debug info: pointers to the source names
+    // Relocate debug source name pointers
     const uint32_t new_debug = debug + d1 + d2;
     const uint32_t first = Rd32(m + debug);
 

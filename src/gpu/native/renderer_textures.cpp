@@ -7,6 +7,34 @@ namespace sst::native
 {
   using namespace renderer_detail;
 
+  // A vertex shader taking blend weights / indices (D3DDECLUSAGE_BLENDWEIGHT 1, BLENDINDICES 2): skinned models, characters and NPCs. CHAR / COURT SHADOWS split casters by it
+  bool Renderer::Skinned(const ShaderEntry *vs) const
+  {
+    if (!vs)
+      return false;
+
+    // (blend weights or indices: right on every court but OutRun's - see CharacterDraw)
+    return std::any_of(vs->vertex_inputs.begin(), vs->vertex_inputs.end(), [](const auto &in)
+                       { return in.usage == 1 || in.usage == 2; });
+  }
+
+  // A pixel shader with a 3D texture fetch: the stacked shadow map (the court's lit draws, for COURT SHADOWS OFF's darkening)
+  bool Renderer::SamplesVolume(const ShaderEntry *ps)
+  {
+    if (!ps)
+      return false;
+
+    const TextureUsage &u = GetTextureUsage(ps);
+
+    for (uint32_t i = 0; i < 32; ++i)
+    {
+      if (((u.mask >> i) & 1) && u.uses[i].dimension == 3)
+        return true;
+    }
+
+    return false;
+  }
+
   const Renderer::TextureUsage &Renderer::GetTextureUsage(const ShaderEntry *entry)
   {
     auto [it, fresh] = texture_usage_.try_emplace(entry);
@@ -86,10 +114,31 @@ namespace sst::native
         if (!composite_pages_.empty() && composite_pages_.count((fetch[1] >> 12) & 0x1FFFF))
           draw_composite_ = true;
 
-        if (capture_active_ || trace_draw_)
-          draw_textures_ += fmt::format(" t{}={:08X}:{}x{} fmt {} dim {} fetchdim {}{}", i, fetch[1] & ~0xFFFu, (fetch[2] & 0x1FFF) + 1, ((fetch[2] >> 13) & 0x1FFF) + 1, fetch[1] & 0x3F, (fetch[5] >> 9) & 3, dimension, composite_pages_.count((fetch[1] >> 12) & 0x1FFFF) ? "c" : "");
+        if (scene_depth_frame_ == submitted_ && ((fetch[1] >> 12) & 0x1FFFF) == scene_depth_page_)
+          draw_reads_scene_depth_ = true;
 
-        const uint32_t slot = textures_->GetTexture(*list_, allocate, fetch, dimension);
+        // A front-buffer page whose copy the present skipped, sampled: it holds an older frame. Off for the rest of the session
+        if (!front_skipped_.empty() && front_skipped_.count((fetch[1] >> 12) & 0x1FFFF))
+        {
+          REXLOG_WARN("[sst-native] front-buffer page {:08X} sampled by a draw after its copy was skipped: showing the frame's target directly is off from now on", fetch[1] & ~0xFFFu);
+          front_defer_off_ = true;
+          front_skipped_.clear();
+        }
+
+        if ((fetch[1] & 0x3F) == 2 && (fetch[2] & 0x1FFF) + 1 == 1280 && ((fetch[2] >> 13) & 0x1FFF) + 1 >= 720 && ((fetch[2] >> 13) & 0x1FFF) + 1 <= 736)
+          draw_movie_ = true;
+
+        if (capture_active_ || trace_draw_)
+          draw_textures_ += std::format(" t{}={:08X}:{}x{} fmt {} dim {} fetchdim {}{}", i, fetch[1] & ~0xFFFu, (fetch[2] & 0x1FFF) + 1, ((fetch[2] >> 13) & 0x1FFF) + 1, fetch[1] & 0x3F, (fetch[5] >> 9) & 3, dimension, composite_pages_.count((fetch[1] >> 12) & 0x1FFFF) ? "c" : "");
+
+        uint32_t slot = textures_->GetTexture(TextureUploadList(), allocate, fetch, dimension);
+
+        // A texture still loading (the frame's upload budget spent): the draw waits for it rather than flashing the white placeholder (draw_texture_deferred_)
+        if (slot == TextureCache::kDeferred)
+        {
+          draw_texture_deferred_ = true;
+          slot = TextureCache::kNone;
+        }
 
         if (slot != TextureCache::kNone)
         {

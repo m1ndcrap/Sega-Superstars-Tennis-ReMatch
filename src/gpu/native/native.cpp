@@ -1,5 +1,4 @@
-// Native renderer: startup / shutdown and the D3D hooks' entry points. Each hook turns the game's call into a Command. With the render thread (the default) the Command is captured with copies of the guest memory it reads (capture.h) and queued; the render thread runs it on the Renderer
-// (render_thread.cpp). Without it, the Command runs right away on the game thread.
+// Native renderer: startup / shutdown and the D3D hooks. Each hook makes a Command: captured with its guest memory and queued for the render thread, or run right away without one.
 
 #include "gpu/native/native.h"
 
@@ -9,49 +8,65 @@
 #endif
 #include "gpu/native/hitch_profiler.h"
 #include "gpu/native/present_hook.h"
+#include "gpu/native/shadow_skip.h"
 #include "gpu/native/write_watch.h"
+#include "game/heap_frees.h"
+#include "perf/cpu_waits.h"
 #include "menu/graphics_menu.h"
+#include "menu/video_settings.h"
 
-#include <fmt/format.h>
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/runtime.h>
-#include <rex/system/interfaces/graphics.h>
-#include <rex/system/xmemory.h>
+#include <cmath>
+#include <format>
+#include "platform/cvars.h"
+#include <rex/platform/file.h>
+#include "platform/paths.h"
+#include <rex/logging/log_category.h>
+#include "gpu/frame_source.h"
+#include "platform/guest_space.h"
 #if defined(_WIN32)
-#include <rex/ui/d3d12/d3d12_provider.h>
+#include "gpu/xenos/host/d3d12/d3d12_provider.h"
 #endif
-#if REX_HAS_VULKAN
-#include <rex/ui/vulkan/provider.h>
+#if SST_HAS_VULKAN_RENDERER
+#include "gpu/xenos/host/vulkan/vulkan_provider.h"
 
 #include "gpu/native/gfx/vulkan/vulkan_gfx.h"
+#endif
+#if SST_HAS_METAL
+#include "gpu/native/gfx/metal/metal_gfx.h"
 #endif
 
 #if defined(_WIN32)
 #include <dxgi1_4.h>
 #include <wrl/client.h>
-#else
-#include <dlfcn.h>
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #endif
 
+#include <algorithm>
+#include <cctype>
+#include <fstream>
 #include <string>
 
-REXCVAR_DECLARE(int32_t, sst_aspect);
+SST_CVAR_DECLARE(int32_t, aspect);
 
-REXCVAR_DEFINE_STRING(sst_gpu_api, "d3d12", "SST", "Graphics API: d3d12 or vulkan (read at startup by the sst GPU plugin; Vulkan needs an SDK built with REXGLUE_USE_VULKAN)").lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(sst_native_log_every, 600, "SST", "Native renderer: print a status line every N frames (0 = never)");
-REXCVAR_DEFINE_BOOL(sst_native_game_thread_priority, true, "SST", "Native renderer: raise the game's rendering thread (the one calling Swap) to above-normal priority, so background work (morphs, shader / pipeline compiles) never delays its frame");
-REXCVAR_DEFINE_BOOL(sst_native_write_watch, true, "SST", "Native renderer: watch the game's writes to vertex buffers that many 3D draws read, so an unchanged buffer's copy is reused without comparing it (false = compare every time)");
-REXCVAR_DEFINE_BOOL(sst_native_draw_copies, true, "SST", "Native renderer: copy the textures / vertex data of UI draws when the game issues them, for the render thread (false = the render thread reads guest memory as it is when it gets to the draw; for testing)");
-REXCVAR_DEFINE_BOOL(sst_native_render_thread, true, "SST", "Native renderer: record and submit the game's draws on a separate render thread (the game thread only snapshots each call's state). false = do all renderer work on the game thread, as before");
+SST_CVAR(std::string, gpu_api, "d3d12", "Graphics API: d3d12 or vulkan (read at startup by the sst graphics driver)", rex::kRequiresRestart);
+SST_CVAR(int32_t, native_log_every, 600, "Native renderer: print a status line every N frames (0 = never)");
+SST_CVAR(bool, native_game_thread_priority, true, "Native renderer: raise the game's rendering thread (the one calling Swap) to above-normal priority, so background work (morphs, shader / pipeline compiles) never delays its frame");
+SST_CVAR(bool, native_write_watch, true, "Native renderer: watch the game's writes to vertex buffers that many 3D draws read, so an unchanged buffer's copy is reused without comparing it (false = compare every time)");
+SST_CVAR(bool, native_draw_copies, true, "Native renderer: copy the textures / vertex data of UI draws when the game issues them, for the render thread (false = the render thread reads guest memory as it is when it gets to the draw; for testing)");
+SST_CVAR(bool, native_render_thread, true, "Native renderer: record and submit the game's draws on a separate render thread (the game thread only snapshots each call's state). false = do all renderer work on the game thread, as before");
+
+SST_CVAR_DECLARE(bool, shadow_skip_d3d);
 
 namespace sst::native
 {
   using namespace capture;
 
 #if defined(_WIN32)
-  using rex::ui::d3d12::D3D12Provider;
+  using rex::gpu::d3d12::D3D12Provider;
 #endif
 
   namespace
@@ -62,19 +77,28 @@ namespace sst::native
       static constexpr uint32_t kAspectXY[5][2] = {{4, 3}, {16, 9}, {16, 10}, {21, 9}, {32, 9}};
 
       // 4:3 is the game's own mode, from startup; picked later it waits for a restart
-      int aspect = std::clamp(REXCVAR_GET(sst_aspect), 0, 4);
+      int aspect = std::clamp(sst::cvars::aspect.Get(), 0, 4);
 
       if (sst::menu::NativeFourThree())
         aspect = 0;
       else if (aspect == 0)
         aspect = 1;
 
+      // Phones: the screen's own shape (e.g. 19.5:9), in thousandths
+      if constexpr (sst::menu::video::kPhone)
+      {
+        *x = uint32_t(std::lround(sst::menu::video::AspectValue(aspect) * 1000.0f));
+        *y = 1000;
+        return;
+      }
+
       *x = kAspectXY[aspect][0];
       *y = kAspectXY[aspect][1];
     }
 
-    // The frame for the plugin: an ID3D12Resource, or (Vulkan) a VkImage handle (see gpu/frame_source.h)
+    // The frame for the graphics driver contains an ID3D12Resource, a VkImage handle or an id<MTLTexture> (see gpu/frame_source.h)
     bool g_vulkan = false;
+    bool g_metal = false; // (iOS: the driver's Metal provider - the renderer on its device and queue)
 
     void *AcquireThunk(void *user, uint32_t *slot, uint32_t *width, uint32_t *height)
     {
@@ -83,7 +107,11 @@ namespace sst::native
       if (!output)
         return nullptr;
 
-#if REX_HAS_VULKAN
+#if SST_HAS_METAL
+      if (g_metal)
+        return gfx::metal::NativeTexture(*output);
+#endif
+#if SST_HAS_VULKAN_RENDERER
       if (g_vulkan)
         return reinterpret_cast<void *>(uintptr_t(gfx::vulkan::NativeImage(*output)));
 #endif
@@ -98,39 +126,6 @@ namespace sst::native
     {
       static_cast<Renderer *>(user)->Release(slot);
     }
-
-    // The sst GPU plugin, if it is the one loaded (rex::system::LoadGpuPlugin's per-config names)
-#if defined(_WIN32)
-    using Plugin = HMODULE;
-
-    Plugin FindPlugin()
-    {
-      for (const wchar_t *name : {L"rexgpu-sst.dll", L"rexgpu-sstd.dll", L"rexgpu-sstrd.dll"})
-        if (HMODULE h = GetModuleHandleW(name))
-          return h;
-
-      return nullptr;
-    }
-
-    void *PluginSymbol(Plugin plugin, const char *name) { return reinterpret_cast<void *>(GetProcAddress(plugin, name)); }
-#else
-    using Plugin = void *;
-
-    Plugin FindPlugin()
-    {
-      for (const char *name : {"librexgpu-sst.so", "librexgpu-sstd.so", "librexgpu-sstrd.so"})
-      {
-        const std::string path = (rex::filesystem::GetExecutableFolder() / name).string();
-
-        if (void *h = dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD)) // only if already loaded (a reference we keep)
-          return h;
-      }
-
-      return nullptr;
-    }
-
-    void *PluginSymbol(Plugin plugin, const char *name) { return dlsym(plugin, name); }
-#endif
 
     // First boot: the VIDEO page's quality preset from the GPU's memory
 #if defined(_WIN32)
@@ -149,12 +144,62 @@ namespace sst::native
     }
 #endif
 
-#if REX_HAS_VULKAN
-    void ReportGpu(const rex::ui::vulkan::VulkanProvider &provider)
+#if SST_HAS_METAL
+    // renderer.txt in the app's Documents folder contains words that change shader / texture settings without a config edit
+    void ReadRendererTxt()
     {
-      const auto *device = provider.vulkan_device();
+      std::ifstream f(sst::paths::DataDir() / "renderer.txt");
+      std::string word;
+
+      while (f >> word)
+      {
+        std::transform(word.begin(), word.end(), word.begin(), [](unsigned char c)
+                       { return char(std::tolower(c)); });
+
+        if (word == "vulkan" || word == "metal")
+        {
+          REXLOG_INFO("[sst-native] renderer.txt: \"{}\" no longer picks a graphics API - iOS draws with Metal only", word);
+        }
+        else if (word == "precise" || word == "relaxed")
+        {
+          sst::cvars::Set("sst_metal_game_math", word);
+          REXLOG_INFO("[sst-native] renderer.txt asks for {} shader math", word);
+        }
+        else if (word == "fast" || word == "accurate")
+        {
+          sst::cvars::Set("sst_ios_shader_quality", word);
+          REXLOG_INFO("[sst-native] renderer.txt asks for {} shaders", word);
+        }
+        else if (word == "lossless" || word == "lossy")
+        {
+          sst::cvars::Set("sst_metal_lossy_textures", word == "lossy" ? "true" : "false");
+          REXLOG_INFO("[sst-native] renderer.txt asks for {} textures", word);
+        }
+        else if (word == "dynamic")
+        {
+          sst::cvars::Set("sst_metal_constant_dynamic", "true");
+          REXLOG_INFO("[sst-native] renderer.txt asks for constant-space reads at computed offsets too");
+        }
+        else if (word == "varyings" || word == "trim")
+        {
+          sst::cvars::Set("sst_metal_trim_varyings", word == "trim" ? "true" : "false");
+          REXLOG_INFO("[sst-native] renderer.txt asks for {}", word == "trim" ? "vertex outputs trimmed to what the pixel shader reads" : "every vertex output written");
+        }
+        else if (word == "device" || word == "constant")
+        {
+          sst::cvars::Set("sst_metal_constant_space", word == "constant" ? "true" : "false");
+          REXLOG_INFO("[sst-native] renderer.txt asks for shader constants read through {} pointers", word);
+        }
+      }
+    }
+#endif
+
+#if SST_HAS_VULKAN_RENDERER
+    void ReportGpu(const rex::gpu::vulkan::VulkanProvider &provider)
+    {
+      const auto *device = provider.GetVulkanDevice();
       VkPhysicalDeviceMemoryProperties mp = {};
-      device->vulkan_instance()->functions().vkGetPhysicalDeviceMemoryProperties(device->physical_device(), &mp);
+      device->GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceMemoryProperties(device->GetPhysicalDevice(), &mp);
       uint64_t local = 0;
 
       for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
@@ -163,7 +208,7 @@ namespace sst::native
           local = std::max<uint64_t>(local, mp.memoryHeaps[i].size);
       }
 
-      sst::menu::OnGpuDetected(local >> 20, device->properties().deviceName);
+      sst::menu::OnGpuDetected(local >> 20, device->GetProperties().deviceName);
     }
 #endif
 
@@ -181,11 +226,12 @@ namespace sst::native
       return lock;
     }
 
-    // Runs a hooked call, or queues it for the render thread. fill(Command&) sets the call's arguments; copy(Capture&, Command&) adds the copies of guest memory it reads (render thread only: without one, the command runs while the memory is still as it was)
+    // Runs a hooked call or queues it for the render thread. fill(Command&) sets its arguments; copy(Capture&, Command&) adds the guest memory it reads (render thread only)
     template <typename Fill, typename Copy>
     void Issue(const uint8_t *base, Command::Kind kind, Fill &&fill, Copy &&copy)
     {
       State &s = *g_state;
+      shadow_skip::NoteIssued(); // (an engine object draw that issues this isn't one to skip whole)
 
       if (!s.threaded)
       {
@@ -250,12 +296,14 @@ namespace sst::native
     {
       Issue(
           base, Command::kDraw, [&](Command &c)
-          { c.draw = call; },
+          {
+            c.draw = call;
+            c.draw.free_serial = sst::heap::FreeSerial(); },
           [&](Capture &cap, Command &)
           {
             cap.Device(call.device);
 
-            if (REXCVAR_GET(sst_native_draw_copies))
+            if (sst::cvars::native_draw_copies.Get())
               CopyDrawData(cap, call);
 
             if (call.up_data)
@@ -310,33 +358,63 @@ namespace sst::native
 
   // Lifetime
 
-  void Initialize(rex::Runtime *runtime)
+  void Initialize(rex::kernel::GuestAddressSpace &memory)
   {
-    Plugin plugin = FindPlugin();
+    rex::gpu::GraphicsProvider *provider = sst::gpu::Provider();
 
-    if (!plugin)
-      return; // another GPU plugin: stay inactive
-
-    auto set_source = reinterpret_cast<SstSetFrameSourceFn>(PluginSymbol(plugin, SST_SET_FRAME_SOURCE_EXPORT));
-    auto gpu_api = reinterpret_cast<SstGpuApiFn>(PluginSymbol(plugin, SST_GPU_API_EXPORT));
-    auto *gs = runtime ? runtime->graphics_system() : nullptr;
-
-    if (!set_source || !gs || !gs->provider())
+    if (!provider)
     {
-      REXLOG_ERROR("[sst-native] sst GPU plugin is loaded but {} - native renderer disabled", !set_source ? "has no frame-source export (old build?)" : "has no graphics device");
+      REXLOG_ERROR("[sst-native] the sst graphics driver has no graphics device - native renderer disabled");
       return;
     }
 
-    // The plugin's provider decides the backend (sst_gpu_api)
-    std::unique_ptr<gfx::Device> device;
-    g_vulkan = gpu_api && gpu_api() == kSstGpuApiVulkan;
+    // The game's GPU waits sleep until the command processor writes a fence (src/perf/cpu_waits.cpp)
+    sst::gpu::SetProgressCallback(&sst::perf::OnGpuProgress);
+    sst::perf::SetGpuProgressConnected(true);
 
-    if (g_vulkan)
+    // The driver's provider decides the backend (sst.gpu_api; iOS: Metal)
+    std::unique_ptr<gfx::Device> device;
+    const uint32_t api = sst::gpu::Api();
+    g_vulkan = api == sst::gpu::kApiVulkan;
+
+    if (api == sst::gpu::kApiMetal)
     {
-#if REX_HAS_VULKAN
-      const auto &provider = *static_cast<const rex::ui::vulkan::VulkanProvider *>(gs->provider());
-      ReportGpu(provider);
-      device = gfx::vulkan::CreateDevice(provider);
+#if SST_HAS_METAL
+      // On the driver's MTLDevice and MTLCommandQueue: the queue orders each frame before the presenter's copy of it
+      void *mtl_device = nullptr, *mtl_queue = nullptr;
+
+      if (!sst::gpu::MetalObjects(&mtl_device, &mtl_queue) || !mtl_device || !mtl_queue)
+      {
+        REXLOG_ERROR("[sst-native] the sst graphics driver is on Metal but gave no Metal device - native renderer disabled");
+        return;
+      }
+
+      ReadRendererTxt();
+      std::string name;
+      const uint64_t memory_mb = gfx::metal::DeviceMemoryMB(mtl_device, &name);
+      sst::menu::OnGpuDetected(memory_mb, name);
+      std::string why;
+      device = gfx::metal::CreateDevice(mtl_device, mtl_queue, &why);
+
+      if (!device)
+      {
+        REXLOG_ERROR("[sst-native] Metal can't run the native renderer here ({}) - native renderer disabled", why);
+        return;
+      }
+
+      g_metal = true;
+      REXLOG_INFO("[sst-native] graphics API: Metal");
+#else
+      REXLOG_ERROR("[sst-native] the sst graphics driver is on Metal, but this build has no Metal renderer - native renderer disabled");
+      return;
+#endif
+    }
+    else if (g_vulkan)
+    {
+#if SST_HAS_VULKAN_RENDERER
+      const auto &vulkan = *static_cast<const rex::gpu::vulkan::VulkanProvider *>(provider);
+      ReportGpu(vulkan);
+      device = gfx::vulkan::CreateDevice(vulkan);
 #endif
       if (!device)
       {
@@ -349,43 +427,42 @@ namespace sst::native
     else
     {
 #if !defined(_WIN32)
-      REXLOG_ERROR("[sst-native] the sst GPU plugin isn't on Vulkan - native renderer disabled");
+      REXLOG_ERROR("[sst-native] the sst graphics driver is on neither Vulkan nor Metal - native renderer disabled");
       return;
 #else
-      const auto *provider = static_cast<const D3D12Provider *>(gs->provider());
+      const auto *d3d12 = static_cast<const D3D12Provider *>(provider);
 
-      if (!provider->GetDevice())
+      if (!d3d12->GetDevice())
       {
-        REXLOG_ERROR("[sst-native] sst GPU plugin has no D3D12 device - native renderer disabled");
+        REXLOG_ERROR("[sst-native] the sst graphics driver has no D3D12 device - native renderer disabled");
         return;
       }
 
-      InstallPresentHook(*provider);
-      ReportGpu(*provider);
-      device = gfx::d3d12::CreateDevice(*provider);
+      InstallPresentHook(*d3d12);
+      ReportGpu(*d3d12);
+      device = gfx::d3d12::CreateDevice(*d3d12);
 #endif
     }
 
     auto state = std::make_unique<State>();
-    state->set_frame_source = set_source;
-    state->shaders.Initialize(device ? device->shader_format() : gfx::ShaderFormat::kDxil, rex::filesystem::GetExecutableFolder() / "cache" / "shaders");
+    state->shaders.Initialize(device ? device->shader_format() : gfx::ShaderFormat::kDxil, sst::paths::DataDir() / "cache" / "shaders");
 
     // The game's frame: 1280x720, or 1280x1024 in its own 4:3 mode
     const uint32_t frame_h = sst::menu::NativeFourThree() ? 1024 : 720;
 
-    if (REXCVAR_GET(sst_native_write_watch) && runtime->memory())
-      write_watch::Install(runtime->memory());
+    if (sst::cvars::native_write_watch.Get())
+      write_watch::Install(&memory);
 
-    if (!state->renderer.Initialize(std::move(device), &state->shaders, runtime->memory()->physical_membase(), 1280, frame_h))
+    if (!state->renderer.Initialize(std::move(device), &state->shaders, memory.GetPhysicalMembase(), 1280, frame_h))
     {
       REXLOG_ERROR("[sst-native] renderer setup failed - native renderer disabled");
       state->shaders.Shutdown();
       return;
     }
 
-    const SstFrameSource source = {sizeof(SstFrameSource), &state->renderer, AcquireThunk, ReleaseThunk, DisplayAspectThunk};
-    set_source(&source);
-    const bool threaded = REXCVAR_GET(sst_native_render_thread);
+    const sst::gpu::FrameSource source = {&state->renderer, AcquireThunk, ReleaseThunk, DisplayAspectThunk};
+    sst::gpu::SetFrameSource(&source);
+    const bool threaded = sst::cvars::native_render_thread.Get();
 
     if (threaded)
       StartRenderThread(*state);
@@ -404,8 +481,8 @@ namespace sst::native
     g_active.store(false); // hooks stop issuing commands
     hitch::Shutdown();
     StopRenderThread(*s);
-    std::lock_guard lock(s->mutex); // no hook is inside the renderer now
-    s->set_frame_source(nullptr);   // waits for a copy in progress in the plugin
+    std::lock_guard lock(s->mutex);    // no hook is inside the renderer now
+    sst::gpu::SetFrameSource(nullptr); // waits for a copy in progress in the driver
     s->shaders.Shutdown();
     s->renderer.Shutdown();
     // g_state is left allocated: a late hook call only sees g_active == false
@@ -443,6 +520,24 @@ namespace sst::native
         },
         [&](Capture &cap, Command &c)
         { c.data = cap.Bytes(host, size); }); // the container may be a temporary buffer
+  }
+
+  bool OnDrawIndexedHook(const uint8_t *base, const HookArgs &a, const PPCContext &ctx)
+  {
+    if (!Active())
+      return false;
+
+    // (a shadow caster the renderer leaves out: not captured, and D3D's own draw skipped too)
+    if (shadow_skip::DropDraw(base, a.r3, a.r4, a.r5, a.r6, a.r7, ctx))
+      return true;
+
+    OnDrawIndexed(base, a);
+    return false;
+  }
+
+  bool SkipDroppedD3D()
+  {
+    return sst::cvars::shadow_skip_d3d.Get();
   }
 
   void OnDrawIndexed(const uint8_t *base, const HookArgs &a)
@@ -579,7 +674,7 @@ namespace sst::native
     if (!Active())
       return;
 
-    IssueEvent(base, a.r3, fmt::format("resolve variant sub_82311120 r3-r10 {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} f1 {}", a.r3, a.r4, a.r5, a.r6, a.r7, a.r8, a.r9, a.r10, a.f1));
+    IssueEvent(base, a.r3, std::format("resolve variant sub_82311120 r3-r10 {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} f1 {}", a.r3, a.r4, a.r5, a.r6, a.r7, a.r8, a.r9, a.r10, a.f1));
   }
 
   void OnSetPredication(const uint8_t *base, const HookArgs &a)
@@ -587,7 +682,7 @@ namespace sst::native
     if (!Active())
       return;
 
-    IssueEvent(base, a.r3, fmt::format("SetPredication {:08X}", a.r4));
+    IssueEvent(base, a.r3, std::format("SetPredication {:08X}", a.r4));
   }
 
   void OnSwap()
@@ -617,10 +712,13 @@ namespace sst::native
     {
       s.game_thread_boosted = true;
 
-      if (REXCVAR_GET(sst_native_game_thread_priority))
+      if (sst::cvars::native_game_thread_priority.Get())
       {
 #if defined(_WIN32)
         const bool ok = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0;
+#elif defined(__APPLE__)
+        // macOS: the user-interactive QoS class (no privileges needed) keeps the thread on the performance cores
+        const bool ok = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
 #else
         const bool ok = false; // (raising a thread's priority needs privileges on Linux)
 #endif
@@ -632,6 +730,7 @@ namespace sst::native
     cap.New(Command::kSwap);
     cap.Submit();
     cap.EndFrame();
+    s.renderer.HoldForPipelines(); // (a loading screen / a court just come on, with pipelines compiling: a longer load instead of missing materials)
     LogCapturePerf(s);
   }
 }

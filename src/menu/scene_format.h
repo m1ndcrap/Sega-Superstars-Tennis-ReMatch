@@ -1,11 +1,5 @@
-// The SumoTool scene format (a scene's .DAT, read into a model and written back; its .REL relocations rebuilt to match). Shared by the scene patchers (scene_widen.cpp, scene_rows.cpp, scene_achievements.cpp; pause_patch.cpp uses the chunk layer).
-//
-// A .DAT is a list of chunks (16-byte header: tag, chunk size, data size, magic). The ones the patchers change:
-//   KFRM  keyframe tracks, one per object (position, scale, colour keys)
-//   OBJS  objects: groups (GROP: children), pictures (TXTR), texts (TEXT), etc
-//   PTEX  texture entries (uv rectangles on texture pages) and the pages' headers
-//   SCNE  scene pages, each listing its top-level objects
-//
+// The SumoTool scene format (a scene's .DAT read into a model and written back, its .REL relocations rebuilt). Shared by scene_widen.cpp, scene_rows.cpp, scene_achievements.cpp; pause_patch.cpp uses the chunk layer.
+// A .DAT is a list of chunks (16-byte header: tag, chunk size, data size, magic). The patched ones: KFRM keyframe tracks per object; OBJS objects (GROP groups, TXTR pictures, TEXT texts...); PTEX texture entries and page headers; SCNE scene pages and their top-level objects
 // The .REL lists, per chunk (RELO), the offsets of the pointer fields the loader fixes up.
 
 #pragma once
@@ -126,15 +120,15 @@ namespace sst::menu::scene
   // model
   bool Parse(const uint8_t *data, size_t size, Scene &s, std::string &error);
 
-  // Rebuilds the chunks; `relocs` gets the pointer fields per chunk
+  // Rebuilds the chunks; 'relocs' gets the pointer fields per chunk
   void Write(Scene &s, Relocs &relocs);
 
-  // The .REL with its RELO chunks rebuilt from `relocs`
+  // The .REL with its RELO chunks rebuilt from 'relocs'
   bool PatchRel(const uint8_t *data, size_t size, const Relocs &relocs, Bytes &out, std::string &error);
 
   // Write + PatchRel: the scene's new files
   bool Finish(Scene &s, const uint8_t *rel, size_t rel_size, Bytes &out_dat, Bytes &out_rel, std::string &error);
 
-  // Adds `child` next to `after` (in its group, or in the scene lists that hold it)
+  // Adds 'child' next to 'after' (in its group, or in the scene lists that hold it)
   void InsertAfter(Scene &s, uint32_t after, uint32_t child);
 }

@@ -1,16 +1,42 @@
-// Native renderer: Renderer::Draw and its steps. The vertex input steps are renderer_vertices.cpp; shaders, constants, textures and the geometry cache have files of their own (renderer_shaders, renderer_constants, renderer_textures, renderer_geometry)
+// Renderer::Draw and its stages; vertex input and other caches use separate renderer_* files
 
+#include "gpu/native/shadow_skip.h"
+#include "game/heap_frees.h"
+#include "game/court_data.h"
+#include "game/mode.h"
 #include "gpu/native/draw_context.h"
 #include "gpu/native/guest_watch.h"
 #include "gpu/native/renderer_debug.h"
+#include "input/controls.h"
+#include "movie/movie_state.h"
+#include "input/touch_controls.h"
+#include "menu/video_settings.h"
+
+#include "platform/cvars.h"
+
+#include <bitset>
+
+SST_CVAR_DECLARE(bool, main_menu_movie_right);
+SST_CVAR_DECLARE(double, main_menu_swoosh_dx);
+SST_CVAR_DECLARE(bool, native_wait_for_textures);
+SST_CVAR(bool, title_movie_cover, true, "Phones: the title screen's movie (the clouds) covers the whole screen - scaled up evenly, cropped above and below - instead of fitting the 16:9 frame between black bars");
+SST_CVAR(bool, racket_shadows, true, "Below SHADOWS HIGH (court shadows off): the players' rackets (the unskinned parts of the characters' own model files) still cast shadows, as the characters do");
+SST_CVAR(bool, main_menu_movie_fill, true, "Phones: the movie behind the main menu reaches the screen's right edge (stretched across, its left edge kept on the swoosh's curve) instead of ending at the 16:9 frame's edge");
 
 namespace sst::native
 {
   using namespace renderer_detail;
 
-  // Draw: one guest draw call, recorded into the frame's command list. Each step works out one part of the draw into a DrawContext and returns false when the draw can't be drawn (the reason is counted in stats_ / logged once)
+  // Record a guest draw; each stage fills DrawContext or reports a skipped draw
   void Renderer::Draw(const uint8_t *base, const DrawCall &call)
   {
+    FlushDeferredFrontResolve("a draw");
+
+    // End direct scene sampling before drawing into its target
+    if (scene_direct_.valid && PlausibleAddress(call.device) && be32(base, call.device + kDevRT0) == scene_direct_.surface)
+      EndSceneDirect("a draw into its target", SceneEnd::kAuto);
+
+    draw_free_serial_ = call.free_serial ? call.free_serial : sst::heap::FreeSerial();
     ++stats_.draws;
     ++draw_seq_;
     ++stats_.prims[call.prim];
@@ -21,7 +47,11 @@ namespace sst::native
     DrawContext d(base, call, prof_);
 
     if (RunMemexportDraw(d))
-      return; // a morph pass: no rendering
+      return; // Morph pass: no rendering
+
+    // FPS LIMIT 30: skip rendering, but keep memexport output
+    if (skip_frame_)
+      return;
 
     if (!SelectRenderTarget(d) || !ChooseTopology(d) || !ResolvePixelShader(d) || !DebugFilterDraw(d))
       return;
@@ -29,7 +59,22 @@ namespace sst::native
     if (!BuildVertexLayout(d) || !BindDrawTargets(d) || !SelectShaderVariants(d) || !BuildPipelineKey(d))
       return;
 
-    if (!ReadIndices(d) || !GetDrawPipeline(d) || !ResolveVertexStreams(d) || !UploadVertices(d) || !UploadIndices(d))
+    if (!ReadIndices(d))
+      return;
+
+    if (d.rigid_probe)
+      RigidSkinned(d, true);
+
+    // SHADOWS MEDIUM: skip rigid trees, retain NPC shadows on OutRun / Monkey Ball
+    if (d.rigid_check && RigidSkinned(d))
+    {
+      ++stats_.shadow_left_out;
+      ++stats_.shadow_rigid_left;
+      PublishLeftOut(d, true);
+      return;
+    }
+
+    if (!GetDrawPipeline(d) || !ResolveVertexStreams(d) || !UploadVertices(d) || !UploadIndices(d))
       return;
 
     if (!SetConstantsAndViewport(d))
@@ -40,8 +85,22 @@ namespace sst::native
     DebugAfterDraw(d);
   }
 
-  // Soft-edged see-through parts of models (such as eggman's moustache): the game draws them alpha-blended without writing depth, so a see-through surface behind them drawn later (like a waterfall) is blended over them and they look faded.
-  // After such a draw, its mostly-opaque pixels (alpha >= 0.5) also go into the depth buffer, with colour writes off, so later see-through draws behind them are hidden there. Only for blended, alpha-tested, depth-tested draws in the 3D scene by a vertex shader that drew solid (depth-writing) geometry earlier in the frame (parts of models, not particles or effects)...
+  // Publish skipped shadow draws so the game thread can skip capture (shadow_skip.h)
+  void Renderer::PublishLeftOut(DrawContext &d, bool skinned)
+  {
+    const DrawCall &call = d.call;
+
+    if (!call.indexed || call.up_data || call.immediate || !shadow_skip::Enabled())
+      return;
+
+    const uint8_t *base = d.base;
+    const uint32_t dev = d.dev;
+    shadow_skip::PublishDraw(shadow_skip::DrawKey(be32(base, dev + kDevRT0), be32(base, dev + kDevDepth), be32(base, dev + kDevIndices), be32(base, dev + kDevVS), call.prim, call.base_vertex, call.start, call.count,
+                                                  shadow_skip::Generation()),
+                             skinned || Skinned(d.vs_entry)); // Use shader skinning; keep OutRun's crowd from being skipped whole
+  }
+
+  // Write depth only for blended fringes with alpha >= 0.5 to prevent fading from later draws
   void Renderer::FringeDepthPass(DrawContext &d)
   {
     const PipelineKey &key = d.key;
@@ -60,7 +119,7 @@ namespace sst::native
     const bool alpha_test = ((d.colorcontrol >> 3) & 1) && (d.colorcontrol & 7) == 6; // GEQUAL
     const bool alpha_blend = (key.blend & 0xFFFF) == 0x0706;                          // src alpha, inv src alpha
 
-    if (!REXCVAR_GET(sst_native_fringe_depth) || !key.depth_enable || key.depth_write || !key.color_mask || !alpha_test || !alpha_blend || !solid_vs_.count(vs_hash))
+    if (!sst::cvars::native_fringe_depth.Get() || !key.depth_enable || key.depth_write || !key.color_mask || !alpha_test || !alpha_blend || !solid_vs_.count(vs_hash))
       return;
 
     PipelineKey depth_key = key;
@@ -69,7 +128,7 @@ namespace sst::native
     gfx::Pipeline *pso = GetPipeline(depth_key, d.layout, d.vs, d.ps, false);
 
     if (!pso)
-      return; // compiling in the background: from a later frame on
+      return; // Pipeline still compiling
 
     const Upload shared = Allocate(512);
 
@@ -95,7 +154,198 @@ namespace sst::native
     ++stats_.fringe_depth;
   }
 
-  // The vertex shader, and memory-export (morph) passes: no rendering, they write vertices a later draw reads. Run them whatever the render target
+  // Classify skinned characters / NPCs; exclude court data on OutRun and Monkey Ball
+  bool Renderer::CharacterDraw(const DrawContext &d) const
+  {
+    if (!Skinned(d.vs_entry))
+      return false;
+
+    if (!sst::court::SkinnedScenery())
+      return true;
+
+    const uint32_t phys = FirstStreamPhys(d);
+    return !(phys && sst::court::HaveCourtData() && sst::court::InCourtData(phys));
+  }
+
+  bool Renderer::PlayerDraw(const DrawContext &d) const
+  {
+    if (!Skinned(d.vs_entry))
+      return false;
+
+    const uint32_t phys = FirstStreamPhys(d);
+    return !(phys && sst::court::HaveCourtData() && sst::court::InCourtData(phys));
+  }
+
+  // Cache rigid tree detection by range: fewer than 6 bones, all below 6, or VS F5776D8B98F89D43
+  bool Renderer::RigidSkinned(DrawContext &d, bool probe)
+  {
+    constexpr uint32_t kTreeBones = 6;
+    constexpr uint64_t kTreeVs = 0xF5776D8B98F89D43ull;
+
+    if (!probe && d.vs_entry && d.vs_entry->hash == kTreeVs)
+      return true;
+
+    for (const DrawContext::HostElement &h : d.host_elements)
+    {
+      if (h.usage != 2 || h.stream < 0 || h.stream >= int(d.fetch_stream_count))
+        continue;
+
+      const auto &s = d.fetch_streams[h.stream];
+      const uint32_t size = std::clamp(DeclFormatSize(h.fetch.format), 1u, 4u);
+      const uint32_t phys = be32(d.base, d.dev + kDevFetchConstants + 8 * s.slot) & 0x1FFFFFFCu;
+
+      if (!phys || !s.stride || d.vmax < d.vmin)
+        return false;
+
+      const uint64_t key = (uint64_t(phys + d.vmin * s.stride) << 20) ^ uint64_t(d.vmax - d.vmin) ^ (uint64_t(h.fetch.offset) << 56);
+
+      if (const auto it = rigid_cache_.find(key); !probe && it != rigid_cache_.end())
+        return it->second;
+
+      const uint32_t count = d.vmax - d.vmin + 1, samples = std::min(count, 256u);
+      // Fetch addresses use physical_membase_, not base
+      if (!GuestPhysicalReadable(phys + d.vmin * s.stride, count * s.stride))
+        return false;
+
+      const uint8_t *first = physical_membase_ + phys + d.vmin * s.stride + h.fetch.offset;
+      std::bitset<256> bones;
+      uint32_t highest = 0;
+
+      for (uint32_t i = 0; i < samples; ++i)
+      {
+        const uint32_t v = d.vmin + (samples > 1 ? uint32_t(uint64_t(i) * (count - 1) / (samples - 1)) : 0);
+        const uint8_t *p = physical_membase_ + phys + v * s.stride + h.fetch.offset;
+
+        for (uint32_t k = 0; k < size; ++k)
+        {
+          bones.set(p[k]);
+          highest = std::max<uint32_t>(highest, p[k]);
+        }
+      }
+
+      const uint32_t named = uint32_t(bones.count());
+      const bool tree = named < kTreeBones && highest < kTreeBones;
+      const uint8_t *b = first;
+
+      if (probe)
+      {
+        REXLOG_INFO("[sst-native] OutRun / Monkey Ball court: a player's draw at {:08X} ({} vertices; blend indices format {} offset {} stride {}, first {:02X}{:02X}{:02X}{:02X}): {} bones, highest {}{}", phys + d.vmin * s.stride, count, h.fetch.format, h.fetch.offset, s.stride, b[0], b[1], b[2], b[3], named, highest, tree ? " - would pass for a tree" : "");
+        return tree;
+      }
+
+      if (rigid_cache_.size() > 8192)
+        rigid_cache_.clear();
+
+      rigid_cache_.emplace(key, tree);
+
+      if (rigid_logged_ < 64)
+      {
+        ++rigid_logged_;
+        REXLOG_INFO("[sst-native] OutRun / Monkey Ball court ({}), SHADOWS MEDIUM: skinned caster at {:08X} (vs {:016X}, {} vertices; blend indices format {} offset {} stride {}, first {:02X}{:02X}{:02X}{:02X}): {} bones, highest {} - {}", sst::court::IsOutRun() ? "OutRun" : "Monkey Ball", phys + d.vmin * s.stride, d.vs_entry ? d.vs_entry->hash : 0, count, h.fetch.format, h.fetch.offset, s.stride, b[0], b[1], b[2], b[3], named, highest, tree ? "a tree's piece, no shadow" : "an NPC, casts");
+      }
+
+      return tree;
+    }
+
+    return false;
+  }
+
+  bool Renderer::OutsideCourtData(const DrawContext &d) const
+  {
+    const uint32_t phys = FirstStreamPhys(d);
+    return phys && sst::court::HaveCourtData() && !sst::court::InCourtData(phys);
+  }
+
+  bool Renderer::CharacterModelDraw(const DrawContext &d)
+  {
+    const uint32_t file = ModelFileId(FirstStreamPhys(d));
+    return file && file < model_names_.size() && model_names_[file].rfind("characters\\", 0) == 0;
+  }
+
+  // Log mission casters by 64 KB vertex page
+  void Renderer::LogMissionCaster(const DrawContext &d)
+  {
+    const uint32_t phys = FirstStreamPhys(d);
+
+    if (mission_caster_logged_.size() >= 24 || !mission_caster_logged_.insert(phys >> 16).second)
+      return;
+
+    REXLOG_INFO("[sst-native] shadow caster kept as a mission object: vs {:016X}, vertices at {:08X} (not court data)", d.vs_entry ? d.vs_entry->hash : 0, phys);
+  }
+
+  // Map a guest physical address to its .gog file ID (0: none)
+  uint32_t Renderer::ModelFileId(uint32_t phys)
+  {
+    if (const uint32_t loads = sst::court::GpuFileLoads(); loads != model_file_loads_)
+    {
+      model_file_loads_ = loads;
+      model_page_ids_.clear();
+    }
+
+    if (model_names_.empty())
+    {
+      model_names_.emplace_back("(no .gog: dynamic / immediate vertices)");
+      model_ids_.emplace(model_names_.back(), 0);
+    }
+
+    if (!phys)
+      return 0;
+
+    if (const auto it = model_page_ids_.find(phys >> 16); it != model_page_ids_.end())
+      return it->second;
+
+    // Cache only uniform 64 KB pages to avoid misidentifying neighboring allocations
+    bool uniform = false;
+    std::string name = sst::court::GpuFileAt(phys, &uniform);
+    uint32_t id = 0;
+
+    // Group unknown model data by 16 MB physical range
+    if (name.empty())
+      name = std::format("(not a known .gog: physical {:02X}xxxxxx)", phys >> 24);
+
+    if (!name.empty())
+    {
+      const auto [it, added] = model_ids_.emplace(name, uint32_t(model_names_.size()));
+
+      if (added)
+        model_names_.push_back(std::move(name));
+
+      id = it->second;
+    }
+
+    if (uniform)
+      model_page_ids_.emplace(phys >> 16, id);
+
+    return id;
+  }
+
+  uint32_t Renderer::FirstStreamPhys(const DrawContext &d) const
+  {
+    if (d.call.up_data || !d.fetch_stream_count)
+      return 0;
+
+    return be32(d.base, d.dev + kDevFetchConstants + 8 * d.fetch_streams[0].slot) & 0x1FFFFFFCu;
+  }
+
+  // Log each caster shader's character / court classification once
+  void Renderer::LogShadowCaster(const DrawContext &d, bool skinned)
+  {
+    if (!d.vs_entry || caster_logged_.size() >= 96 || !caster_logged_.insert(d.vs_entry->hash).second)
+      return;
+
+    std::string usages;
+
+    for (const auto &in : d.vs_entry->vertex_inputs)
+      usages += std::format("{}{}", usages.empty() ? "" : ",", in.usage);
+
+    const uint32_t phys = FirstStreamPhys(d);
+    REXLOG_INFO("[sst-native] shadow caster vs {:016X}: input usages {} ({}), vertices at {:08X} ({}): {}", d.vs_entry->hash, usages, skinned ? "blend weights" : "no blend weights", phys,
+                !sst::court::HaveCourtData() ? "court data not found" : sst::court::InCourtData(phys) ? "court data"
+                                                                                                      : "not court data",
+                skinned ? "character / NPC" : "court");
+  }
+
+  // Resolve the vertex shader and run morph passes regardless of target; no rendering
   bool Renderer::RunMemexportDraw(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -112,7 +362,7 @@ namespace sst::native
 
     if (vs_entry && vs_entry->memexport)
     {
-      PublishConstantUse(guest_watch::ShaderKey(vs_obj, be32(base, vs_obj + 0x20)), 0xFFFF); // the stream constants are found by scanning c0-c255
+      PublishConstantUse(guest_watch::ShaderKey(vs_obj, be32(base, vs_obj + 0x20)), 0xFFFF); // Scan c0-c255 for stream constants
       clk.Switch(kPhMemexport);
       RunMemexport(base, call, vs_obj, vs_entry);
       return true;
@@ -124,7 +374,7 @@ namespace sst::native
     return false;
   }
 
-  // The colour target: draws into surfaces the renderer doesn't emulate (legacy mode) are skipped
+  // Skip unsupported color targets in legacy mode
   bool Renderer::SelectRenderTarget(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -151,7 +401,7 @@ namespace sst::native
     const bool rt_mode = RenderTargetsEnabled();
     const bool rt_selected = rt_mode || RenderTargetSelected(base, dev, rt_size);
 
-    if (REXCVAR_GET(sst_native_rt) == "auto")
+    if (sst::cvars::native_rt.Get() == "auto")
       (rt_selected ? main_rts_ : other_rts_).insert(rt0);
 
     if (!rt_selected)
@@ -204,7 +454,7 @@ namespace sst::native
     case 5: // TRIFAN
 
     case 0xD: // QUADLIST
-      if (!REXCVAR_GET(sst_native_quads))
+      if (!sst::cvars::native_quads.Get())
       {
         ++stats_.skip_prim;
         return false;
@@ -215,7 +465,7 @@ namespace sst::native
       convert = true;
       break;
 
-    case 8: // RECTLIST: 3 corners per rectangle, 4th added on the CPU
+    case 8: // RECTLIST: add the fourth corner on the CPU
       if (!rt_mode)
       {
         ++stats_.skip_prim;
@@ -227,7 +477,7 @@ namespace sst::native
       rect_list = true;
       break;
 
-    default: // others: later
+    default: // Unsupported topology
       ++stats_.skip_prim;
       return false;
     }
@@ -235,7 +485,7 @@ namespace sst::native
     return true;
   }
 
-  // Objects the Create*Shader hooks didn't see are rebuilt from the object itself (container copy + microcode)
+  // Rebuild shaders missed by Create*Shader hooks from their container and microcode
   bool Renderer::ResolvePixelShader(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -267,7 +517,7 @@ namespace sst::native
     return true;
   }
 
-  // Render state from the device's register mirror, and the host textures for this draw's colour / depth surfaces
+  // Read render state and bind host color / depth targets
   bool Renderer::BindDrawTargets(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -286,7 +536,7 @@ namespace sst::native
 
     if (rt_mode)
     {
-      // What the viewport covers (for sizing targets drawn bigger than the surface)
+      // Viewport extent for oversized targets
       uint32_t vw = 0, vh = 0;
 
       if (Reg(base, dev, PA_CL_VTE_CNTL) & 1)
@@ -305,10 +555,59 @@ namespace sst::native
       const uint32_t ds_surface = be32(base, dev + kDevDepth);
       const Scale2 rs = SurfaceScale(base, dev, rt0, ds_surface);
 
-      if (shadows_off_ && rs == shadow_scale_ && (shadow_surfaces_.count(rt0) || shadow_surfaces_.count(ds_surface)))
+      if (rs == shadow_scale_ && (shadow_surfaces_.count(rt0) || shadow_surfaces_.count(ds_surface)))
       {
-        ++stats_.skip_cull; // VIDEO > SHADOWS OFF: nothing drawn into the shadow map
-        return false;
+        shadow_skip::NoteShadowTarget(rt0, ds_surface); // Disable view culling for skinned casters
+
+        if (shadows_off_)
+        {
+          ++stats_.skip_cull; // SHADOWS OFF: skip shadow map draws
+          return false;
+        }
+
+        // CHAR SHADOWS: skinned casters; COURT SHADOWS: scenery
+        const bool skinned = CharacterDraw(d);
+        ++(skinned ? stats_.shadow_char_draws : stats_.shadow_court_draws);
+
+        // Reset tree cache and logs when court data changes
+        if (const uint32_t loads = sst::court::CourtLoads(); loads != rigid_court_)
+        {
+          rigid_court_ = loads;
+          rigid_cache_.clear();
+          rigid_logged_ = rigid_probes_ = 0;
+        }
+
+        if (skinned && sst::court::SkinnedScenery() && rigid_probes_ < 6)
+        {
+          ++rigid_probes_;
+          d.rigid_probe = true;
+        }
+        LogShadowCaster(d, skinned);
+
+        // Keep non-court mission objects at LOW / MEDIUM; keep all Planet Map casters
+        const bool mission_object = !skinned && court_shadows_off_ && ((sst::game::MissionMode() && OutsideCourtData(d)) || sst::game::PlanetMap());
+
+        if (mission_object)
+        {
+          ++stats_.shadow_mission_objects;
+          LogMissionCaster(d);
+        }
+        // SHADOWS MEDIUM: defer OutRun / Monkey Ball tree checks until vertices are known
+        else if (!skinned && court_shadows_off_ && !npc_shadows_off_ && Skinned(d.vs_entry) && sst::court::SkinnedScenery())
+        {
+          d.rigid_check = true;
+        }
+        // SHADOWS LOW: keep players / COM and their unskinned rackets
+        else if (!skinned && court_shadows_off_ && !char_shadows_off_ && sst::cvars::racket_shadows.Get() && CharacterModelDraw(d))
+        {
+          ++stats_.shadow_rackets;
+        }
+        else if (skinned ? char_shadows_off_ || (npc_shadows_off_ && !PlayerDraw(d)) : court_shadows_off_)
+        {
+          ++stats_.shadow_left_out;
+          PublishLeftOut(d, skinned);
+          return false;
+        }
       }
 
       const uint32_t samples = (scene_surfaces_.count(rt0) || scene_surfaces_.count(ds_surface)) ? msaa_ : 1;
@@ -322,13 +621,27 @@ namespace sst::native
 
       if (bloom_off_ && BloomSurface(*color_rt, rt0))
       {
-        ++stats_.skip_cull; // VIDEO > BLOOM OFF: the glow / bloom targets stay black
+        ++stats_.skip_cull; // BLOOM OFF: keep glow targets black
         return false;
       }
 
       const uint32_t ds = be32(base, dev + kDevDepth);
 
-      if (ds && (depthcontrol & 3)) // stencil or depth test on
+      // After Burner shimmer (320x240, VS 173995C36B9236CB): use scene depth for sprites (GREATER, no writes)
+      if (ds && !(depthcontrol & 3) && d.call.immediate && sst::cvars::native_shimmer_occlusion.Get() && ShimmerSurface(*color_rt, rt0))
+      {
+        HostRT *shimmer_depth = GetHostRT(base, ds, true, rs, samples, vw, vh);
+
+        if (shimmer_depth && shimmer_depth->glow_filled == submitted_ && shimmer_depth->width == color_rt->width && shimmer_depth->height == color_rt->height &&
+            shimmer_depth->samples == color_rt->samples)
+        {
+          d.depthcontrol = (depthcontrol & ~0x76u) | 0x2u | (4u << 4);
+          depth_rt = shimmer_depth;
+          ++stats_.shimmer_occluded;
+        }
+      }
+
+      if (ds && (depthcontrol & 3)) // Stencil or depth test enabled
       {
         depth_rt = GetHostRT(base, ds, true, rs, samples, vw, vh);
 
@@ -339,6 +652,10 @@ namespace sst::native
 
           depth_rt = nullptr;
         }
+
+        // Glow occlusion: only immediate-mode draws use scene depth; other sprites test in shaders
+        if (depth_rt && depth_rt->glow_filled == submitted_ && !d.call.immediate)
+          depth_rt = nullptr;
       }
 
       target_w = color_rt->width;
@@ -350,7 +667,7 @@ namespace sst::native
     return true;
   }
 
-  // Alpha test and culling that leave nothing to draw; the compiled shader variants (from the exe's shader pack, or compiled on worker threads: skipped until ready. urgent: a draw waits for them, so they jump the compile queue)
+  // Cull empty draws and request shader variants; skip pending compiles, prioritize urgent ones
   bool Renderer::SelectShaderVariants(DrawContext &d)
   {
     const uint32_t colorcontrol = d.colorcontrol, mode = d.mode;
@@ -376,7 +693,7 @@ namespace sst::native
 
     d.vs = shaders_->GetVariant(d.vs_entry, d.vs_spec, true);
     d.ps = ps_entry ? shaders_->GetVariant(d.ps_entry, ps_spec, true) : nullptr;
-    d.debug_shading = REXCVAR_GET(sst_native_debug_shading) && debug_ps_;
+    d.debug_shading = sst::cvars::native_debug_shading.Get() && debug_ps_;
 
     if (!d.vs || (ps_entry && !d.ps))
     {
@@ -388,7 +705,7 @@ namespace sst::native
     return true;
   }
 
-  // Everything that selects the pipeline: shaders, layout, blend, depth, cull, target formats, polygon offset
+  // Build pipeline key from shaders, layout, render state and target formats
   bool Renderer::BuildPipelineKey(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -413,7 +730,7 @@ namespace sst::native
     key.layout_hash = XXH3_64bits(layout_hash_input, layout_words * sizeof(uint64_t));
     key.blend = Reg(base, dev, RB_BLENDCONTROL0);
 
-    if (REXCVAR_GET(sst_native_skip_blended) && ps && (key.blend & 0xFFFF) != 0x0001 && (Reg(base, dev, RB_COLOR_MASK) & 0xF))
+    if (sst::cvars::native_skip_blended.Get() && ps && (key.blend & 0xFFFF) != 0x0001 && (Reg(base, dev, RB_COLOR_MASK) & 0xF))
     {
       ++stats_.skip_cull;
       return false;
@@ -431,13 +748,13 @@ namespace sst::native
     key.rtv_format = rt_mode ? uint8_t(color_rt->format) : 0;
     key.dsv = rt_mode ? (depth_rt ? 2 : 1) : 0;
 
-    // MSAA: log2(samples) in bits 4-7 (0 without MSAA, so other keys are unchanged)
+    // MSAA: log2(samples) in bits 4-7; 0 without MSAA
     if (rt_mode && color_rt->samples > 1)
       key.dsv |= uint8_t(std::countr_zero(color_rt->samples) << 4);
 
     key.front_ccw = ((mode >> 2) & 1) ? 0 : 1;
 
-    // Polygon offset (the shadow pass's depth bias; without it surfaces shadow themselves in a dotted pattern). PA_SU_SC_MODE_CNTL bits 11-13 enable it for front / back / both; the device keeps PA_SU_POLY_OFFSET_FRONT_SCALE, _FRONT_OFFSET, _BACK_SCALE, _BACK_OFFSET at dev+0x2A50..+0x2A5C. Units as Xenia: scale in 1/16 subpixels, offset in float24 depth ULPs
+    // Polygon bias: mode bits 11-13; dev+0x2A50..+0x2A5C. Scale in 1/16 subpixels, offset in float24 depth ULPs
     if (key.depth_enable && (mode & (7u << 11)))
     {
       const bool front = (mode >> 11) & 1, para = (mode >> 13) & 1;
@@ -458,15 +775,27 @@ namespace sst::native
       }
     }
 
+    // COURT SHADOWS OFF: darken opaque court draws via blend constant after depth / target setup
+    d.court_dark = false;
+
+    // Darken shadow-map users except OutRun, where lighting was uneven
+    if (court_shadows_off_ && !sst::court::IsOutRun() && d.rt_mode && (key.blend & 0x1FFF1FFF) == 0x00010001 && sst::cvars::court_shadowless_light.Get() < 100 &&
+        scene_surfaces_.count(be32(base, dev + kDevRT0)) && !Skinned(d.vs_entry) && ps && SamplesVolume(d.ps_entry))
+    {
+      key.blend = (key.blend & ~0x1FFFu) | 0x000Cu; // RGB = constant * source; alpha unchanged
+      d.court_dark = true;
+      ++stats_.court_darkened;
+    }
+
     key.topology_type = uint8_t(topology_type);
     return true;
   }
 
-  // The pipeline (skipped while it compiles in the background; UI-like draws get theirs at once)
+  // Skip pending pipelines; compile UI-like draws immediately
   bool Renderer::GetDrawPipeline(DrawContext &d)
   {
     d.clk.Switch(kPhPipeline);
-    const bool ui_like = (!d.key.depth_enable || d.key.depth_func == 7) && d.vmax >= d.vmin && d.vmax - d.vmin < 256; // no depth test (or ALWAYS)
+    const bool ui_like = (!d.key.depth_enable || d.key.depth_func == 7) && d.vmax >= d.vmin && d.vmax - d.vmin < 256; // No depth test or ALWAYS
     d.pso = GetPipeline(d.key, d.layout, d.vs, d.ps, ui_like);
 
     if (!d.pso)
@@ -481,7 +810,7 @@ namespace sst::native
     return true;
   }
 
-  // Aspect ratio (VIDEO > ASPECT RATIO wider than 16:9): whether this draw is UI to squeeze into a centred 16:9 box, and for layers on one edge of the frame, the clip-space transform that keeps that edge on the screen's edge
+  // Fit UI to a centered 16:9 box and anchor edge-touching layers
   Renderer::UiFit Renderer::FitUi(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -492,24 +821,75 @@ namespace sst::native
     const HostRT *color_rt = d.color_rt;
     const uint32_t first_vertex = d.first_vertex, vertex_count = d.vertex_count;
 
-    // Aspect ratio: UI draws (into the full-size UI / final targets) keep their proportions in a centred 16:9 box
-    // 2D draws (w = 1, measured on the CPU) into full-size targets (UI and the 2D layers of menus drawn into the 3D scene's target) are fitted, except full-width layers (backgrounds, fades, full-screen copies), which stretch to fill the screen. Draws that cannot be measured: the UI targets'
-    // draws that don't sample a full-screen copy:
-    //  - a single quad over the whole width (background, fade, full-screen copy) stretches;
-    //  - a layer touching one edge of the 16:9 frame (menu backgrounds, bars) keeps that edge on the screen's edge and its other edge fitted;
-    //  - in the 3D scene's target (menus drawn with 3D characters) fitted 2D is clipped to the 16:9 box, as on a 16:9 screen (parked elements)
+    // Keep 2D UI proportions (w = 1); for unmeasured UI not sampling full-screen copies:
+    // - Full-width quads stretch.
+    // - Edge-touching layers anchor to the screen edge.
+    // - Clip fitted 2D in the scene target to the 16:9 box.
     bool ui_fit = false, box_clip = false;
-    float edge_a = 0.0f, edge_b = 0.0f; // edge-touching layers: clip x' = a x + b (else 0)
+    float edge_a = 0.0f, edge_b = 0.0f; // Edge transform: x' = a x + b (0 if unused)
 
-    if ((ui_fit_x_ != 1.0f || ui_fit_y_ != 1.0f) && REXCVAR_GET(sst_native_ui_fit) && color_rt && !color_rt->depth && color_rt->width * 10 >= width_ * 9 && !shadow_surfaces_.count(rt0))
+    if ((ui_fit_x_ != 1.0f || ui_fit_y_ != 1.0f) && sst::cvars::native_ui_fit.Get() && color_rt && !color_rt->depth && color_rt->width * 10 >= width_ * 9 && !shadow_surfaces_.count(rt0))
     {
-      // Draws that test and write depth are 3D (never measured: running every 3D draw's vertex shader on the CPU costs a lot of frame time). Small ones (a quad) are measured anyway: 2D sprites drawn with depth (e.g. character select's loading ring) are flat and get fitted
+      // Skip depth-writing 3D measurements except small draws (e.g. loading sprites)
       const bool depth_test = (depthcontrol & 6) == 6; // Z_ENABLE + Z_WRITE_ENABLE
 
-      // In the 3D scene's target, a draw that tests depth is 3D and is not fitted as the unmeasured case below decides too. Measuring each of them on the CPU cost up to ~3.5 ms of render thread per frame... Small ones are still measured like 2D sprites
-      const bool scene_3d = REXCVAR_GET(sst_native_ui_fit_skip_3d) && (depthcontrol & 2) && vertex_count > 6 && scene_surfaces_.count(rt0);
+      // Skip measuring depth-tested scene draws larger than a quad
+      const bool scene_3d = sst::cvars::native_ui_fit_skip_3d.Get() && (depthcontrol & 2) && vertex_count > 6 && scene_surfaces_.count(rt0);
       const bool measure = (!depth_test || vertex_count <= 6) && !scene_3d;
-      const DrawExtent ext = measure ? MeasureDraw(base, call, vs_obj, vs_entry, first_vertex, vertex_count) : DrawExtent{};
+      // Hash each vertex stream's drawn range for MeasureDraw's cache
+      uint64_t data_hash = 0;
+
+      if (measure && !call.up_data && vertex_count && d.fetch_stream_count && sst::cvars::native_ui_fit_cache.Get())
+      {
+        uint64_t parts[kMaxStreams] = {};
+        bool ok = true;
+
+        for (uint32_t i = 0; i < d.fetch_stream_count && ok; ++i)
+        {
+          const auto &rs = d.resolved[i];
+          const size_t stride = d.fetch_streams[i].stride, begin = size_t(first_vertex) * stride, bytes = size_t(vertex_count) * stride;
+          ok = rs.src && begin + bytes <= rs.size;
+
+          if (ok)
+            parts[i] = XXH3_64bits(rs.src + begin, bytes) ^ (uint64_t(rs.endian) << 60);
+        }
+
+        if (ok)
+          data_hash = XXH3_64bits(parts, sizeof(uint64_t) * d.fetch_stream_count) | 1;
+      }
+
+      // Cache projected-only shader / target verdicts; recheck every 32 draws for flat UI
+      const bool verdict = measure && vs_entry && sst::cvars::native_ui_fit_3d_verdict.Get();
+      const uint64_t verdict_key = verdict ? vs_entry->hash ^ (uint64_t(rt0) * 0x9E3779B97F4A7C15ull) : 0;
+      Verdict3d *known = nullptr;
+
+      if (verdict)
+      {
+        if (ui_verdicts_.size() > 4096)
+          ui_verdicts_.clear();
+
+        known = &ui_verdicts_[verdict_key];
+      }
+
+      DrawExtent ext{};
+
+      if (known && !known->flat_seen && known->projected >= kVerdictDraws && (++known->skipped & 31) != 0)
+      {
+        ext = {true, false, 0, 0, 0, 0};
+        ++stats_.measured_known_3d;
+      }
+      else if (measure)
+      {
+        ext = MeasureDraw(base, call, vs_obj, vs_entry, first_vertex, vertex_count, data_hash);
+
+        if (known && ext.ok)
+        {
+          if (ext.flat)
+            known->flat_seen = true;
+          else
+            known->projected = std::min<uint32_t>(known->projected + 1, kVerdictDraws);
+        }
+      }
 
       if (depth_test && scene_surfaces_.count(rt0) && vertex_count <= 6 && vs_entry && LogOnce(0xD100000000000000ull ^ vs_entry->hash ^ (uint64_t(ext.ok) << 40) ^ (uint64_t(ext.flat) << 41)))
         REXLOG_INFO("[sst-native] aspect: small depth-tested draw in the 3D target (vs {:016X}, {} vertices, {}, {}) - {}", vs_entry->hash, vertex_count, call.up_data ? "user memory" : "vertex buffer", ext.ok ? (ext.flat ? "flat" : "3D") : "not measured", ext.ok && ext.flat ? "fitted" : "not fitted");
@@ -523,12 +903,12 @@ namespace sst::native
         const bool touch_l = ext.x0 >= -1.02f && ext.x0 <= -0.98f;
         const bool touch_r = ext.x1 >= 0.98f && ext.x1 <= 1.02f;
 
-        // (A quad reaching well past the frame was laid out for the wider screen - wide layouts, menu/scene_widen.cpp - and is fitted like the rest.)
+        // Fit quads already widened by menu/scene_widen.cpp
         const bool within = ext.x0 >= -1.05f && ext.x1 <= 1.05f;
         const bool full = (ext.x0 <= -0.98f && ext.x1 >= 0.98f && vertex_count <= 6 && within) || (touch_l && touch_r);
         ui_fit = ext.flat && !full;
 
-        // (Single quads only - a curved shape stretched this way would no longer meet the fitted pieces next to it.)
+        // Stretch single quads only to avoid breaking curved shapes
         if (ui_fit && ui_fit_x_ < 1.0f && (touch_l || touch_r) && vertex_count <= 6 && ext.x1 - ext.x0 >= 0.2f)
         {
           const float k = ui_fit_x_;
@@ -547,7 +927,7 @@ namespace sst::native
       }
       else
       {
-        // Not measurable (e.g. drawn from user memory - the game's animated sprites, like character select's loading ring): UI targets' draws are fitted; in the 3D scene's target only those without depth testing (2D - 3D effects there test depth)
+        // Fit unmeasured UI draws; in scene targets, require user memory and no depth test
         const bool z_test = (depthcontrol & 2) != 0;
         ui_fit = !draw_composite_ && (!scene_surfaces_.count(rt0) || (call.up_data && !z_test));
 
@@ -555,7 +935,7 @@ namespace sst::native
           REXLOG_INFO("[sst-native] aspect: unmeasured draw in the 3D target (vs {:016X}, prim {}, {} vertices, {}, depth {:08X}) - {}", vs_entry->hash, call.prim, vertex_count, call.up_data ? "user memory" : "vertex buffer", depthcontrol, ui_fit ? "fitted" : "not fitted");
       }
 
-      // F9 capture: every fitted draw (aspect-ratio debugging)
+      // F9 aspect-ratio capture
       if (capture_active_ && (ui_fit || (ext.ok && vertex_count <= 64)))
       {
         REXLOG_INFO("[sst-native] fit{}: draw {} rt {:08X}{} prim {} verts {} vs {:016X} depthctl {:08X} measured {} flat {} x {:.3f}..{:.3f} y {:.3f}..{:.3f} edge {:.3f} box {} composite {} viewport x {:.1f}+{:.1f} y {:.1f}+{:.1f} vte {:08X}{}",
@@ -563,13 +943,47 @@ namespace sst::native
       }
     }
 
+    // Phone menu movie: stretch to the right edge under the swoosh (x=0.45), or shift without scaling
+    bool movie_fill = false, cover = false;
+
+    // Phone title clouds fill the screen with vertical cropping; other movies keep their aspect
+    if (ui_fit && draw_movie_ && edge_a == 0.0f && ui_fit_x_ < 1.0f && sst::menu::video::kPhone && sst::cvars::title_movie_cover.Get() && sst::input::TitleScreenUp() && sst::movie::CloudsPlaying())
+    {
+      cover = true;
+
+      if (LogOnce(0xD200000000000002ull))
+        REXLOG_INFO("[sst-native] title screen: the movie covers the screen (x{:.3f}, cropped above and below)", 1.0f / ui_fit_x_);
+    }
+    else if (ui_fit && draw_movie_ && edge_a == 0.0f && ui_fit_x_ < 1.0f && sst::menu::video::kPhone && sst::input::touch::OnMenus())
+    {
+      if (sst::cvars::main_menu_movie_fill.Get())
+      {
+        constexpr float kCurve = 2.0f * 0.45f - 1.0f; // Clip-space X
+        const float dx = 2.0f * float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05));
+        edge_a = (1.0f - ui_fit_x_ * (kCurve + dx + 0.01f)) / (1.0f - kCurve); // 0.01 overlap under the swoosh's white edge
+        edge_b = 1.0f - edge_a;
+        movie_fill = true;
+
+        if (LogOnce(0xD200000000000001ull))
+          REXLOG_INFO("[sst-native] menus: the movie stretched to the screen's right edge (x' = {:.4f} x + {:.4f}, fitted {:.4f})", edge_a, edge_b, ui_fit_x_);
+      }
+      else if (sst::cvars::main_menu_movie_right.Get())
+      {
+        edge_a = ui_fit_x_;
+        edge_b = 1.0f - ui_fit_x_;
+
+        if (LogOnce(0xD200000000000000ull))
+          REXLOG_INFO("[sst-native] menus: the movie moved to the screen's right edge ({:.3f})", edge_b);
+      }
+    }
+
     if (capture_active_ && color_rt && color_rt->width * 10 < width_ * 9 && vertex_count <= 64)
       REXLOG_INFO("[sst-native] fit (small target {}x{}): draw {} rt {:08X} prim {} verts {} vs {:016X} depthctl {:08X}{}", color_rt->width, color_rt->height, draw_seq_, rt0, call.prim, vertex_count, vs_entry ? vs_entry->hash : 0, depthcontrol, draw_textures_);
 
-    return {ui_fit, edge_a, edge_b};
+    return {ui_fit, edge_a, edge_b, movie_fill, cover};
   }
 
-  // Constants (device mirror: big-endian float4 x 256 per stage, plus the shared constants the translated shaders read), textures, the UI fit for wide screens, the viewport and the scissor
+  // Bind constants (256 big-endian float4s per stage + shared), textures, UI fit, viewport and scissor
   bool Renderer::SetConstantsAndViewport(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -584,8 +998,7 @@ namespace sst::native
     float &cap_half_x = d.half_x, &cap_half_y = d.half_y;
     clk.Switch(kPhConstants);
 
-    // Identical constant files (very common between draws) are uploaded once per frame. Only the registers the shaders read (most use a fraction of the 256). The game thread compares only these constant bytes of the device block for this shader object (native.cpp, DeviceDelta).
-    // Keyed by object and microcode pointer, both read from the draw's snapshot; only for shaders resolved here.
+    // Upload used constants once per frame; DeviceDelta compares by shader object and microcode pointer
     if (const uint32_t obj = be32(base, dev + kDevVS); obj && vs_entry)
       PublishConstantUse(guest_watch::ShaderKey(obj, be32(base, obj + 0x20)), ConstantChunkMask(vs_entry));
 
@@ -612,28 +1025,46 @@ namespace sst::native
 
       clk.Switch(kPhTextures);
       draw_composite_ = false;
+      draw_movie_ = false;
       draw_textures_.clear();
+      draw_texture_deferred_ = false;
+      draw_reads_scene_depth_ = false;
       BindTextures(base, dev, vs_entry, ps ? ps_entry : nullptr, sc);
+
+      // Scene depth readers determine copy size (DepthCopyShift)
+      if (draw_reads_scene_depth_)
+        NoteSceneDepthReader(d.color_rt ? d.color_rt->width : width_);
+
+      if (draw_texture_deferred_ && sst::cvars::native_wait_for_textures.Get())
+      {
+        ++stats_.skip_texture_wait;
+        return false;
+      }
+
+      // Metal: order vertex texture reads after earlier writes
+      if (vs_entry && GetTextureUsage(vs_entry).mask)
+        list_->VertexReadsTextures();
       clk.Switch(kPhUiFit);
 
       const UiFit fit = FitUi(d);
       const bool ui_fit = fit.fit;
       const float edge_a = fit.edge_a, edge_b = fit.edge_b;
       const float fit_cx = float(width_) * 0.5f, fit_cy = float(height_) * 0.5f;
+      const float backdrop = ui_fit ? 1.0f : BackdropScale(d); // Superstar backdrop scale
       clk.Switch(kPhConstants);
 
       const uint32_t vs_bools = be32(base, dev + kDevBools);
       const uint32_t ps_bools = be32(base, dev + kDevBools + 16);
       sc[64] = (vs_bools & 0xFFFF) | (ps_bools << 16);
-      sc[65] = 0; // g_SwappedTexcoords: the stream swap already matches Xenos order
+      sc[65] = 0; // g_SwappedTexcoords: stream order already matches Xenos
       float half_x = 0, half_y = 0;
       float alpha_ref = RegF(base, dev, RB_ALPHA_REF);
       std::memcpy(&sc[68], &alpha_ref, 4);
 
-      // g_VertexIndexBase: SV_VertexID + this = the Xenos vertex index (r0.x)
+      // g_VertexIndexBase + SV_VertexID = Xenos index (r0.x)
       sc[69] = first_vertex;
 
-      // Viewport (needed for the half-pixel offset too)
+      // Viewport and half-pixel offset
       const uint32_t vte = Reg(base, dev, PA_CL_VTE_CNTL);
       float xs = RegF(base, dev, PA_CL_VPORT_XSCALE), xo = RegF(base, dev, PA_CL_VPORT_XOFFSET);
       float ys = RegF(base, dev, PA_CL_VPORT_YSCALE), yo = RegF(base, dev, PA_CL_VPORT_YOFFSET);
@@ -649,8 +1080,8 @@ namespace sst::native
         vp.MinDepth = std::clamp(zo, 0.0f, 1.0f);
         vp.MaxDepth = std::clamp(zo + zs, 0.0f, 1.0f);
 
-        // A negative z scale (the game's reversed depth) gives an inverted depth range (MinDepth > MaxDepth), which Intel GPUs evaluate too coarsely: eyes and moustaches drawn just in front of the face fail the depth test. Instead the vertex shader outputs w - z (g_SstDepthFlip, XenosRecomp under SST_RECOMP) and the range is the normal way round: same window depth
-        if (zs < 0 && REXCVAR_GET(sst_native_depth_flip_vs))
+        // Reverse depth in VS (w - z, g_SstDepthFlip) to avoid Intel precision loss with MinDepth > MaxDepth
+        if (zs < 0 && sst::cvars::native_depth_flip_vs.Get())
         {
           std::swap(vp.MinDepth, vp.MaxDepth);
           sc[76] = 1;
@@ -664,20 +1095,20 @@ namespace sst::native
         REXLOG_INFO("[sst-native] viewport transform off (PA_CL_VTE_CNTL {:08X}), using full target", vte);
       }
 
-      if (REXCVAR_GET(sst_native_half_pixel) && vp.Width > 0 && vp.Height > 0)
+      if (sst::cvars::native_half_pixel.Get() && vp.Width > 0 && vp.Height > 0)
       {
-        half_x = 1.0f / vp.Width; // half a guest pixel in clip space
+        half_x = 1.0f / vp.Width; // Half guest pixel in clip space
         half_y = -1.0f / vp.Height;
       }
 
       std::memcpy(&sc[66], &half_x, 4);
       std::memcpy(&sc[67], &half_y, 4);
 
-      // Internal resolution: host pixels = guest pixels x the target's scale. Pixel shaders that read their screen position get it in guest pixels
+      // Convert host screen positions to guest pixels using inverse target scale
       const float inv_scale[2] = {1.0f / draw_scale.x, 1.0f / draw_scale.y};
       std::memcpy(&sc[70], inv_scale, 8); // g_InvRenderScale (c17.zw)
 
-      // g_ClipTransform (c18): clip-space scale + offset, applied in the vertex shader so UI moved outside the 16:9 box (ultrawide HUD) is not clipped. UI draws: positions scaled by ui_fit_ about the frame's centre
+      // g_ClipTransform (c18): scale / offset UI around center in clip space to avoid clipping outside 16:9
       {
         float ct[4] = {1.0f, 1.0f, 0.0f, 0.0f};
 
@@ -691,7 +1122,26 @@ namespace sst::native
           ct[3] = (vcy - fit_cy) * (1.0f - ui_fit_y_) / hh;
 
           if (edge_a != 0.0f)
-            ct[0] = edge_a, ct[2] = edge_b; // (full-frame viewport)
+            ct[0] = edge_a, ct[2] = edge_b; // Full-frame viewport
+
+          // Scale title movie to full width, cropping vertically
+          if (fit.cover)
+          {
+            const float c = 1.0f / std::min(ui_fit_x_, ui_fit_y_);
+            ct[0] = ui_fit_x_ * c;
+            ct[1] = ui_fit_y_ * c;
+            ct[2] = (vcx - fit_cx) * (ct[0] - 1.0f) / hw;
+            ct[3] = (vcy - fit_cy) * (1.0f - ct[1]) / hh;
+          }
+        }
+        else if (backdrop > 1.0f && vp.Width > 0 && vp.Height > 0)
+        {
+          // Scale around screen center without changing depth
+          const float hw = vp.Width * 0.5f, hh = vp.Height * 0.5f;
+          const float vcx = vp.TopLeftX + hw, vcy = vp.TopLeftY + hh;
+          ct[0] = ct[1] = backdrop;
+          ct[2] = (vcx - fit_cx) * (backdrop - 1.0f) / hw;
+          ct[3] = (vcy - fit_cy) * (1.0f - backdrop) / hh;
         }
 
         std::memcpy(&sc[72], ct, sizeof(ct));
@@ -705,13 +1155,14 @@ namespace sst::native
       cap_half_y = half_y;
       std::memcpy(shared.cpu, sc, sizeof(sc));
       d.shared_cpu = shared.cpu;
+      d.viewport = vp;
       list_->SetViewport(vp);
 
-      // Scissor: SetScissorRect (sub_822FD8D8) keeps PA_SC_WINDOW_SCISSOR_TL/BR at dev+0x28C4/+0x28C8 (x | y << 16): the viewport rectangle, intersected with the scissor rectangle when scissor testing is on (dev+0x2E50)
+      // Scissor: intersect viewport with dev+0x28C4/+0x28C8 (x | y << 16) when enabled at dev+0x2E50; SetScissorRect sub_822FD8D8
       {
         D3D12_RECT rect = {0, 0, LONG(target_w), LONG(target_h)};
 
-        if (REXCVAR_GET(sst_native_scissor))
+        if (sst::cvars::native_scissor.Get())
         {
           const uint32_t tl = be32(base, dev + kDevScissorTL), br = be32(base, dev + kDevScissorBR);
           const LONG x0 = LONG(tl & 0x7FFF), y0 = LONG((tl >> 16) & 0x7FFF);
@@ -725,18 +1176,12 @@ namespace sst::native
             if (partial)
             {
               ++stats_.scissored_draws;
-
-              if (LogOnce(0xE000000000000000ull | (uint64_t(tl) << 32 | br) >> 4) && stats_.scissor_logged < 16)
-              {
-                ++stats_.scissor_logged;
-                REXLOG_INFO("[sst-native] scissor {}x{}-{}x{} (prim {}, {} vertices)", x0, y0, x1, y1, call.prim, call.count);
-              }
             }
           }
         }
 
-        // UI scissor rectangles (clipped text boxes) follow the fit. A side on the frame's edge (a scissor around the whole frame - which the 3D scene's 1280x736 target makes smaller than the target - or a tile of it) goes to the target's edge instead: wide layouts and edge-anchored HUD draw beyond the 16:9 box
-        if (ui_fit && edge_a == 0.0f)
+        // Fit UI scissors; extend frame-edge sides to target edges for wide layouts
+        if (ui_fit && edge_a == 0.0f && !fit.cover)
         {
           const LONG fw = std::min(LONG(target_w), LONG(width_));
           const LONG fh = std::min(LONG(target_h), LONG(height_));
@@ -750,11 +1195,11 @@ namespace sst::native
             return fit_cy + (float(v) - fit_cy) * ui_fit_y_;
           };
 
-          // A scissor that reaches past the frame (inside a HUD gauge moved to the screen edge) is in the window registers only as its part inside the frame: its x sides come from the rectangle as set instead, fitted like the geometry.
+          // Use original scissor X sides for wide HUD geometry clipped by window registers
           D3D12_RECT raw = rect;
           bool raw_x = false;
 
-          if (REXCVAR_GET(sst_native_scissor) && be32(base, dev + kDevScissorEnable))
+          if (sst::cvars::native_scissor.Get() && be32(base, dev + kDevScissorEnable))
           {
             for (int i = 0; i < 4; ++i)
               (&raw.left)[i] = LONG(int32_t(be32(base, dev + kDevScissorRect + 4 * i)));
@@ -786,7 +1231,7 @@ namespace sst::native
     return true;
   }
 
-  // Targets, pipeline, constants and the draw itself
+  // Bind draw state and record the draw
   void Renderer::RecordDraw(DrawContext &d)
   {
     const uint8_t *base = d.base;
@@ -794,24 +1239,33 @@ namespace sst::native
     const bool rt_mode = d.rt_mode;
     HostRT *color_rt = d.color_rt, *depth_rt = d.depth_rt;
     d.clk.Switch(kPhRecord);
-    const float blend_factor[4] = {RegF(base, dev, RB_BLEND_RED), RegF(base, dev, RB_BLEND_RED + 1), RegF(base, dev, RB_BLEND_RED + 2), RegF(base, dev, RB_BLEND_RED + 3)};
+    const float light = float(std::clamp(sst::cvars::court_shadowless_light.Get(), 0, 100)) / 100.0f;
+    const float blend_factor[4] = {d.court_dark ? light : RegF(base, dev, RB_BLEND_RED), d.court_dark ? light : RegF(base, dev, RB_BLEND_RED + 1), d.court_dark ? light : RegF(base, dev, RB_BLEND_RED + 2), d.court_dark ? 1.0f : RegF(base, dev, RB_BLEND_RED + 3)};
     list_->SetBlendFactor(blend_factor);
 
     if (rt_mode)
     {
       SetRTState(*color_rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      color_rt->uniform = false; // Target modified
 
       if (depth_rt)
+      {
         SetRTState(*depth_rt, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        depth_rt->uniform = false;
+      }
 
       const uint64_t pair = (uint64_t(color_rt->view + 1) << 32) | (depth_rt ? depth_rt->view + 1 : 0);
 
       if (pair != pass_pair_)
       {
         const uint32_t rt0 = be32(base, dev + kDevRT0);
-        MarkPass(rt0, color_rt->width, color_rt->height, scene_surfaces_.count(rt0) ? 1 : shadow_surfaces_.count(rt0) ? 2
-                                                                                                                      : 0);
+        const bool scene = scene_surfaces_.count(rt0) != 0;
+        frame_had_scene_ |= scene;
+        MarkPass(rt0, color_rt->width, color_rt->height, scene ? 1 : shadow_surfaces_.count(rt0) ? 2
+                                                                                                 : 0);
         pass_pair_ = pair;
+        in_scene_pass_ = scene;
+        in_shadow_pass_ = !scene && shadow_surfaces_.count(rt0) != 0;
       }
 
       if (pair != bound_targets_)
@@ -823,9 +1277,38 @@ namespace sst::native
       last_color_rt_ = color_rt;
     }
 
+    list_->SetTopology(d.topology);
+
+    // Split scene pass at sst_native_scene_split % of prior frame's draws; next pass loads stored contents
+    if (rt_mode && in_scene_pass_)
+    {
+      const int32_t pct = sst::cvars::native_scene_split.Get();
+
+      if (pct > 0 && pct < 100 && scene_draws_last_ >= 64 && scene_draws_frame_ == uint32_t(uint64_t(scene_draws_last_) * uint32_t(pct) / 100))
+        list_->SplitPass();
+
+      ++scene_draws_frame_;
+    }
+
+    if (rt_mode && (in_scene_pass_ || in_shadow_pass_) && d.vs_entry)
+    {
+      Stats::VsLoad &l = (in_scene_pass_ ? stats_.scene_vs : stats_.shadow_vs)[d.vs_entry->hash];
+      ++l.draws;
+      l.vertices += d.draw_count;
+      l.entry = d.vs_entry;
+    }
+
+    if (rt_mode && (in_scene_pass_ || in_shadow_pass_) && sst::cvars::native_model_stats.Get())
+    {
+      const uint32_t key = ModelFileId(FirstStreamPhys(d)) << 1 | (Skinned(d.vs_entry) ? 1u : 0u);
+      Stats::ModelLoad &l = (in_scene_pass_ ? stats_.scene_models : stats_.shadow_models)[key];
+      ++l.draws;
+      l.indices += d.draw_count;
+      l.vertices += d.draw_indexed && d.vmax >= d.vmin ? d.vmax - d.vmin + 1 : d.draw_count;
+    }
+
     list_->SetPipeline(*d.pso);
     list_->SetDrawConstants(d.vsc_gpu, d.psc_gpu, d.shared_gpu);
-    list_->SetTopology(d.topology);
     DebugMarkDraw(d);
     NoteDraw(d.vs_entry ? d.vs_entry->hash : 0, d.ps_entry ? d.ps_entry->hash : 0);
 

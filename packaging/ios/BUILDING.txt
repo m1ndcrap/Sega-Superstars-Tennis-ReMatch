@@ -1,0 +1,205 @@
+Building SST Rematch for iOS (arm64)
+
+SST Rematch can be built for iPhone and iPad using either method:
+
+  A. Linux / WSL using ios-arm64-linux-release (needs LLVM 18+ & xtool)
+  B. macOS / VM using ios-arm64-release (needs xcode 16.4+)
+
+Both methods produce sst_rematch_ios.ipa, which can be signed and installed using xtool, AltStore, SideStore, or Sideloadly.
+
+The iOS port uses Metal exclusively for graphics. Vulkan and MoltenVK are not required on the device. However, SPIR-V shader packs from an existing Vulkan build are required.
+
+
+A. BUILDING ON LINUX / WSL
+
+Ubuntu 24.04 or newer is recommended. No Mac is required.
+
+1. Install dependencies:
+Install the latest available LLVM version (18 or newer):
+    wget https://apt.llvm.org/llvm.sh
+    chmod +x llvm.sh
+    sudo ./llvm.sh
+    sudo apt install llvm-NN cmake ninja-build git python3
+
+For the commands below, replace NN with the installed LLVM version. Verify the required tools:
+    clang-NN --version
+    ld64.lld-NN --version
+    llvm-install-name-tool-NN --version
+    llvm-otool-NN --version
+    cmake --version
+
+CMake 3.25 or newer is required.
+
+2. Set up the iOS SDK
+- Install xtool by following its Linux/WSL installation guide: https://xtool.sh/documentation/xtool/installation-linux/
+- Download Xcode 16.4 or newer (Xcode.xip) from: https://developer.apple.com/download/all/
+- Run the following command, sign in with your Apple ID, and provide the path to Xcode.xip:
+    xtool setup
+
+Verify that the iOS SDK and Clang runtime were extracted:
+    ls ~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/
+    ls ~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/*/lib/darwin/libclang_rt.ios.a
+
+3. Clone the ReXGlue SDK
+    git clone --recurse-submodules --branch v0.12.0 https://github.com/rexglue/rexglue-sdk.git ~/rexglue-sdk
+
+The project's SDK modifications in sdk/ are automatically applied to a separate copy during CMake configuration. The original SDK checkout remains unchanged. An existing ReXGlue v0.12.0 checkout can be reused.
+
+4. Prepare the shader packs
+Obtain the following files from the shaders/ directory of an existing Windows, Linux, or macOS Vulkan build:
+    spirv.pack
+    spirv_fast.pack
+
+Place both files in ~/sst_packs.
+
+Ensure the project's generated/ directory is up to date. Code generation is skipped if a compatible host ReXGlue executable is unavailable.
+
+WSL users: keep the project inside the Linux filesystem (e.g., ~/sst_rematch) rather than /mnt/c/ for significantly faster builds.
+
+5. Configure and build
+From the SST Rematch repository:
+    cmake --preset ios-arm64-linux-release \
+      -DREXSDK_DIR=$HOME/rexglue-sdk \
+      -DSST_SPIRV_PACK_DIR=$HOME/sst_packs
+
+    cmake --build out/build/ios-arm64-linux-release
+
+DXC headers are downloaded automatically during configuration. Verify that CMake detects the shader packs and either runs code generation or uses the existing 'generated/' directory.
+
+6. Package the IPA
+    cmake --build out/build/ios-arm64-linux-release --target sst_package_ios
+
+Output directory:
+    out/build/ios-arm64-linux-release/package/
+        sst_rematch_ios.ipa
+        README.txt
+
+Proceed to the 'INSTALLING ON iOS' section further below.
+
+B. BUILDING ON macOS
+
+Both Intel and Apple Silicon Macs can build the iOS port. A macOS VM
+can also be used.
+
+1. Install dependencies
+Install full Xcode 16.4 or newer. The standalone Xcode Command Line Tools are not enough.
+    sudo xcode-select -s /Applications/Xcode.app
+    xcodebuild -runFirstLaunch
+    brew install cmake ninja git python
+
+Verify the iOS SDK:
+    xcrun --sdk iphoneos --show-sdk-path
+
+If the SDK is missing:
+    xcodebuild -downloadPlatform iOS
+
+If using a macOS VM, allocating at least 120 GB of storage is recommended.
+
+2. Prepare the ReXGlue SDK
+    git clone --recurse-submodules --branch v0.12.0 https://github.com/rexglue/rexglue-sdk.git ~/rexglue-sdk
+
+Skip this step if you already have a ReXGlue v0.12.0 checkout. Project-specific SDK modifications are applied automatically.
+
+3. Build the macOS version
+A native macOS Vulkan build provides the shader packs and host code generation tool used by the iOS build.
+
+For Intel Macs and Intel macOS VMs:
+    cmake --preset mac-amd64-release \
+      -DREXSDK_DIR=$HOME/rexglue-sdk \
+      -DREXGLUE_USE_VULKAN=ON
+
+    cmake --build out/build/mac-amd64-release
+
+For additional macOS build instructions, including the appropriate native build for your architecture, see packaging/macos/BUILDING.txt.
+
+Verify that the shader packs exist:
+    ls out/build/mac-amd64-release/shaders/spirv*.pack
+
+4. Configure and build iOS
+    cmake --preset ios-arm64-release \
+      -DREXSDK_DIR=$HOME/rexglue-sdk
+
+    cmake --build out/build/ios-arm64-release
+
+CMake automatically searches for the host ReXGlue executable and shader packs. If necessary, specify their locations manually using the options below. If code generation is skipped, generated/ must be current.
+
+5. Package the IPA
+    cmake --build out/build/ios-arm64-release --target sst_package_ios
+
+Output directory:
+    out/build/ios-arm64-release/package/
+        sst_rematch_ios.ipa
+        README.txt
+
+
+OPTIONAL CMAKE SETTINGS
+
+Append these options to your CMake configure command as needed:
+
+  -DSST_SPIRV_PACK_DIR=<folder>
+      Override the shader pack directory.
+
+  -DREXGLUE_HOST_REXGLUE=<file>
+      Specify the host code generation executable.
+
+  -DSST_IOS_SDK=<folder>
+      Override the iOS SDK location (Linux/WSL).
+
+  -DSST_LLVM_SUFFIX=-20
+      Select a specific LLVM version (Linux/WSL).
+
+  -DSST_MSL_PACK=OFF
+      Disable build-time conversion of shaders to Metal source.
+
+
+INSTALLING ON iOS
+The packaged IPA must be signed through your preferred sideloading tool before it can run on a device.
+
+Using xtool:
+Connect your iPhone or iPad over USB and trust the computer.
+    xtool auth
+    xtool install /path/to/sst_rematch_ios.ipa
+
+WSL users must attach their device using usbipd. Refer to xtool's WSL guide for instructions.
+
+Using other sideloading tools:
+Open sst_rematch_ios.ipa using AltStore, SideStore, or Sideloadly.
+
+Free Apple IDs are generally limited to three active sideloaded apps and require re-signing every seven days.
+
+
+MISSING SHADERS
+If graphics are missing during gameplay, additional shader variants may need to be added to the shader packs.
+1. Open the Files app on your iOS device.
+2. Navigate to On My iPhone > SST Rematch > cache > containers.
+3. Copy the .bin files into the Vulkan build's shader harvest directory.
+   For example, on an Intel macOS build:
+       out/build/mac-amd64-release/cache/containers/
+4. Rebuild the Vulkan version to regenerate the shader packs.
+5. Update the iOS build with the regenerated packs, rebuild, and
+   repackage the IPA.
+
+
+TROUBLESHOOTING AND BUG REPORTS
+The first build may take a considerable amount of time due to the size of the recompiled game code.
+
+Linux/WSL linker errors:
+Ensure you are using a recent LLVM version and that the iOS SDK includes the required Clang runtime. If linking continues to fail, provide build.log or use the macOS build method.
+
+Missing libraries:
+Check the packaging output for warnings about libraries unavailable on the device.
+
+Device crashes or graphical issues:
+Please provide the following files, if available:
+    Documents/logs/sst_rematch_*.log
+    Documents/sst_crash.txt
+
+Important log messages include:
+    [sst-gpu] Metal: <GPU name>
+    Metal presenter: first frame presented
+    Guest memory arena mapped
+    shader pack: ... precompiled shader variants (SPIR-V)
+    mach_make_memory_entry_64 ... failed
+
+If the app crashes immediately, retrieve its crash report from:
+    Settings > Privacy & Security > Analytics & Improvements > Analytics Data > sst_rematch-*.ips

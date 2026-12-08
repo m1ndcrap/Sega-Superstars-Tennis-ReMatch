@@ -1,9 +1,9 @@
-// sst_rematch
+
 
 #include "gpu/d3d12_setup.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -19,14 +19,12 @@
 #include <cwchar>
 #include <string>
 
-#include <fmt/format.h>
+#include <format>
 
-REXCVAR_DEFINE_BOOL(sst_prefer_dedicated_gpu, true, "SST",
-                    "On PCs with integrated and dedicated graphics, use the high-performance GPU "
-                    "(unless --d3d12_adapter picks one)");
+SST_CVAR(bool, prefer_dedicated_gpu, true, "On PCs with integrated and dedicated graphics, use the high-performance GPU "
+                    "(unless --gpu.d3d12.adapter picks one)");
 
-REXCVAR_DEFINE_BOOL(sst_d3d12_dred, true, "SST",
-                    "Record where the GPU is in each command list (DRED), so a 'graphics device lost' crash logs what it "
+SST_CVAR(bool, d3d12_dred, true, "Record where the GPU is in each command list (DRED), so a 'graphics device lost' crash logs what it "
                     "was drawing and which memory it faulted on");
 
 namespace sst::gpu
@@ -46,15 +44,12 @@ namespace sst::gpu
       return s;
     }
 
-    void PickHighPerformanceAdapter()
+    int32_t PickHighPerformanceAdapter()
     {
-      if (!REXCVAR_GET(sst_prefer_dedicated_gpu) || rex::cvar::Query<int32_t>("d3d12_adapter") != -1)
-        return;
-
       ComPtr<IDXGIFactory6> factory;
 
       if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
-        return; // older Windows: keep the SDK's choice
+        return -1; // older Windows: keep the SDK's choice
 
       ComPtr<IDXGIAdapter1> preferred;
       DXGI_ADAPTER_DESC1 want{};
@@ -68,7 +63,7 @@ namespace sst::gpu
       }
 
       if (!preferred)
-        return;
+        return -1;
 
       // The SDK counts adapters in EnumAdapters1 order: find the same one there (by LUID)
       uint32_t hardware = 0;
@@ -89,12 +84,10 @@ namespace sst::gpu
       }
 
       if (hardware < 2 || index < 0)
-        return; // one GPU: nothing to choose
+        return -1; // one GPU: nothing to choose
 
-      REXLOG_INFO("[sst-gpu] {} GPUs: using the high-performance one, {} (adapter {}; --d3d12_adapter=N picks another)", hardware, Narrow(want.Description), index);
-
-      if (index != 0)
-        rex::cvar::SetFlagByName("d3d12_adapter", std::to_string(index));
+      REXLOG_INFO("[sst-gpu] {} GPUs: using the high-performance one, {} (adapter {}; --gpu.d3d12.adapter=N picks another)", hardware, Narrow(want.Description), index);
+      return index;
     }
   }
 
@@ -106,7 +99,7 @@ namespace sst::gpu
 
     void EnableDred()
     {
-      if (!REXCVAR_GET(sst_d3d12_dred))
+      if (!sst::cvars::d3d12_dred.Get())
         return;
 
       ComPtr<ID3D12DeviceRemovedExtendedDataSettings> settings;
@@ -141,10 +134,14 @@ namespace sst::gpu
     }
   }
 
-  void ConfigureDevice()
+  void ConfigureDevice() { EnableDred(); }
+
+  int32_t ChooseAdapter(int32_t configured)
   {
-    PickHighPerformanceAdapter();
-    EnableDred();
+    if (configured != -1 || !sst::cvars::prefer_dedicated_gpu.Get())
+      return configured;
+
+    return PickHighPerformanceAdapter();
   }
 
   void SetDiagnosticsDevice(ID3D12Device *device, DrawLabelFn label)
@@ -155,7 +152,7 @@ namespace sst::gpu
     if (!device)
       return;
 
-    // Driver version of the adapter in use (bugs differ between Intel driver releases; laptops often run an OEM driver)
+    // Driver version of the adapter in use (Intel driver releases differ; laptops often run an OEM driver)
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter1> adapter;
 
@@ -168,10 +165,10 @@ namespace sst::gpu
       char name[128] = {};
       WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
       REXLOG_INFO("[sst-gpu] adapter {}: driver {}, {} MB dedicated video memory, {} MB shared system memory", name,
-                  have_version ? fmt::format("{}.{}.{}.{}", HIWORD(umd.HighPart), LOWORD(umd.HighPart), HIWORD(umd.LowPart), LOWORD(umd.LowPart)) : std::string("version unknown"),
+                  have_version ? std::format("{}.{}.{}.{}", HIWORD(umd.HighPart), LOWORD(umd.HighPart), HIWORD(umd.LowPart), LOWORD(umd.LowPart)) : std::string("version unknown"),
                   desc.DedicatedVideoMemory >> 20, desc.SharedSystemMemory >> 20);
 
-      // Intel drivers before the 31.0.101 series (e.g. OEM laptop drivers 30.0.100.x) drop UI draws at random: menus and the HUD blink out
+      // Intel drivers before 31.0.101 (e.g. OEM 30.0.100.x) drop UI draws at random
       if (have_version && desc.VendorId == 0x8086 && HIWORD(umd.HighPart) < 31)
         REXLOG_WARN("[sst-gpu] this Intel graphics driver is old and known to make the UI flicker in this game: install Intel's current "
                     "driver (\"Intel 7th-10th Gen Processor Graphics - Windows\" or newer, from intel.com)");
@@ -188,11 +185,7 @@ namespace sst::gpu
     if (reason == S_OK || g_dumped.exchange(true))
       return reason != S_OK;
 
-    REXLOG_ERROR("[sst-gpu] GRAPHICS DEVICE REMOVED: reason {:08X}{}", uint32_t(reason), reason == DXGI_ERROR_DEVICE_HUNG ? " (GPU hung: work took too long, TDR)" : reason == DXGI_ERROR_DEVICE_RESET        ? " (device reset)"
-                                                                                                                                                                 : reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? " (driver internal error)"
-                                                                                                                                                                 : reason == DXGI_ERROR_INVALID_CALL          ? " (invalid call)"
-                                                                                                                                                                 : reason == DXGI_ERROR_DEVICE_REMOVED        ? " (device removed)"
-                                                                                                                                                                                                              : "");
+    REXLOG_ERROR("[sst-gpu] GRAPHICS DEVICE REMOVED: reason {:08X}{}", uint32_t(reason), reason == DXGI_ERROR_DEVICE_HUNG ? " (GPU hung: work took too long, TDR)" : reason == DXGI_ERROR_DEVICE_RESET        ? " (device reset)" : reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? " (driver internal error)" : reason == DXGI_ERROR_INVALID_CALL          ? " (invalid call)" : reason == DXGI_ERROR_DEVICE_REMOVED        ? " (device removed)" : "");
     ComPtr<ID3D12DeviceRemovedExtendedData> dred;
 
     if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&dred))))
@@ -234,12 +227,11 @@ namespace sst::gpu
 
           if (IsDraw(op))
           {
-            what = g_label && frame ? g_label(frame, draw) : fmt::format("draw {}", draw);
+            what = g_label && frame ? g_label(frame, draw) : std::format("draw {}", draw);
             ++draw;
           }
 
-          REXLOG_ERROR("[sst-gpu]     {} #{} {}{}{}", i < done ? "done   " : i == done ? "FAILED?"
-                                                                                       : "pending",
+          REXLOG_ERROR("[sst-gpu]     {} #{} {}{}{}", i < done ? "done   " : i == done ? "FAILED?" : "pending",
                        i, OpName(op), what.empty() ? "" : ": ", what);
         }
       }

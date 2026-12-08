@@ -1,4 +1,4 @@
-// sst_rematch - see sst_translate.h.
+// see sst_translate.h.
 
 #include "sst_prefix.h"
 
@@ -86,7 +86,7 @@ namespace sst::xenos
 
   std::string SpecConstantsDefinition(uint32_t spec)
   {
-    return fmt::format("\nuint g_SpecConstants() {{ return {}u; }}\n", spec);
+    return std::format("\nuint g_SpecConstants() {{ return {}u; }}\n", spec);
   }
 
 }

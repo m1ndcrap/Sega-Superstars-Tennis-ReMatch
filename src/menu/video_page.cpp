@@ -1,36 +1,40 @@
-// The port's list page: Settings > VIDEO, CONTROLS > KEY BINDINGS (the same page script with another list) and the in-match pause menu's VIDEO page. The page scripts (tools/gen_graphics_script.py, pause_patch.cpp) draw a few visible rows and ask natives for everything else: the texts of
-// each row, what an input event did (moved, changed a value, left, which sound), the title.
+// Port settings pages: VIDEO, KEY BINDINGS and pause VIDEO. Scripts (tools/gen_graphics_script.py, pause_patch.cpp) use natives for text and events.
 
 #include "input/controls.h"
+#include "input/touch_controls.h"
+#include "menu/extras_settings.h"
 #include "menu/language.h"
 #include "menu/menu_internal.h"
 #include "menu/pause_patch.h"
 #include "menu/restart.h"
+#include "menu/settings_row.h"
 #include "menu/video_settings.h"
 
-#include <rex/logging.h>
-#include <rex/ppc/func.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <string>
 #include <utility>
 
-#include <fmt/format.h>
+#include <format>
 
-// The game's settings natives (group 9; r3 result {value, type}, r5 values) the GENERAL list uses, as the game's options_general script does
-extern "C" void sub_822809B0(PPCContext &__restrict, uint8_t *); // 9:209 difficulty -> 0-2
-extern "C" void sub_822809F8(PPCContext &__restrict, uint8_t *); // 9:210 (difficulty)
+// GENERAL settings natives (group 9; r3 result {value, type}, r5 values).
+extern "C" void sub_822809B0(PPCContext &__restrict, uint8_t *); // 9:209 get difficulty (0-2)
+extern "C" void sub_822809F8(PPCContext &__restrict, uint8_t *); // 9:210 set difficulty
 extern "C" void sub_8227EC08(PPCContext &__restrict, uint8_t *); // 9:117 superstar mode on
 extern "C" void sub_8227EC58(PPCContext &__restrict, uint8_t *); // 9:118 superstar mode full
-extern "C" void sub_8227EA88(PPCContext &__restrict, uint8_t *); // 9:115 (superstar mode 0 off, 1 quick, 2 full)
-extern "C" void sub_8227DAF8(PPCContext &__restrict, uint8_t *); // 9:81 fix camera (0 on, 1 off)
-extern "C" void sub_8227DB28(PPCContext &__restrict, uint8_t *); // 9:82 (fix camera)
-extern "C" void sub_8227D8D0(PPCContext &__restrict, uint8_t *); // 9:74 speed units (0 KPH, 1 MPH)
-extern "C" void sub_8227D880(PPCContext &__restrict, uint8_t *); // 9:72 (speed units)
+extern "C" void sub_8227EA88(PPCContext &__restrict, uint8_t *); // 9:115 set superstar mode (0 off, 1 quick, 2 full)
+extern "C" void sub_8227DAF8(PPCContext &__restrict, uint8_t *); // 9:81 get fix camera (0 on, 1 off)
+extern "C" void sub_8227DB28(PPCContext &__restrict, uint8_t *); // 9:82 set fix camera
+extern "C" void sub_8227D8D0(PPCContext &__restrict, uint8_t *); // 9:74 get speed units (0 KPH, 1 MPH)
+extern "C" void sub_8227D880(PPCContext &__restrict, uint8_t *); // 9:72 set speed units
 
 namespace sst::menu::page
 {
@@ -38,16 +42,19 @@ namespace sst::menu::page
   {
     using namespace video;
 
-    constexpr uint32_t kTextVideoGame = 0x5458AA85; // the game's own "VIDEO" (page title)
+    constexpr uint32_t kTextVideoGame = 0x5458AA85; // Game text ID for "VIDEO"
 
-    // The Settings list's items (cursor + 1 the page leaves behind)
+    // Settings item indices (cursor + 1)
     constexpr int kControlsItem = 3, kVideoItem = 5;
 
-    constexpr int kVisible = 4;                 // Settings > VIDEO: GENERAL's four rows
-    constexpr int kPauseVisible = pause::kRows; // in-match pause menu: seven
-    static_assert(pause::kScrollCount == kPauseRowCount && pause::kScrollVisible == kPauseVisible, "the pause page's scroll bar is built for its list");
+    constexpr int kVisible = 4;                  // GENERAL layout: four rows
+    constexpr int kPauseVisible = pause::kLines; // Pause rows: seven (five on phones)
 
-    // The page script's list events (kEvent) and the pause menu's input event hashes (kPauseEvent)
+    // Phones: CONFIRM replaces pause VIDEO's Back / Confirm buttons; A saves and exits.
+    constexpr bool kPauseConfirm = kPhone;
+    static_assert(pause::kScrollCount == kPauseRowCount + (kPauseConfirm ? 1 : 0) && pause::kScrollVisible == kPauseVisible, "the pause page's scroll bar is built for its list");
+
+    // Page events (kEvent) and pause event hashes (kPauseEvent)
     enum Event : int
     {
       kLeft = 0,
@@ -60,7 +67,7 @@ namespace sst::menu::page
 
     constexpr std::pair<uint32_t, int> kPauseEvents[] = {{0xF5BF6BF3, kLeft}, {0x5856F909, kRight}, {0xB0A4EB7F, kUp}, {0xA3AD84E1, kDown}, {0x2FAB294A, kSelect}, {0xA979AAA1, kBack}};
 
-    // The value text each visible line is drawn in (UpdateDims): Settings > VIDEO, GENERAL's value objects, the pause menu, the spare value text at the line's place on screen
+    // Visible value text objects for UpdateDims (GENERAL and pause layouts)
     controls::Dim g_dim_main[kVisible] = {{0x84383A9D}, {0x2A0D35CF}, {0x50DB65BA}, {0x9BCCFC3F}};
     std::array<controls::Dim, pause::kRows> g_dim_pause = []
     {
@@ -72,7 +79,7 @@ namespace sst::menu::page
       return dims;
     }();
 
-    // What the page script plays after an event
+    // Page event sounds
     enum Sound : int
     {
       kNoSound = 0,
@@ -81,17 +88,19 @@ namespace sst::menu::page
       kBackSound = 3
     };
 
-    // The page's list and what the last event did (kResult reads it back)
+    // List state and last event result (kResult)
     struct List
     {
       int visible = kVisible; // rows on screen
-      bool pause = false;     // the in-match page: no rows that need a restart
-      bool keys = false;      // CONTROLS > KEY BINDINGS instead of VIDEO
-      bool general = false;   // Settings > GENERAL: the game's four settings and LANGUAGE
+      bool pause = false;     // Pause page excludes restart-only settings
+      bool keys = false;      // CONTROLS > KEY BINDINGS
+      bool general = false;   // GENERAL: game settings and LANGUAGE
+      bool touch = false;     // Phone TOUCH CONTROLS (Settings > CONTROLLER or pause CONTROLS)
+      bool extras = false;    // EXTRAS (replaces SAVE / LOAD on phones)
       int cursor = 0, top = 0;
 
       // The last event's result
-      int old_visible = 0, new_visible = 0; // cursor's line on screen before / after
+      int old_visible = 0, new_visible = 0; // Previous / current visible cursor row
       bool redraw = false, leave = false;
       int sound = kNoSound;
       bool dialog = false; // show the restart dialog
@@ -99,7 +108,12 @@ namespace sst::menu::page
       int Count() const;
 
       // List position -> settings Row
-      int Row(int i) const { return !keys && pause ? kPauseRows[std::clamp(i, 0, kPauseRowCount - 1)] : i; }
+      // -1: phone pause CONFIRM row
+      int Row(int i) const
+      {
+        return keys || general || touch || extras ? i : pause ? (kPauseConfirm && i >= kPauseRowCount ? -1 : kPauseRows[std::clamp(i, 0, kPauseRowCount - 1)])
+                                                              : kMainRows[std::clamp(i, 0, kMainRowCount - 1)];
+      }
 
       void NothingHappened()
       {
@@ -109,8 +123,7 @@ namespace sst::menu::page
       }
     };
 
-    // Settings > GENERAL (the game's options_general script is replaced by this page): DIFFICULTY, SUPERSTAR MODE, FIX CAMERA and SPEED (the game's settings, changed live through its natives as its script does; Back puts them back) and LANGUAGE (the port's, menu/language.h: saved on Select, a
-    // restart when the language changes). Labels and the game rows' values are the game's own text ids (so they follow the language); LANGUAGE's are the port's.
+    // GENERAL replaces options_general: game settings apply live, Back restores; LANGUAGE saves on Select and may require restart. Uses game text IDs except LANGUAGE.
     namespace general
     {
       enum Row : int
@@ -130,12 +143,12 @@ namespace sst::menu::page
       constexpr uint32_t kValues[kSpeed + 1][3] = {
           {0x7F0D720B, 0x2C5C0EEF, 0x62F200D4}, // EASY, NORMAL, HARD
           {0x1D2E9662, 0x6DD0FF6D, 0xF1674504}, // OFF, QUICK, FULL
-          {0x30A031AF, 0xD667AC41, 0},          // 0 ON, 1 OFF (the game's fix camera value)
+          {0x30A031AF, 0xD667AC41, 0},          // FIX CAMERA: 0 ON, 1 OFF
           {0xE253D66D, 0xF491294E, 0},          // 0 KPH, 1 MPH
       };
 
-      constexpr int kSettingsItem = 1; // GENERAL is the Settings list's first item (cursor + 1)
-      constexpr int kRows = 5;         // on screen when the scene has the fifth row (GeneralRowOk)
+      constexpr int kSettingsItem = 1; // GENERAL item (cursor + 1)
+      constexpr int kRows = 5;         // Five rows if GeneralRowOk()
 
       struct State
       {
@@ -144,12 +157,12 @@ namespace sst::menu::page
       };
 
       State g_state;
-      bool g_next = false;         // the next page start is GENERAL
-      PPCContext *g_ctx = nullptr; // the native call being handled (for the game's natives)
+      bool g_next = false;         // Open GENERAL next
+      PPCContext *g_ctx = nullptr; // Current native call context
       uint8_t *g_base = nullptr;
       uint32_t g_scratch = 0;
 
-      // Calls one of the game's natives with integer arguments -> its result value (0 if it can't be called)
+      // Call a game native with integer arguments; return its value (0 on failure).
       int GameNative(void (*native)(PPCContext &__restrict, uint8_t *), std::initializer_list<int> args)
       {
         if (!g_ctx || !g_base)
@@ -189,7 +202,7 @@ namespace sst::menu::page
         s.v[kLanguage] = sst::lang::Choice();
       }
 
-      // A game setting to the game (LANGUAGE is only saved on Select)
+      // Apply game settings; LANGUAGE saves on Select.
       void Write(int row, int value)
       {
         switch (row)
@@ -217,7 +230,7 @@ namespace sst::menu::page
 
       std::string Describe(const State &s)
       {
-        return fmt::format("difficulty {}, superstar mode {}, fix camera {}, speed {}, language {}", s.v[kDifficulty], s.v[kSuperstar], s.v[kFixCamera] ? "off" : "on", s.v[kSpeed] ? "MPH" : "KPH", sst::lang::ChoiceLabel(s.v[kLanguage]));
+        return std::format("difficulty {}, superstar mode {}, fix camera {}, speed {}, language {}", s.v[kDifficulty], s.v[kSuperstar], s.v[kFixCamera] ? "off" : "on", s.v[kSpeed] ? "MPH" : "KPH", sst::lang::ChoiceLabel(s.v[kLanguage]));
       }
 
       uint32_t Label(uint8_t *base, int row)
@@ -232,28 +245,225 @@ namespace sst::menu::page
       }
     }
 
-    // What the "more rows" markers show (-1: not set on this page yet)
+    // EXTRAS: live ring monitor toggles (reactive on, Wii/PS2 off by default). Select saves (extras_settings.cpp), Back restores. Desktop row above SAVE / LOAD; phones replace it.
+    namespace extra_list
+    {
+      enum Row : int
+      {
+        kReactive = 0,
+        kPs2Monitors,
+        kCount
+      };
+
+      constexpr int kSettingsItem = 6;                        // Phone SAVE / LOAD item; desktop uses settings_row::kExtrasReturn
+      constexpr uint32_t kOn = 0x30A031AF, kOff = 0xD667AC41; // Game ON / OFF text IDs (FIX CAMERA)
+      constexpr const char *kLabels[kCount] = {"REACTIVE RING MONITORS", "WII/PS2 RING MONITORS"};
+
+      // Hide GENERAL's rows 3-4 label and value groups for EXTRAS.
+      constexpr uint32_t kHidden[] = {0xDBC25D8D, 0x171A6630, 0xA696DBE4, 0x74D374C2};
+
+      bool g_next = false;
+      bool g_hidden = false; // Hidden rows restored on exit or next page
+      int v[kCount] = {}, snapshot[kCount] = {};
+
+      void Read()
+      {
+        v[kReactive] = sst::menu::extras::Reactive() ? 1 : 0;
+        v[kPs2Monitors] = sst::menu::extras::Ps2Monitors() ? 1 : 0;
+      }
+
+      void Write()
+      {
+        sst::menu::extras::SetReactive(v[kReactive] != 0);
+        sst::menu::extras::SetPs2Monitors(v[kPs2Monitors] != 0);
+      }
+
+      std::string Describe() { return std::format("reactive ring monitors {}, wii/ps2 ring monitors {}", v[kReactive] ? "on" : "off", v[kPs2Monitors] ? "on" : "off"); }
+
+      uint32_t Label(uint8_t *base, int row) { return row >= 0 && row < kCount ? TextId(base, kLabels[row]) : TextId(base, " "); }
+
+      uint32_t Value(uint8_t *base, int row) { return row >= 0 && row < kCount ? (v[row] ? kOn : kOff) : TextId(base, " "); }
+    }
+
+    // Scroll marker state (-1: unset)
     struct Markers
     {
-      int up = -1, down = -1;   // Settings page: arrows above / below the four rows
-      int shown = -1, pos = -1; // pause page: scroll bar shown, thumb position
+      int up = -1, down = -1;   // Settings scroll arrows
+      int shown = -1, pos = -1; // Pause scrollbar visibility and thumb position
     };
+
+    // TOUCH CONTROLS descriptions and layout actions
+    struct TouchRow
+    {
+      const char *label, *value;
+    };
+
+    constexpr TouchRow kTouchRows[] = {
+        {"GREEN BUTTON", "TOPSPIN SHOT"},
+        {"RED BUTTON", "SLICE SHOT"},
+        {"STAR BUTTON", "SUPERSTAR"},
+        {"FIGURE BUTTON", "MOVE PARTNER"},
+        {"CAMERA BUTTON", "CHANGE VIEW"},
+        {"PAUSE BUTTON", "PAUSE GAME"},
+        {"LEFT THUMB", "MOVE PLAYER"},
+        {"MODIFY TOUCH LAYOUT", ""},
+        {"RESET TOUCH LAYOUT", ""},
+    };
+    constexpr int kTouchRowCount = int(std::size(kTouchRows)), kTouchModify = 7, kTouchReset = 8;
+    bool g_touch_next = false; // Open TOUCH CONTROLS next (under MenuMutex)
 
     int List::Count() const
     {
-      return keys ? sst::input::KeyBindingCount() : general ? general::kCount
-                                                : pause     ? kPauseRowCount
-                                                            : kRows;
+      return touch ? kTouchRowCount : keys  ? sst::input::KeyBindingCount()
+                                  : general ? general::kCount
+                                  : extras  ? extra_list::kCount
+                                  : pause   ? kPauseRowCount + (kPauseConfirm ? 1 : 0)
+                                            : kMainRowCount;
     }
 
     // Under MenuMutex
     List g_list;
     Markers g_markers;
-    Settings g_snapshot; // the settings when the page opened (Back restores them)
+    Settings g_snapshot; // Opening settings snapshot (restored on Back)
     std::vector<Anim> g_anims;
-    bool g_keys_next = false;   // the next page start is KEY BINDINGS
-    uint32_t g_keys_y_seen = 0; // sst::input::YPresses() handled on the KEY BINDINGS page
+    bool g_keys_next = false;   // Open KEY BINDINGS next
+    uint32_t g_keys_y_seen = 0; // Last handled YPresses() count
     std::atomic<bool> g_scroll_bar{false};
+
+    // Phone touch jobs from touch_menus: move cursor and apply action or scroll. Updated via kEvent / kPauseEvent.
+    struct TouchJob
+    {
+      bool active = false;
+      int line = 0, action = -1, steps = 0;
+      int scroll = 0;  // Swipe rows (negative = up), one per frame, no wrap
+      int top_to = -1; // Scrollbar target top row; keep cursor's visible line
+    } g_touch;
+
+    int g_scroll_now = -1; // Scroll target passed via kUp to HandleEvent
+
+    std::atomic<int64_t> g_event_ms{0}; // Last page event timestamp
+    std::atomic<bool> g_event_pause{false};
+
+    int64_t NowMs()
+    {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // 16:9 row geometry: pause groups x -0.182, spacing 0.051, value x 0.680; GENERAL spacing 0.087, value x 0.678, arrows x 0.566 / 0.784.
+    struct Lines
+    {
+      float first, step, half, x0, x1, value_x0, value_mid;
+    };
+
+    constexpr Lines kPauseLines{0.343f, 0.0512f, 0.025f, 0.22f, 0.78f, 0.59f, 0.680f};
+    constexpr Lines kPageLines{0.334f, 0.087f, 0.040f, -0.10f, 0.90f, 0.53f, 0.678f};
+
+    // Touch scrollbar (TouchScrollTo): pause scene bar (pause_patch.cpp, x 0.746-0.757), VIDEO overlay at right edge. Updated under MenuMutex.
+    std::atomic<int64_t> g_bar_ms{0};
+
+    void ScrollBarFrame()
+    {
+      const List &l = g_list;
+
+      if (l.keys || l.touch || l.leave || l.Count() <= l.visible || sst::input::touch::LayoutEditing() || !sst::input::touch::Supported())
+        return;
+
+      const Lines &g = l.pause ? kPauseLines : kPageLines;
+      float x, y0 = g.first - g.half, y1 = g.first + g.step * float(l.visible - 1) + g.half;
+      const float size = float(l.visible) / float(l.Count()), top = float(l.top) / float(l.Count());
+
+      if (l.pause)
+      {
+        const PauseZoomInfo z = PauseZoom();
+        x = z.px + (0.7515f - z.px) * z.zoom;
+        y0 = z.py + (y0 - z.py) * z.zoom;
+        y1 = z.py + (y1 - z.py) * z.zoom;
+      }
+      else
+      {
+        const float aspect = PhoneScreenAspect();
+        const float width = aspect > 16.0f / 9.0f ? aspect / (16.0f / 9.0f) : 1.0f; // Screen width in 16:9 layout units
+        x = 0.5f + 0.5f * width - 0.035f;
+      }
+
+      sst::input::touch::MenuScrollBarFrame(x, y0, y1, top, size, !l.pause);
+      g_bar_ms.store(NowMs(), std::memory_order_relaxed);
+    }
+
+    // Touch event for this frame (-1: none), under MenuMutex
+    int g_jump_from = -1; // Previous visible cursor row before a tap jump
+
+    int TouchEvent()
+    {
+      TouchJob &t = g_touch;
+      List &l = g_list;
+
+      // Scrollbar drag uses one kUp event in HandleEvent.
+      if (t.top_to >= 0)
+      {
+        g_scroll_now = t.top_to;
+        t = {};
+        return kUp;
+      }
+
+      if (!t.active)
+        return -1;
+
+      if (t.scroll)
+      {
+        const bool down = t.scroll > 0;
+        t.scroll += down ? -1 : 1;
+
+        if (!t.scroll)
+          t = {};
+
+        if (down ? l.cursor >= l.Count() - 1 : l.cursor <= 0)
+          return t = {}, -1; // No swipe wrapping
+
+        return down ? kDown : kUp;
+      }
+
+      if (++t.steps > 24)
+      {
+        t = {};
+        return -1;
+      }
+
+      const int cur = l.cursor - l.top;
+
+      // Jump directly for value / CONFIRM taps; otherwise jump beside target and move once to update the highlight.
+      if (t.line != cur && t.line >= 0 && t.line < l.visible && l.top + t.line < l.Count())
+      {
+        g_jump_from = cur;
+
+        if (t.action >= 0)
+        {
+          l.cursor = l.top + t.line;
+          const int action = t.action;
+          t = {};
+          return action;
+        }
+
+        const bool from_above = t.line > 0;
+        l.cursor = l.top + t.line + (from_above ? -1 : 1);
+
+        if (l.cursor >= l.Count())
+        {
+          l.cursor = l.top + t.line;
+          g_jump_from = -1;
+          return -1;
+        }
+
+        return from_above ? kDown : kUp;
+      }
+
+      if (t.line != cur)
+        return t.line > cur ? kDown : kUp;
+
+      const int action = t.action;
+      t = {};
+      return action;
+    }
 
     // Markers
     void UpdateMarkers()
@@ -261,9 +471,32 @@ namespace sst::menu::page
       const List &l = g_list;
       Markers &m = g_markers;
 
+      // TOUCH CONTROLS overlay needs no scrolling.
+      if (l.touch)
+      {
+        if (l.pause && m.shown == 1)
+        {
+          g_anims.push_back({pause::kScrollGroup, kAnimHide});
+          g_anims.push_back({pause::kScrollGroup, pause::kScrollHide});
+          m.shown = 0;
+          g_scroll_bar = false;
+        }
+        else if (!l.pause && (m.up != 0 || m.down != 0))
+        {
+          g_anims.push_back({kCaretUp, kCaretHide});
+          g_anims.push_back({kCaretDown, kCaretHide});
+          m.up = m.down = 0;
+        }
+
+        return;
+      }
+
       if (l.pause)
       {
-        const int pos = std::clamp(l.top, 0, pause::kScrollCount - pause::kScrollVisible);
+        // Map other lists onto the VIDEO scrollbar's steps.
+        constexpr int kSteps = pause::kScrollCount - pause::kScrollVisible;
+        const int span = std::max(1, l.Count() - l.visible);
+        const int pos = std::clamp(l.Count() == pause::kScrollCount ? l.top : (l.top * kSteps + span / 2) / span, 0, kSteps);
 
         if (m.shown != 1)
         {
@@ -314,9 +547,18 @@ namespace sst::menu::page
       g_markers = {};
     }
 
-    // The restart dialog was confirmed: start the new copy, then close this one (forced after a few seconds if the normal shutdown stalls)
+    // Restart confirmed: launch new process, then quit (force exit if stalled).
     void Restart()
     {
+      // iOS closes instead; settings apply on reopening.
+      if (RestartCloses())
+      {
+        REXLOG_INFO("[sst-menu] closing to apply the new settings (reopen the app)");
+        RequestQuit();
+        ExitSoon(3000);
+        return;
+      }
+
       REXLOG_INFO("[sst-menu] restarting to apply the new settings");
 
       if (!RestartGame())
@@ -329,7 +571,7 @@ namespace sst::menu::page
       ExitSoon(3000);
     }
 
-    // KEY BINDINGS: select waits for a key (or toggles / resets a row), back leaves; nothing while a key is being taken
+    // KEY BINDINGS: Select captures a key or toggles a row; Back exits. Ignore input during capture.
     void KeyBindingsEvent(int event)
     {
       List &l = g_list;
@@ -358,7 +600,8 @@ namespace sst::menu::page
       List &l = g_list;
       const int n = l.Count();
       l.cursor = (l.cursor + (event == kDown ? 1 : n - 1)) % n;
-      const int top = std::clamp(l.top, std::max(0, l.cursor - l.visible + 1), std::min(l.cursor, n - l.visible));
+      const int lo = std::max(0, l.cursor - l.visible + 1);
+      const int top = std::clamp(l.top, lo, std::max(lo, std::min(l.cursor, n - l.visible))); // Handle short lists (EXTRAS)
 
       if (top != l.top)
       {
@@ -380,6 +623,9 @@ namespace sst::menu::page
 
       case kRight:
       {
+        if (l.Row(l.cursor) < 0)
+          break; // CONFIRM has no value
+
         const Settings before = current;
         Change(current, l.Row(l.cursor), event == kRight ? 1 : -1);
 
@@ -390,6 +636,7 @@ namespace sst::menu::page
           l.sound = kMoveSound;
           REXLOG_INFO("[sst-menu] {}", Describe(current));
         }
+
         break;
       }
 
@@ -441,7 +688,7 @@ namespace sst::menu::page
       case kRight:
       {
         const int row = l.cursor, n = kStates[row];
-        s.v[row] = (s.v[row] + (event == kRight ? 1 : n - 1)) % n; // (wraps, as the game's page)
+        s.v[row] = (s.v[row] + (event == kRight ? 1 : n - 1)) % n; // Wrap values
         Write(row, s.v[row]);
         l.redraw = true;
         l.sound = kMoveSound;
@@ -464,7 +711,7 @@ namespace sst::menu::page
         {
           sst::lang::SaveChoice(choice);
 
-          // A restart when the language this boot would pick changes
+          // Restart if the selected language changes.
           if (sst::lang::ChoiceLanguage(choice) != sst::lang::Current())
           {
             REXLOG_INFO("[sst-menu] GENERAL saved: {} (restart for the language)", Describe(s));
@@ -494,22 +741,104 @@ namespace sst::menu::page
       }
     }
 
+    void ExtrasEvent(int event)
+    {
+      using namespace extra_list;
+      List &l = g_list;
+
+      switch (event)
+      {
+      case kLeft:
+
+      case kRight:
+        v[l.cursor] = v[l.cursor] ? 0 : 1;
+        Write();
+        l.redraw = true;
+        l.sound = kMoveSound;
+        REXLOG_INFO("[sst-menu] EXTRAS: {}", Describe());
+        break;
+
+      case kUp:
+
+      case kDown:
+        MoveCursor(event);
+        break;
+
+      case kSelect:
+        sst::menu::extras::Save();
+        REXLOG_INFO("[sst-menu] EXTRAS saved: {}", Describe());
+        l.sound = kSelectSound;
+        l.leave = true;
+        break;
+
+      case kBack:
+        std::copy(std::begin(snapshot), std::end(snapshot), std::begin(v));
+        Write();
+        REXLOG_INFO("[sst-menu] EXTRAS cancelled: {}", Describe());
+        l.leave = true;
+        l.sound = kBackSound;
+        break;
+      }
+    }
+
     void HandleEvent(int event)
     {
       List &l = g_list;
       l.NothingHappened();
 
-      if (l.keys && sst::input::KeyCaptureActive())
-        return; // nothing while a key is being taken
+      // Jump to scrollbar target, keeping the cursor's visible row.
+      if (const int top = std::exchange(g_scroll_now, -1); top >= 0 && event == kUp)
+      {
+        const int line = l.cursor - l.top;
+        l.top = std::clamp(top, 0, std::max(0, l.Count() - l.visible));
+        l.cursor = std::clamp(l.top + line, 0, l.Count() - 1);
+        l.redraw = true;
+        l.new_visible = l.cursor - l.top;
+        return;
+      }
 
-      if (l.keys && event != kUp && event != kDown)
+      if (l.keys && sst::input::KeyCaptureActive())
+        return; // Ignore input during key capture
+
+      if (l.touch)
+      {
+        // Move cursor; MODIFY opens editor, RESET restores layout, Back exits.
+        if (event == kUp || event == kDown)
+          MoveCursor(event);
+        else if (event == kSelect && (l.cursor == kTouchModify || l.cursor == kTouchReset))
+        {
+          l.sound = kSelectSound;
+
+          if (l.cursor == kTouchModify)
+            sst::input::touch::BeginLayoutEdit();
+          else
+            sst::input::touch::ResetLayout();
+        }
+        else if (event == kBack)
+        {
+          l.leave = true;
+          l.sound = kBackSound;
+        }
+      }
+      else if (l.keys && event != kUp && event != kDown)
         KeyBindingsEvent(event);
       else if (l.general)
         GeneralEvent(event);
+      else if (l.extras)
+        ExtrasEvent(event);
       else
         SettingsEvent(event);
 
       l.new_visible = l.cursor - l.top;
+    }
+
+    // Toggle unused GENERAL row objects for EXTRAS.
+    void ShowExtrasRows(bool show)
+    {
+      for (uint32_t object : extra_list::kHidden)
+        g_anims.push_back({object, show ? kAnimShow : kAnimHide});
+
+      extra_list::g_hidden = !show;
     }
 
     void Begin(bool pause)
@@ -518,10 +847,19 @@ namespace sst::menu::page
       g_list = {};
       g_list.visible = pause ? kPauseVisible : kVisible;
       g_list.pause = pause;
-      g_list.keys = !pause && g_keys_next;
-      g_list.general = !pause && !g_list.keys && general::g_next;
+      g_list.touch = g_touch_next;
+      g_list.keys = !pause && !g_list.touch && g_keys_next;
+      g_list.general = !pause && !g_list.touch && !g_list.keys && general::g_next;
+      g_list.extras = !pause && !g_list.touch && !g_list.keys && !g_list.general && extra_list::g_next;
+      g_touch_next = false;
       g_keys_next = false;
       general::g_next = false;
+      extra_list::g_next = false;
+
+      // Restore EXTRAS rows if exit was missed.
+      if (!g_list.extras && extra_list::g_hidden)
+        ShowExtrasRows(true);
+
       g_keys_y_seen = sst::input::YPresses();
       g_markers = {};
 
@@ -534,13 +872,25 @@ namespace sst::menu::page
         std::copy(std::begin(general::g_state.v), std::end(general::g_state.v), std::begin(general::g_state.snapshot));
         REXLOG_INFO("[sst-menu] GENERAL page opened: {}", general::Describe(general::g_state));
       }
+      else if (g_list.extras)
+      {
+        extra_list::Read();
+        std::copy(std::begin(extra_list::v), std::end(extra_list::v), std::begin(extra_list::snapshot));
+        REXLOG_INFO("[sst-menu] EXTRAS page opened: {}", extra_list::Describe());
+      }
+      else if (g_list.touch)
+      {
+        // Hold the touch help panel through the intro.
+        sst::input::touch::TouchHelpFrame(pause, 1500);
+        REXLOG_INFO("[sst-menu] TOUCH CONTROLS page opened{}", pause ? " (pause menu)" : "");
+      }
       else if (g_list.keys)
         REXLOG_INFO("[sst-menu] KEY BINDINGS page opened");
       else
         REXLOG_INFO("[sst-menu] VIDEO page opened{}: {}", pause ? " (pause menu)" : "", Describe(Current()));
     }
 
-    // Every frame: KEY BINDINGS redraws when a key was taken (or the wait cancelled); Y (not while a key is being taken) resets them
+    // KEY BINDINGS: redraw after capture or cancellation; Y resets outside capture.
     bool Frame()
     {
       if (!g_list.keys)
@@ -563,7 +913,7 @@ namespace sst::menu::page
       return true;
     }
 
-    // The restart dialog was answered NO: what needed the restart goes back to this run's (and is saved so), the page stays open
+    // Restart declined: restore and save restart-only settings; keep page open.
     void CancelRestart()
     {
       List &l = g_list;
@@ -595,7 +945,7 @@ namespace sst::menu::page
       l.redraw = true;
     }
 
-    // The cursor's animation keys (the GENERAL layout's cursor group): rows 0-3 as the game's page; the fifth row has its own stretch from row 3 (kGeneralCursorFrom -> kGeneralCursorTo); jumps to and from it otherwise (wrapping)
+    // GENERAL cursor keys: rows 0-3 use game keys; row 3-4 stretches via kGeneralCursorFrom / To. Wraps jump directly.
     uint32_t CursorKey(int k)
     {
       constexpr uint32_t kKeys[4] = {0xAFF91553, 0x417E03CC, 0xFFB6C545, 0x4318364C};
@@ -618,15 +968,15 @@ namespace sst::menu::page
       if (from == 4 && to == 3)
         return k == 0 ? kGeneralCursorTo : kGeneralCursorFrom;
 
-      return key(to); // (wrapping to / from the fifth row: no animation)
+      return key(to); // No animation when wrapping to / from row 5
     }
 
-    // kResult k: 0 the cursor's old line, 1 its new line, 2 redraw, 3 leave, 4 sound, 5 show the restart dialog
+    // kResult: 0 old row, 1 new row, 2 redraw, 3 leave, 4 sound, 5 restart dialog
     int Result(int k)
     {
       const List &l = g_list;
 
-      // (Pause page: lines 0-6 are drawn on the rows in their screen order)
+      // Map pause rows to visual order.
       auto line = [&](int i)
       { return l.pause && i >= 0 && i < pause::kRows ? pause::kVisualOrder[i] : i; };
 
@@ -647,21 +997,38 @@ namespace sst::menu::page
       }
     }
 
-    // A visible row's label or value (pause: asked by the pause menu's page)
+    // Visible row label or value
     std::string RowText(int visible_row, bool label, bool pause)
     {
       const List &l = g_list;
 
+      if (l.touch)
+      {
+        const int row = l.top + std::clamp(visible_row, 0, l.visible - 1);
+
+        if (row < 0 || row >= kTouchRowCount)
+          return " ";
+
+        (void)label;
+        return " "; // Touch overlay replaces row text
+      }
+
       if (pause)
       {
         const int row = l.Row(l.top + std::clamp(visible_row, 0, kPauseVisible - 1));
+
+        if (row < 0)
+          return label ? PauseConfirmLabel() : std::string(" ");
+
         return label ? PauseLabel(row) : PauseValue(Current(), row);
       }
 
-      const int row = l.top + std::clamp(visible_row, 0, kVisible - 1);
+      const int line = l.top + std::clamp(visible_row, 0, kVisible - 1);
 
       if (l.keys)
-        return label ? std::string(sst::input::KeyBindingLabel(row)) : sst::input::KeyBindingValue(row);
+        return label ? std::string(sst::input::KeyBindingLabel(line)) : sst::input::KeyBindingValue(line);
+
+      const int row = l.Row(line);
 
       return label ? std::string(kRowInfo[row].label) : ValueText(Current(), row);
     }
@@ -700,38 +1067,102 @@ namespace sst::menu::page
       return true;
 
     case kPageTitle:
-      call.ReturnHash(g_list.keys ? TextId(base, "KEY BINDINGS") : g_list.general ? general::kTitle
-                                                                                  : kTextVideoGame);
+      // Pause uses CONTROLLER text renamed CONTROLS in menu_texts.cpp.
+      call.ReturnHash(g_list.touch ? (g_list.pause ? 0x193DCBADu : TextId(base, "TOUCH CONTROLS")) : g_list.keys  ? TextId(base, "KEY BINDINGS")
+                                                                                                 : g_list.extras  ? TextId(base, "EXTRAS")
+                                                                                                 : g_list.general ? general::kTitle
+                                                                                                 : g_list.pause   ? pause::kTextVideo
+                                                                                                                  : kTextVideoGame);
       return true;
 
     case kPageFrame:
+      if (g_list.touch && !g_list.leave)
+        sst::input::touch::TouchHelpFrame(false); // Touch help overlay
+      else if (g_list.touch)
+        sst::input::touch::TouchHelpEnd();
+
       call.ReturnInt(Frame());
       return true;
 
     case kPageReturnCursor:
-      call.ReturnInt(g_list.keys ? kControlsItem : g_list.general ? general::kSettingsItem
-                                                                  : kVideoItem);
+      call.ReturnInt(g_list.keys || g_list.touch ? kControlsItem : g_list.general ? general::kSettingsItem
+                                                               : g_list.extras    ? (video::kPhone ? extra_list::kSettingsItem : settings_row::kExtrasReturn)
+                                                                                  : kVideoItem);
       return true;
 
     case kPageReturnScript:
       call.ReturnHash(g_list.keys ? kControllerScript : kSettingsScript);
-      g_list.keys = false; // (the page is closing)
+      g_list.keys = false; // Page closing
       g_list.general = false;
+      g_list.touch = false;
+
+      if (g_list.extras && extra_list::g_hidden)
+        ShowExtrasRows(true);
+
+      g_list.extras = false;
       return true;
 
     case kEvent:
 
     case kPauseEvent:
     {
-      const uint32_t event = index == kEvent ? uint32_t(call.Int(0)) : PauseEvent(call.Raw(0));
+      uint32_t event = index == kEvent ? uint32_t(call.Int(0)) : PauseEvent(call.Raw(0));
+      g_event_ms.store(NowMs(), std::memory_order_relaxed);
+      g_event_pause.store(index == kPauseEvent, std::memory_order_relaxed);
+
+      // Block page input during layout editing.
+      if (sst::input::touch::LayoutEditing())
+      {
+        event = UINT32_MAX;
+        g_touch = {};
+      }
+
+      // Process pause touch jobs here; Settings uses TouchStep().
+      if (index == kPauseEvent)
+      {
+        if (g_list.touch && !g_list.leave)
+          sst::input::touch::TouchHelpFrame(true);
+        else if (g_list.touch)
+          sst::input::touch::TouchHelpEnd();
+
+        if (!kPauseConfirm && !g_list.leave && !g_list.touch && !sst::input::touch::LayoutEditing())
+          sst::input::touch::MenuConfirmFrame(); // Touch Confirm beside Back (phones use CONFIRM row)
+
+        ScrollBarFrame();
+
+        if (event > kBack && !sst::input::touch::LayoutEditing())
+        {
+          const int touch = TouchEvent();
+
+          if (touch >= 0)
+            event = uint32_t(touch);
+        }
+        else
+          g_touch = {}; // Controller input cancels touch job
+      }
 
       if (event <= kBack)
         HandleEvent(int(event));
       else
         g_list.NothingHappened();
 
+      // Animate the highlight from the original cursor row after a tap jump.
+      if (const int from = std::exchange(g_jump_from, -1); from >= 0 && event <= kBack)
+      {
+        g_list.old_visible = from;
+        g_list.new_visible = g_list.cursor - g_list.top;
+
+        if (g_list.sound == kNoSound)
+          g_list.sound = kMoveSound;
+      }
+
       if (g_list.leave)
+      {
         HideMarkers();
+
+        if (g_list.extras && extra_list::g_hidden)
+          ShowExtrasRows(true);
+      }
 
       call.ReturnInt(0);
       return true;
@@ -748,7 +1179,18 @@ namespace sst::menu::page
       const bool label = index == kLabel || index == kPauseLabel;
       const bool pause_row = index == kPauseLabel || index == kPauseValue;
 
-      if (g_list.general && !pause_row)
+      if (g_list.extras && !pause_row)
+      {
+        const int line = call.Int(0);
+
+        if (label && !extra_list::g_hidden && !g_list.leave)
+          ShowExtrasRows(false);
+
+        const int row = g_list.top + line;
+        call.ReturnHash(line < 0 || line >= g_list.visible || row >= extra_list::kCount ? TextId(base, " ") : label ? extra_list::Label(base, row)
+                                                                                                                    : extra_list::Value(base, row));
+      }
+      else if (g_list.general && !pause_row)
       {
         const int line = call.Int(0);
 
@@ -764,7 +1206,7 @@ namespace sst::menu::page
       }
       else if (!pause_row && call.Int(0) >= g_list.visible)
       {
-        call.ReturnHash(TextId(base, " ")); // (the fifth row's texts on the four-row lists: hidden anyway)
+        call.ReturnHash(TextId(base, " ")); // Blank hidden fifth row on four-row lists
       }
       else
       {
@@ -809,21 +1251,22 @@ namespace sst::menu::page
   {
     bool dim_main[kVisible] = {}, dim_pause[pause::kRows] = {};
     bool pause = false;
+
     {
       std::lock_guard lock(MenuMutex());
       const List &l = g_list;
       const Settings &s = Current();
       pause = l.pause;
-      const bool greyed = !l.keys && !l.general && !l.leave && !ResolutionFits(s, s.v[kResolution]);
+      const bool greyed = !l.keys && !l.general && !l.touch && !l.extras && !l.leave && !ResolutionFits(s, s.v[kResolution]);
 
-      for (int line = 0; line < (pause ? int(pause::kRows) : kVisible); ++line)
+      for (int line = 0; line < (pause ? int(pause::kLines) : kVisible); ++line)
       {
         const bool on = greyed && l.Row(l.top + line) == kResolution;
         (pause ? dim_pause : dim_main)[line] = on;
       }
     }
 
-    // (the other page's texts get their alpha back, if they still have them dimmed)
+    // Restore alpha on the inactive page.
     for (int line = 0; line < kVisible; ++line)
       controls::DimText(ctx, base, g_dim_main[line], !pause && dim_main[line]);
 
@@ -838,6 +1281,117 @@ namespace sst::menu::page
   }
 
   bool ScrollBarShown() { return g_scroll_bar; }
+
+  bool TouchPageUp(bool &pause)
+  {
+    pause = g_event_pause.load(std::memory_order_relaxed);
+    return NowMs() - g_event_ms.load(std::memory_order_relaxed) < 300;
+  }
+
+  int TouchStep()
+  {
+    std::lock_guard lock(MenuMutex());
+    ScrollBarFrame(); // Update scrollbar each Settings frame
+    return sst::input::touch::LayoutEditing() ? -1 : TouchEvent();
+  }
+
+  bool TouchScrollTo(float f)
+  {
+    std::lock_guard lock(MenuMutex());
+    const List &l = g_list;
+
+    if (NowMs() - g_bar_ms.load(std::memory_order_relaxed) > 400 || l.keys || l.touch || l.Count() <= l.visible)
+      return false;
+
+    // Set top row from finger position for next frame.
+    const int span = l.Count() - l.visible, top = std::clamp(int(std::lround(f * float(span))), 0, span);
+    TouchJob &t = g_touch;
+    t = {};
+
+    if (top != l.top)
+    {
+      t.active = true;
+      t.top_to = top;
+    }
+
+    return true;
+  }
+
+  bool ConfirmOffered()
+  {
+    std::lock_guard lock(MenuMutex());
+    return !g_list.keys && !g_list.touch && !g_list.leave && !sst::input::touch::LayoutEditing();
+  }
+
+  bool TouchScroll(int rows)
+  {
+    std::lock_guard lock(MenuMutex());
+    const List &l = g_list;
+
+    if (l.keys || l.touch || l.Count() <= l.visible || !rows)
+      return false; // No scroll needed
+
+    TouchJob &t = g_touch;
+    const int scroll = std::clamp((t.active ? t.scroll : 0) + rows, -12, 12);
+    t = {};
+    t.active = scroll != 0;
+    t.scroll = scroll;
+    REXLOG_INFO("[sst-touch] {} page: swipe {} row(s)", l.pause ? "pause VIDEO" : "VIDEO", rows);
+    return true;
+  }
+
+  bool TouchTap(float x, float y)
+  {
+    std::lock_guard lock(MenuMutex());
+    const List &l = g_list;
+
+    if (l.keys || l.touch)
+      return false; // KEY BINDINGS uses keyboard; TOUCH CONTROLS uses overlay
+
+    const Lines &g = l.pause ? kPauseLines : kPageLines;
+    const int visible = std::min(l.visible, l.Count() - l.top);
+
+    if (x < g.x0 || x > g.x1)
+      return false;
+
+    for (int line = 0; line < visible; ++line)
+    {
+      if (std::fabs(y - (g.first + g.step * float(line))) > g.half)
+        continue;
+
+      const int cur = l.cursor - l.top;
+      int action = -1;
+
+      if (l.touch)
+      {
+        const int row = l.top + line;
+        action = row == kTouchModify || row == kTouchReset ? kSelect : -1; // Descriptions only move cursor
+      }
+      else if (l.pause && l.Row(l.top + line) < 0)
+        action = kSelect; // CONFIRM saves and exits
+      else if (x >= g.value_x0)
+        action = x < g.value_mid ? kLeft : kRight; // Value arrow tap
+      else if (line == cur && line == 0 && l.top > 0)
+        action = kUp; // Scroll at the current edge row
+      else if (line == cur && line == visible - 1 && l.top + l.visible < l.Count())
+        action = kDown;
+      else if (line == cur)
+        action = kRight; // Tap selected label again to cycle value
+
+      g_touch = {true, line, action, 0};
+      REXLOG_INFO("[sst-touch] {} page: tap at {:.3f}, {:.3f} -> line {} (cursor on {}), {}", l.pause ? "pause VIDEO" : l.general ? "GENERAL"
+                                                                                                                                  : "VIDEO",
+                  x, y, line, cur, action == kLeft ? "left" : action == kRight ? "right"
+                                                          : action == kUp      ? "scroll up"
+                                                          : action == kDown    ? "scroll down"
+                                                          : action == kSelect  ? "select"
+                                                                               : "move");
+      return true;
+    }
+
+    REXLOG_INFO("[sst-touch] {} page: tap at {:.3f}, {:.3f} is on no line", l.pause ? "pause VIDEO" : "settings", x, y);
+    return false;
+  }
 
   void PauseMenuStarted()
   {
@@ -859,6 +1413,24 @@ namespace sst::menu::page
   {
     std::lock_guard lock(MenuMutex());
     general::g_next = true;
+  }
+
+  void OpenExtrasNext()
+  {
+    std::lock_guard lock(MenuMutex());
+    extra_list::g_next = true;
+  }
+
+  void OpenTouchControlsNext()
+  {
+    std::lock_guard lock(MenuMutex());
+    g_touch_next = true;
+  }
+
+  bool TouchControlsUp()
+  {
+    std::lock_guard lock(MenuMutex());
+    return g_list.touch;
   }
 
   void OpenKeyBindingsNext()

@@ -1,11 +1,17 @@
-// Copying the textures a draw samples that the game rewrites. They are copied when the game issues the draw (once per frame each), because the game may have written the next frame's data by the time the render thread gets to the draw:
-// - textures seen changing: always
-// - any other known texture: for UI-sized draws (portraits, previews and text pages the game reloads as screens change), within a per-frame budget, and only when its content hash differs from its last copy
-
-// Small 3D draws (court details, effects) read static data and copy nothing: copying for them filled the budget in matches (16 MB of textures + 12 MB of vertices a frame) and wass slow on low-end CPUs
+// Snapshot textures at draw time to prevent the game from overwriting data before rendering.
+// - Changing textures: always copy once per frame.
+// - Other known textures: copy for UI draws only if the hash changes and budget allows.
+//
+// Small 3D draws (like some parts of court's detail and effects) use static textures.
 
 #include "gpu/native/capture.h"
 #include "gpu/native/guest_memory.h"
+#include "gpu/native/write_watch.h"
+
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
+
+SST_CVAR_DECLARE(bool, native_texture_watch);
 
 namespace sst::native::capture
 {
@@ -14,9 +20,9 @@ namespace sst::native::capture
     constexpr uint32_t kTextureFetchConstants = 32;
     constexpr uint32_t kFetchConstantBytes = 24;     // 6 dwords
     constexpr uint32_t kFetchTypeTexture = 2;        // dword 0 bits 0-1
-    constexpr uint32_t kMaxTextures = 64;            // per draw (base and mips count separately)
-    constexpr uint64_t kFrameBudget = 16ull << 20;   // known-but-unchanging textures copied per frame
-    constexpr uint32_t kPhysicalView = 0xA0000000u;  // where the CPU sees physical memory
+    constexpr uint32_t kMaxTextures = 64;            // Per draw, including mips
+    constexpr uint64_t kFrameBudget = 16ull << 20;   // Static texture copy budget
+    constexpr uint32_t kPhysicalView = 0xA0000000u;  // CPU physical memory view
     constexpr uint32_t kPhysicalLimit = 0x20000000u; // 512 MB
   }
 
@@ -38,6 +44,36 @@ namespace sst::native::capture
       return;
 
     TextureCapture &t = s_.textures;
+
+    // Skip unchanged fetch constants within the same frame
+    {
+      const uint32_t first = dev + kDevFetchConstants, bytes = kTextureFetchConstants * kFetchConstantBytes;
+      static_assert(sizeof(t.last_fetch) == kTextureFetchConstants * kFetchConstantBytes);
+      ++t.scans;
+
+      // Ensure the range stays within one host memory view
+      if ((first < 0xE0000000u) == (first + bytes - 1 < 0xE0000000u) && first + bytes > first)
+      {
+        const uint8_t *host = HostPtr(s_.base, first);
+
+        if (t.last_valid && t.last_frame == s_.frame && t.last_ui == ui && t.last_version == s_.watched.version && std::memcmp(host, t.last_fetch, bytes) == 0)
+        {
+          ++t.scans_skipped;
+          return;
+        }
+
+        std::memcpy(t.last_fetch, host, bytes);
+        t.last_valid = true;
+        t.last_frame = s_.frame;
+        t.last_ui = ui;
+        t.last_version = s_.watched.version;
+      }
+      else
+      {
+        t.last_valid = false;
+      }
+    }
+
     TextureList out;
 
     for (uint32_t i = 0; i < kTextureFetchConstants; ++i)
@@ -47,7 +83,7 @@ namespace sst::native::capture
       if ((Be32(fetch) & 3) != kFetchTypeTexture)
         continue;
 
-      const uint32_t page = (Be32(fetch + 4) >> 12) & 0x1FFFF; // base address, in 4 KB pages
+      const uint32_t page = (Be32(fetch + 4) >> 12) & 0x1FFFF; // Base address in 4 KB pages
       auto it = watched.find(page);
 
       if (it == watched.end())
@@ -56,7 +92,7 @@ namespace sst::native::capture
       const guest_watch::TextureRange &r = it->second;
 
       if (r.external)
-        continue; // the renderer draws this one itself
+        continue; // Handled by the renderer
 
       if (!r.changing && (!ui || t.frame_bytes + r.base_size + r.mip_size > kFrameBudget))
         continue;
@@ -64,7 +100,7 @@ namespace sst::native::capture
       if (!t.copied_this_frame.insert(page).second)
         continue;
 
-      // Not seen changing: copied only if its content differs from its last copy, else the draw carries the content hash
+      // Copy only changed textures; otherwise reuse the hash
       if (!r.changing)
       {
         const bool readable = GuestPhysicalReadable(r.base_addr, r.base_size) && (!r.mip_size || GuestPhysicalReadable(r.mip_addr, r.mip_size));
@@ -72,18 +108,78 @@ namespace sst::native::capture
         if (!r.base_addr || !r.base_size || out.n >= kMaxTextures || !readable)
           continue;
 
-        const uint64_t hash = HashTexture(r);
         TextureCapture::Check &check = t.checks[page];
+
+        // Retry write watching after the cooldown
+        if (check.no_watch && s_.frame >= check.rewatch_frame)
+        {
+          check.no_watch = check.armed = false;
+          check.false_alarms = 0;
+        }
+
+        // Stamp, arm, then hash to avoid missing writes
+        const bool watch = !t.watch_off && !check.no_watch && sst::cvars::native_texture_watch.Get() && write_watch::Enabled();
+        const uint32_t bulk = watch ? write_watch::BulkCount() : 0;
+        const uint32_t stamp = watch ? TextureStamp(r) : 0;
+
+        if (watch && check.known && check.armed && stamp == check.stamp && s_.frame - check.verified_frame < TextureCapture::kTextureReverifyFrames)
+        {
+          out.items[out.n++] = {r.base_addr, r.base_addr + r.base_size, nullptr, check.hash};
+          ++t.checks_unchanged;
+          ++t.checks_by_watch;
+          continue;
+        }
+
+        if (watch)
+          ArmTexture(r);
+
+        const uint64_t hash = HashTexture(r);
         ++t.checks_hashed;
 
         if (check.known && check.hash == hash)
         {
+          // Temporarily disable watching after repeated shared-page false alarms.
+          // Bulk memory releases do not count against the texture.
+          if (watch && check.armed && stamp != check.stamp)
+          {
+            const bool by_bulk = bulk != check.bulk;
+            ++(by_bulk ? t.false_alarms_bulk : t.false_alarms_pages);
+
+            if (!by_bulk && ++check.false_alarms > 8)
+            {
+              check.no_watch = true;
+              check.rewatch_frame = s_.frame + TextureCapture::kTextureRewatchFrames;
+              ++t.unwatched;
+
+              if (t.unwatched_logged < 8)
+              {
+                ++t.unwatched_logged;
+                REXLOG_INFO("[sst-native] UI texture {:08X} ({} KB{}; {} KB into its 16 KB page) not write-watched for 30 s: its pages were written 9 times with its bytes unchanged", r.base_addr,
+                            r.base_size >> 10, r.mip_size ? std::format(" + {} KB of mips at {:08X}", r.mip_size >> 10, r.mip_addr) : std::string(), (r.base_addr & 0x3FFFu) >> 10);
+              }
+            }
+          }
+
+          check.armed = watch && !check.no_watch;
+          check.stamp = stamp;
+          check.bulk = bulk;
+          check.verified_frame = s_.frame;
           out.items[out.n++] = {r.base_addr, r.base_addr + r.base_size, nullptr, hash};
           ++t.checks_unchanged;
           continue;
         }
 
+        if (watch && check.known && check.armed && stamp == check.stamp)
+        {
+          t.watch_off = true;
+          REXLOG_WARN("[sst-native] UI texture changed without the write watch seeing it (page {:05X}); UI textures are hashed every time again for this session", page);
+        }
+
+        const bool no_watch = check.no_watch;
+        const uint64_t rewatch = check.rewatch_frame;
         check = {hash, true};
+        check.no_watch = no_watch;
+        check.rewatch_frame = rewatch;
       }
 
       CopyTextureRange(r.base_addr, r.base_size, out);
@@ -103,7 +199,25 @@ namespace sst::native::capture
     cmd_.tex_count = out.n;
   }
 
-  // The same hash as the renderer's (TextureCache::HashGuest: base, then mips, one stream)
+  uint32_t Capture::TextureStamp(const guest_watch::TextureRange &r)
+  {
+    uint32_t stamp = write_watch::Stamp(r.base_addr & 0x1FFFFFFFu, r.base_size);
+
+    if (r.mip_addr && r.mip_size)
+      stamp += write_watch::Stamp(r.mip_addr & 0x1FFFFFFFu, r.mip_size) * 3;
+
+    return stamp;
+  }
+
+  void Capture::ArmTexture(const guest_watch::TextureRange &r)
+  {
+    write_watch::Arm(r.base_addr & 0x1FFFFFFFu, r.base_size);
+
+    if (r.mip_addr && r.mip_size)
+      write_watch::Arm(r.mip_addr & 0x1FFFFFFFu, r.mip_size);
+  }
+
+  // Match TextureCache::HashGuest: hash base and mips in one stream
   uint64_t Capture::HashTexture(const guest_watch::TextureRange &r)
   {
     TextureCapture &t = s_.textures;

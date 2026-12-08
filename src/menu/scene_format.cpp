@@ -263,8 +263,7 @@ namespace sst::menu::scene
   // Rebuilds the chunks; `relocs` gets the pointer fields per chunk
   void Write(Scene &s, Relocs &relocs)
   {
-    { // KFRM
-      // Keys stay in their original order (new tracks' last)
+    { // KFRM Keys stay in their original order (new tracks' last)
       std::vector<std::pair<uint32_t, uint32_t>> by_order;
 
       for (auto &[h, t] : s.tracks)

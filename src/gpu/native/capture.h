@@ -1,7 +1,4 @@
-// Captures one hooked D3D call (game threads). A Capture holds the capture lock for its lifetime, builds one Command at a time and queues it for the render thread with the copies it needs:
-// - the device block delta and the bound vertex shader's live microcode (every draw, clear and resolve) (gets from capture.cpp)
-// - textures the game rewrites (gets from capture_textures.cpp)
-// - vertex buffers the game rewrites (gets from capture_vertices.cpp)
+// Captures hooked D3D calls under a lock and queues commands for the render thread. Copies device state, live vertex shader microcode, and modified textures and vertices.
 
 #pragma once
 
@@ -15,36 +12,36 @@ namespace sst::native::capture
     explicit Capture(State &s);
     ~Capture();
 
-    // The command being built (replaces any unsubmitted one)
+    // Create a command, replacing any unsubmitted command
     Command &New(Command::Kind kind);
 
     void Submit();
 
-    // Ends the frame: hands its arena over and waits until the render thread is at most one frame behind, with an arena free
+    // Hand off the frame arena and keep the render thread within one frame
     void EndFrame();
 
-    // Copies guest [addr, addr + size) into the frame's arena and overlays it for the command
+    // Copy guest memory into the frame arena and overlay it
     void Range(uint32_t addr, uint32_t size);
 
-    // A copy of host bytes in the frame's arena
+    // Copy host bytes into the frame arena
     const uint8_t *Bytes(const void *data, size_t size);
 
-    // The device block delta and the bound vertex shader's live microcode
+    // Capture device changes and live vertex shader microcode
     void Device(uint32_t dev);
 
-    // Whether the bound state tests depth (anything but ALWAYS): part of the 3D scene, not UI, however few vertices the draw has
+    // Check depth testing to distinguish 3D scenes from UI
     bool DepthTested(uint32_t dev) const;
 
-    // Vertices a draw reads from the start of each vertex buffer (start + count, or the highest index + base vertex); 0 when too big to check cheaply
+    // Required vertex count from buffer start (0: too costly to check)
     uint32_t DrawVertices(uint32_t dev, const DrawCall &call) const;
 
-    // Textures the draw samples that the game rewrites. ui: a UI-sized draw (copies any known texture, within a frame budget)
+    // Copy modified textures; UI draws also copy known textures within budget
     void Textures(uint32_t dev, bool ui);
 
-    // Vertex buffers the draw reads that the game rewrites. vertices: DrawVertices for UI draws (0: unknown)
+    // Copy modified vertex buffers; UI vertex count (0: unknown)
     void Vertices(uint32_t dev, uint32_t vertices, bool ui, const DrawCall &call);
 
-    // Times one part of a capture (perf line "capture split")
+    // Measure capture stage duration
     struct Timer
     {
       uint64_t &ticks;
@@ -62,12 +59,14 @@ namespace sst::native::capture
     void Microcode(uint32_t vs);
     void RefreshWatched();
 
-    // capture_textures.cpp
+    // Texture capture
     struct TextureList;
     uint64_t HashTexture(const guest_watch::TextureRange &r);
+    uint32_t TextureStamp(const guest_watch::TextureRange &r);
+    void ArmTexture(const guest_watch::TextureRange &r);
     void CopyTextureRange(uint32_t phys, uint32_t size, TextureList &out);
 
-    // capture_vertices.cpp
+    // Vertex capture
     struct VertexList;
     bool CopyWatchedVertices(uint32_t phys, uint32_t size, uint32_t watched_size, VertexList &out);
     void CopyVertices(uint32_t phys, uint32_t size, bool ui, uint32_t watched_size, VertexList &out);
@@ -75,7 +74,7 @@ namespace sst::native::capture
 
     State &s_;
     std::lock_guard<std::mutex> lock_;
-    uint64_t start_; // (Ticks)
+    uint64_t start_; // Start ticks
     Command cmd_;
   };
 }

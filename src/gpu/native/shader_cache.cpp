@@ -1,17 +1,21 @@
-// sst_rematch - native renderer: shader cache
+// native renderer: shader cache
 
 #include "gpu/native/shader_cache.h"
 
 #include <sst_translate.h>
 
-#include <rex/cvar.h>
-#include <fmt/format.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <format>
+#include "platform/paths.h"
+#include <rex/logging/log_category.h>
 
 #include "gpu/native/dxc.h"
 
 #include <xxhash.h>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -20,24 +24,27 @@
 
 #if defined(_WIN32)
 #include <compressapi.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
-REXCVAR_DEFINE_STRING(sst_shader_override, "", "SST",
-                      "Native renderer debug: folder (next to the exe, or a full path) of replacement shaders. <HASH>.hlsl "
-                      "replaces that shader's translated HLSL (a first line \"// dxc: -Od\" adds DXC arguments); all.args "
-                      "adds DXC arguments to every shader. Overridden shaders are compiled at startup / first use, not "
-                      "taken from the exe's shader pack");
+SST_CVAR(std::string, shader_override, "", "Native renderer debug: folder (next to the exe, or a full path) of replacement shaders. <HASH>.hlsl "
+                                           "replaces that shader's translated HLSL (a first line \"// dxc: -Od\" adds DXC arguments); all.args "
+                                           "adds DXC arguments to every shader. Overridden shaders are compiled at startup / first use, not "
+                                           "taken from the exe's shader pack");
 
-REXCVAR_DEFINE_BOOL(sst_fast_shaders, false, "SST",
-                    "SHADER PRECISION: FAST (VIDEO page): plain IEEE multiplies instead of the Xbox 360 / D3D9 rule "
-                    "(0 x anything = 0). Cheaper on weak GPUs. Read at startup (the exe carries a shader pack for each)");
+SST_CVAR(std::string, ios_shader_quality, "fast", "iOS: the shader quality - fast (plain multiplies, the SHADER PRECISION: FAST pack) or accurate (the Xbox 360 / D3D9 multiply rule); anything else follows sst_fast_shaders. Documents/renderer.txt can say fast / accurate");
+SST_CVAR(bool, fast_shaders, false, "SHADER PRECISION: FAST (VIDEO page): plain IEEE multiplies instead of the Xbox 360 / D3D9 rule "
+                                    "(0 x anything = 0). Cheaper on weak GPUs. Read at startup (the exe carries a shader pack for each)");
 
 namespace sst::native
 {
   namespace
   {
-    // Shared with the build-time baker (shader_pack.h): bump it there when the translator, the prelude or the compile options change.
-    // ShaderCache::version_ is this or pack::kCacheVersionFast (SHADER PRECISION: FAST)
+    // Shared with the build-time baker (shader_pack.h): bump it there when the translator, prelude or compile options change. version_ is this or pack::kCacheVersionFast (SHADER PRECISION: FAST)
     constexpr uint32_t kFileMagic = 0x53535453; // "SSTS"
 
     struct FileHeader
@@ -86,7 +93,7 @@ namespace sst::native
       return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
 
-    // A signed DXIL container has a non-zero digest (bytes 4..19). dxcompiler.dll signs only when dxil.dll is loadable; D3D12 rejects unsigned DXIL
+    // A signed DXIL container has a non-zero digest (bytes 4..19): dxcompiler.dll signs only when dxil.dll loads, and D3D12 rejects unsigned DXIL
     bool IsSigned(const DxilBlob &dxil)
     {
       if (dxil.size() < 20)
@@ -101,9 +108,7 @@ namespace sst::native
       return false;
     }
 
-    // The pack CMake embeds as RCDATA "SST_SHADER_PACK" (see CMakeLists.txt, SST_SHADER_BAKE), normally compressed (shader_pack.h).
-    // It is unpacked once into `storage`, which lives as long as the cache, so variants can point into it. An uncompressed pack is
-    // used in place (resource memory stays mapped for the life of the process).
+    // The pack embedded as RCDATA "SST_SHADER_PACK" (SST_SHADER_BAKE), usually compressed: unpacked once into `storage` (lives with the cache) so variants can point into it; an uncompressed one is used in place
     bool LoadEmbeddedPack(pack::View &view, std::vector<uint8_t> &storage, const wchar_t *name, uint32_t version)
     {
 #if !defined(_WIN32)
@@ -158,9 +163,88 @@ namespace sst::native
 #endif
     }
 
-    // A pack file next to the exe (the SPIR-V packs: shaders/spirv*.pack), compressed with pack::CompressPlanar or raw. Unpacked into `storage`, which lives as long as the cache
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // iOS: the unpacked pack is a cache-folder file mapped read-only (clean pages don't count toward the memory limit: ~190 MB less), made after an install / update and reused while its name matches
+    const uint8_t *MapFile(const std::filesystem::path &path, size_t size)
+    {
+      const int fd = open(path.c_str(), O_RDONLY);
+
+      if (fd < 0)
+        return nullptr;
+
+      struct stat st = {};
+      void *p = MAP_FAILED;
+
+      if (fstat(fd, &st) == 0 && size_t(st.st_size) == size)
+        p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+
+      close(fd);
+      return p == MAP_FAILED ? nullptr : static_cast<const uint8_t *>(p); // (mapped for the app's lifetime)
+    }
+
+    bool OpenMappedPack(pack::View &view, const std::filesystem::path &path, size_t file_size, uint64_t raw_size, uint32_t version, std::vector<uint8_t> *unpacked)
+    {
+      std::error_code ec;
+      const std::filesystem::path dir = sst::paths::DataDir() / "cache" / "packs";
+      const std::filesystem::path mapped = dir / std::format("{}.{}.{}.raw", path.filename().string(), file_size, raw_size);
+
+      if (unpacked)
+      {
+        // Write it (to a temporary name first: a half-written file is never mapped)
+        std::filesystem::create_directories(dir, ec);
+
+        for (const auto &e : std::filesystem::directory_iterator(dir, ec))
+        {
+          if (e.path().filename().string().rfind(path.filename().string() + ".", 0) == 0)
+            std::filesystem::remove(e.path(), ec); // (an older one)
+        }
+
+        const std::filesystem::path tmp = mapped.string() + ".tmp";
+        {
+          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+          out.write(reinterpret_cast<const char *>(unpacked->data()), std::streamsize(unpacked->size()));
+
+          if (!out)
+            return false;
+        }
+
+        std::filesystem::rename(tmp, mapped, ec);
+
+        if (ec)
+          return false;
+      }
+
+      const uint8_t *data = MapFile(mapped, size_t(raw_size));
+
+      if (!data || !view.Open(data, size_t(raw_size), version))
+        return false;
+
+      REXLOG_INFO("[sst-native] shader pack: {:.1f} MB mapped from {}", double(raw_size) / (1 << 20), mapped.string());
+      return true;
+    }
+#endif
+
+    // A pack file next to the exe (shaders/spirv*.pack), CompressPlanar or raw, unpacked into `storage`, which lives as long as the cache
     bool LoadPackFile(pack::View &view, std::vector<uint8_t> &storage, const std::filesystem::path &path, uint32_t version)
     {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      {
+        // Already unpacked by an earlier start: map it, and don't read the pack at all
+        std::error_code ec;
+        const auto file_size = std::filesystem::file_size(path, ec);
+        pack::CompressedHeader head = {};
+
+        if (!ec)
+        {
+          std::ifstream h(path, std::ios::binary);
+          h.read(reinterpret_cast<char *>(&head), sizeof(head));
+
+          if (h && head.magic == pack::kCompressedMagic && OpenMappedPack(view, path, size_t(file_size), head.raw_size, version, nullptr))
+            return true;
+        }
+      }
+#endif
+
       std::ifstream in(path, std::ios::binary);
 
       if (!in)
@@ -195,6 +279,26 @@ namespace sst::native
       }
 
       REXLOG_INFO("[sst-native] shader pack: {:.1f} MB unpacked from {} in {:.0f} ms", double(storage.size()) / (1 << 20), path.string(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      // Into the file and mapped from there; the heap copy goes (else it stays, as on the other platforms)
+      if (ch.magic == pack::kCompressedMagic)
+      {
+        pack::View mapped_view;
+
+        if (OpenMappedPack(mapped_view, path, file.size(), ch.raw_size, version, &storage))
+        {
+          view = mapped_view;
+          storage.clear();
+          storage.shrink_to_fit();
+        }
+        else
+        {
+          view.Open(storage.data(), storage.size(), version);
+        }
+      }
+#endif
+
       return true;
     }
 
@@ -217,15 +321,24 @@ namespace sst::native
   bool ShaderCache::Initialize(gfx::ShaderFormat format, const std::filesystem::path &cache_dir)
   {
     format_ = format;
-    fast_ = REXCVAR_GET(sst_fast_shaders);
+    fast_ = sst::cvars::fast_shaders.Get();
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // (phones have no SHADER QUALITY row: it's `sst_ios_shader_quality`, FAST; Documents/renderer.txt "accurate" goes back)
+    if (sst::cvars::ios_shader_quality.Get() == "fast")
+      fast_ = true;
+    else if (sst::cvars::ios_shader_quality.Get() == "accurate")
+      fast_ = false;
+
+    REXLOG_INFO("[sst-native] shader quality {} (iOS: sst_ios_shader_quality / renderer.txt)", fast_ ? "FAST" : "ACCURATE");
+#endif
     const bool spirv = format == gfx::ShaderFormat::kSpirv;
 
-    // SHADER PRECISION: FAST needs its own pack; without one (a build with SST_SHADER_BAKE_FAST off) every shader would compile at
-    // run time, which is far slower than the accuracy is worth on the PCs that want FAST: use ACCURATE then
+    // SHADER PRECISION: FAST needs its own pack; without one (SST_SHADER_BAKE_FAST off) every shader would compile at run time: use ACCURATE then
     if (spirv)
     {
-      // Files next to the exe (the embedded packs hold DXIL). FAST without its pack: ACCURATE, as with DXIL
-      const auto exe = rex::filesystem::GetExecutableFolder();
+      // Files next to the exe (Contents/Resources in a macOS bundle; embedded packs hold DXIL). FAST without its pack: ACCURATE, as with DXIL
+      const auto exe = sst::paths::ResourceDir();
 
       if (fast_ && !LoadPackFile(pack_, pack_storage_, exe / pack::kSpirvPackFileFast, pack::kCacheVersionSpirvFast))
       {
@@ -272,12 +385,12 @@ namespace sst::native
       REXLOG_INFO("[sst-native] no shader pack in the exe (built without SST_SHADER_BAKE or game files): shaders compile on first use");
 
     // Debug overrides
-    if (const std::string dir = REXCVAR_GET(sst_shader_override); !dir.empty())
+    if (const std::string dir = sst::cvars::shader_override.Get(); !dir.empty())
     {
       override_dir_ = std::filesystem::path(dir);
 
       if (override_dir_.is_relative())
-        override_dir_ = rex::filesystem::GetExecutableFolder() / override_dir_;
+        override_dir_ = sst::paths::DataDir() / override_dir_;
 
       if (!std::filesystem::is_directory(override_dir_, ec))
         REXLOG_WARN("[sst-native] shader override: folder {} not found", override_dir_.string());
@@ -318,8 +431,13 @@ namespace sst::native
 
     if (FAILED(dxc::CreateInstance(format_, CLSID_DxcCompiler, __uuidof(IDxcCompiler3), probe.put())))
     {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      if (spirv)
+        REXLOG_WARN("[sst-native] no shader compiler on iOS: only shaders in the pack are drawn. Ones missing from it are saved to {} (copy them to the build machine's SST_SHADER_HARVEST_DIR and rebuild the packs)", containers_dir_.string());
+#else
       if (spirv)
         REXLOG_ERROR("[sst-native] {} not found: shaders can't be compiled for Vulkan. It comes from a DirectXShaderCompiler release (the build copies it next to the exe)", dxc::LibraryName(format_));
+#endif
       else
         REXLOG_ERROR("[sst-native] dxcompiler.dll not found: shaders can't be compiled. Copy dxcompiler.dll and dxil.dll from the Windows SDK (Windows Kits\\10\\bin\\<version>\\x64) next to the exe.");
     }
@@ -608,8 +726,7 @@ namespace sst::native
     ShaderVariant &variant = *job.variant;
     const auto path = FilePath(entry.hash, job.spec);
 
-    // Not in the exe's shader pack (the game generated it at runtime, or the exe was built without one): keep the container, so the
-    // next build can bake it (CMake passes <exe>/cache/containers to sst_shader_bake). Once per shader, a few KB each.
+    // Not in the shader pack (generated at runtime, or no pack built): keep the container for the next build to bake (<exe>/cache/containers -> sst_shader_bake). Once per shader, a few KB each
     if (job.spec == 0)
     {
       char name[24];
@@ -736,7 +853,7 @@ namespace sst::native
     stats_.compiled.fetch_add(1);
     stats_.compile_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
 
-    // Store (write to a temp name, then rename, so a crash never leaves a truncated file under the real name). Overrides aren't stored.
+    // Store via a temp name then rename, so a crash never leaves a truncated file. Overrides aren't stored
     if ((spirv || IsSigned(variant.dxil)) && !overridden)
     {
       const FileHeader header = {kFileMagic, version_, tr.spec_constants_mask, uint32_t(variant.dxil.size())};

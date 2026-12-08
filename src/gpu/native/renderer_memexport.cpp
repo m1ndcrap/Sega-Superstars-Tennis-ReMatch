@@ -2,6 +2,7 @@
 
 #include "gpu/native/renderer_internal.h"
 #include "gpu/native/write_watch.h"
+#include "game/heap_frees.h"
 
 namespace sst::native
 {
@@ -9,7 +10,7 @@ namespace sst::native
 
   void Renderer::RecordMemexportRanges(const uint8_t *base, uint32_t dev)
   {
-    // Stream constants are VS float constants with fixed marker bits (xe_gpu_memexport_stream_t): dword0 bits 30-31 = 1, dword1 = 0x4B000000, dword2 bits 20-31 = 0x4B0, dword3 bits 23-31 = 0x96
+    // Stream constants are VS float constants with marker bits (xe_gpu_memexport_stream_t): dword0 bits 30-31 = 1, dword1 = 0x4B000000, dword2 bits 20-31 = 0x4B0, dword3 bits 23-31 = 0x96
     for (uint32_t c = 0; c < 256; ++c)
     {
       const uint32_t a = dev + kDevVSConstants + 16 * c;
@@ -24,7 +25,7 @@ namespace sst::native
     }
   }
 
-  // On the console the GPU runs these shaders and writes their eM# exports to memory; the visible mesh draw then fetches those vertices. Here the shader is interpreted on the CPU (memexport.h) with the device's current state, writing guest memory directly before the dependent draw is recorded
+  // The console's GPU writes these shaders' eM# exports to memory for the mesh draw to fetch; here the CPU interprets them (memexport.h) into guest memory before the dependent draw
   void Renderer::RunMemexport(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry)
   {
     ++stats_.memexport_draws;
@@ -39,7 +40,7 @@ namespace sst::native
         REXLOG_WARN("[sst-native] memexport VS {:016X} not run: {}", vs_entry->hash, why);
     };
 
-    if (!REXCVAR_GET(sst_native_memexport))
+    if (!sst::cvars::native_memexport.Get())
     {
       RecordMemexportRanges(base, dev);
       return;
@@ -85,8 +86,10 @@ namespace sst::native
       if (!GuestReadable(ib_addr + aligned_begin, aligned_end - aligned_begin))
         return fail("index buffer memory gone");
 
-      std::vector<uint8_t> raw(aligned_end - aligned_begin);
-      SwapVertexData(index_endian, GuestPtr(base, ib_addr + aligned_begin), raw.data(), raw.size());
+      thread_local std::vector<uint8_t> raw; // kept by the thread, not zero-filled per draw
+      if (raw.size() < aligned_end - aligned_begin)
+          raw.resize(aligned_end - aligned_begin);
+      SwapVertexData(index_endian, GuestPtr(base, ib_addr + aligned_begin), raw.data(), aligned_end - aligned_begin);
       const uint8_t *src = raw.data() + (first_byte - aligned_begin);
 
       for (uint32_t i = 0; i < call.count; ++i)
@@ -105,7 +108,7 @@ namespace sst::native
     // Output streams (for the cache and the log): stream constants in c0-c255
     struct Stream
     {
-      uint32_t begin, size, format;
+      uint32_t begin, size, format, endian;
     };
 
     Stream streams[4];
@@ -121,7 +124,23 @@ namespace sst::native
 
       const uint32_t format = (d[2] >> 8) & 0x3F;
       const uint32_t element = MemexportElementSize(format);
-      streams[stream_count++] = {(d[0] << 2) & 0x1FFFFFFFu, (d[3] & 0x7FFFFF) * (element ? element : 16), format};
+      streams[stream_count++] = {(d[0] << 2) & 0x1FFFFFFFu, (d[3] & 0x7FFFFF) * (element ? element : 16), format, d[2] & 7};
+    }
+
+    // (decoded morph output reused within the frame is no longer good where this writes)
+    if (morph_frame_id_ != submitted_)
+    {
+      morph_frame_id_ = submitted_;
+      morph_decoded_.clear();
+      memexport_writes_.clear();
+    }
+
+    uint64_t write_seq[4] = {};
+
+    for (uint32_t i = 0; i < stream_count; ++i)
+    {
+      write_seq[i] = ++memexport_write_seq_;
+      memexport_writes_.push_back({streams[i].begin, uint32_t(std::min<uint64_t>(uint64_t(streams[i].begin) + streams[i].size, UINT32_MAX)), write_seq[i]});
     }
 
     // Earlier background jobs this one depends on: its output, or inputs that are another morph's output
@@ -141,8 +160,23 @@ namespace sst::native
       }
     }
 
-    // Cache (checked by the job, off the render thread): identical shader, constants, indices, input vertex data and an untouched previous output -> nothing to do
-    const bool use_cache = REXCVAR_GET(sst_native_memexport_cache) && stream_count == 1 && streams[0].size && uint64_t(streams[0].begin) + streams[0].size <= 0x20000000u;
+    // Output into memory the game freed since it issued this draw: not run (the CPU run writes straight into guest memory, which may hold something else now)
+    for (uint32_t i = 0; i < stream_count; ++i)
+    {
+      if (streams[i].size && sst::heap::FreedSince(draw_free_serial_, streams[i].begin, streams[i].size))
+      {
+        static int s_logged = 0;
+
+        if (s_logged++ < 16)
+          REXLOG_WARN("[sst-native] memexport run into {:08X}-{:08X} skipped: the game freed that memory since it issued the draw", streams[i].begin, streams[i].begin + streams[i].size);
+
+        ++stats_.memexport_freed_skips;
+        return;
+      }
+    }
+
+    // Cache (checked by the job, off the render thread): identical shader, constants, indices, input data and an untouched previous output -> nothing to do
+    const bool use_cache = sst::cvars::native_memexport_cache.Get() && stream_count == 1 && streams[0].size && uint64_t(streams[0].begin) + streams[0].size <= 0x20000000u;
     const uint64_t key = use_cache ? vs_entry->hash ^ (uint64_t(streams[0].begin) << 20) : 0;
     const uint64_t input_hash = 0;
 
@@ -163,10 +197,28 @@ namespace sst::native
       if (auto it = memexport_cache_.find(key); it != memexport_cache_.end() && it->second.output_begin == streams[0].begin && it->second.output_size == streams[0].size)
       {
         job->has_previous = true;
+        job->previous_small_hash = it->second.small_hash;
         job->previous_input_hash = it->second.input_hash;
         job->previous_output_hash = it->second.output_hash;
       }
     }
+
+    // GPU check: one stream of 32-bit floats (what the kernel writes), sampled
+    if (stream_count == 1 && streams[0].format >= 36 && streams[0].format <= 38 && streams[0].endian <= 3 && streams[0].size && streams[0].size <= (4u << 20) &&
+        uint64_t(streams[0].begin) + streams[0].size <= 0x20000000u && WantGpuMemexportCheck(vs_entry->hash))
+    {
+      job->verify = true;
+      job->verify_begin = streams[0].begin;
+      job->verify_size = streams[0].size;
+      job->verify_inputs = false; // (the GPU ran on its own copies)
+    }
+
+    // (on the GPU too in the frame: same conditions, every run. The frame is begun here if it hasn't been - the characters' memexports come before its first drawing)
+    if (sst::cvars::gpu_memexport.Get() == "frame" && !recording_ && GpuComputeAvailable())
+      BeginFrame();
+
+    const bool gpu_frame = sst::cvars::gpu_memexport.Get() == "frame" && upload_open_ && GpuComputeAvailable() && stream_count == 1 && streams[0].format >= 36 &&
+                           streams[0].format <= 38 && streams[0].endian <= 3 && streams[0].size && streams[0].size <= (4u << 20) && uint64_t(streams[0].begin) + streams[0].size <= 0x20000000u;
 
     PendingMemexport pending;
     pending.job = job;
@@ -183,16 +235,45 @@ namespace sst::native
       pending.begin[i] = streams[i].begin;
       pending.size[i] = streams[i].size;
       pending.format[i] = streams[i].format;
+      pending.endian[i] = streams[i].endian;
+      pending.write_seq[i] = write_seq[i];
 
       // Consumers this frame read these ranges (checks in Draw)
       memexport_written_.push_back({streams[i].begin, streams[i].begin + streams[i].size});
 
-      // The job writes guest memory from the host, unseen by the write watch: counted as written now and again when it finishes, so geometry cached from this range across frames is checked again
+      // The job writes guest memory from the host, unseen by the write watch: counted as written now and on finish, so geometry cached from this range is checked again
       write_watch::Touch(streams[i].begin, streams[i].size);
     }
 
-    // --sst_native_memexport_dump: the first 3 runs of each shader, run here (synchronously) so the output can be saved with the inputs
-    if (const std::string dir = REXCVAR_GET(sst_native_memexport_dump); !dir.empty() && memexport_dumped_[vs_entry->hash] < 3)
+    // On the GPU only (sampled runs, or all with --sst_gpu_memexport_cpu, also run on the CPU); output goes back into guest memory once the frame is done - not when a draw lately read past it
+    bool need_cpu = false;
+
+    if (auto it = memexport_need_cpu_.find(streams[0].begin); it != memexport_need_cpu_.end())
+    {
+      if (submitted_ - it->second < 1800)
+        need_cpu = true;
+      else
+        memexport_need_cpu_.erase(it);
+    }
+
+    if (need_cpu)
+      ++stats_.memexport_cpu_for_partial;
+
+    if (gpu_frame && !need_cpu && !job->verify && !sst::cvars::gpu_memexport_cpu.Get() && sst::cvars::native_memexport_dump.Get().empty())
+    {
+      if (const gfx::GpuAddress gpu = StartGpuFrameRun(*job, nullptr, 0, vs_entry->hash, streams[0].begin, streams[0].size, streams[0].endian, true))
+      {
+        gpu_outputs_.push_back({streams[0].begin, streams[0].size, gpu, true});
+        MemexportShaderCost &cost = memexport_costs_[vs_entry->hash];
+        ++cost.gpu;
+        cost.vertices_gpu += call.count;
+        ++stats_.memexport_gpu_only;
+        return;
+      }
+    }
+
+    // --sst_native_memexport_dump: the first 3 runs of each shader, run here synchronously so the output can be saved with the inputs
+    if (const std::string dir = sst::cvars::native_memexport_dump.Get(); !dir.empty() && memexport_dumped_[vs_entry->hash] < 3)
     {
       const uint32_t n = memexport_dumped_[vs_entry->hash]++;
       std::vector<uint8_t> file;
@@ -252,22 +333,32 @@ namespace sst::native
 
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
-      std::ofstream(std::filesystem::path(dir) / fmt::format("{:016X}_{}.mx", vs_entry->hash, n), std::ios::binary).write(reinterpret_cast<const char *>(file.data()), std::streamsize(file.size()));
+      std::ofstream(std::filesystem::path(dir) / std::format("{:016X}_{}.mx", vs_entry->hash, n), std::ios::binary).write(reinterpret_cast<const char *>(file.data()), std::streamsize(file.size()));
       REXLOG_INFO("[sst-native] memexport dump: VS {:016X} run {} ({} vertices, {} KB) written to {}", vs_entry->hash, n, job->indices.size(), file.size() >> 10, dir);
       FinishMemexport(pending);
       return;
     }
 
-    if (REXCVAR_GET(sst_native_memexport_async))
+    if (sst::cvars::native_memexport_async.Get())
     {
       // Runs on the background thread; draws reading the output wait for it
       pending.ticket = memexport_->Submit(job);
+      const gfx::GpuAddress gpu = gpu_frame ? StartGpuFrameRun(*job, job, pending.ticket, vs_entry->hash, streams[0].begin, streams[0].size, streams[0].endian, false) : 0;
+
+      for (uint32_t i = 0; i < stream_count; ++i)
+        gpu_outputs_.push_back({streams[i].begin, streams[i].size, i == 0 ? gpu : 0});
       pending_memexports_.push_back(std::move(pending));
       ++stats_.memexport_async;
       return;
     }
 
     memexport_->Execute(*job);
+
+    const gfx::GpuAddress gpu = gpu_frame ? StartGpuFrameRun(*job, job, 0, vs_entry->hash, streams[0].begin, streams[0].size, streams[0].endian, false) : 0;
+
+    for (uint32_t i = 0; i < stream_count; ++i)
+      gpu_outputs_.push_back({streams[i].begin, streams[i].size, i == 0 ? gpu : 0});
+
     FinishMemexport(pending);
   }
 
@@ -352,6 +443,20 @@ namespace sst::native
     if (job.skipped)
     {
       ++stats_.memexport_cached;
+
+      // A skipped run left its output as it was, so vertices decoded from it earlier this frame are still good (morph_decoded_): the game re-skins each character per pass with the same bones
+      for (uint32_t i = 0; i < p.stream_count; ++i)
+      {
+        for (MemexportWrite &w : memexport_writes_)
+        {
+          if (p.write_seq[i] && w.seq == p.write_seq[i])
+          {
+            w.seq = 0;
+            ++stats_.memexport_skips_kept_morph;
+          }
+        }
+      }
+
       return;
     }
 
@@ -371,7 +476,7 @@ namespace sst::native
       return;
     }
 
-    if (REXCVAR_GET(sst_native_diagnostics))
+    if (sst::cvars::native_diagnostics.Get())
     {
       for (uint32_t i = 0; i < p.stream_count; ++i)
       {
@@ -410,7 +515,7 @@ namespace sst::native
             std::string weights;
 
             for (uint32_t c = 1; c <= 4; ++c)
-              weights += fmt::format(" ({:.3f} {:.3f} {:.3f} {:.3f})", job.constants[4 * c], job.constants[4 * c + 1], job.constants[4 * c + 2], job.constants[4 * c + 3]);
+              weights += std::format(" ({:.3f} {:.3f} {:.3f} {:.3f})", job.constants[4 * c], job.constants[4 * c + 1], job.constants[4 * c + 2], job.constants[4 * c + 3]);
 
             REXLOG_WARN("[sst-native] memexport VS {:016X} at {:08X}: {} implausible values of {} (first: float {} = {}); vertices {}; c1-c4{}", p.vs_hash, p.begin[0], bad, p.size[0] / 4, first_bad, first_value, p.count, weights);
           }
@@ -418,10 +523,11 @@ namespace sst::native
       }
     }
 
-    if (p.cache_key && job.input_hash)
+    if (p.cache_key && job.small_hash)
     {
       MemexportCacheEntry &e = memexport_cache_[p.cache_key];
-      e.input_hash = job.input_hash;
+      e.small_hash = job.small_hash;
+      e.input_hash = job.input_hash; // (0 when not hashed: the next run can't be skipped, and hashes everything)
       e.output_begin = p.begin[0];
       e.output_size = p.size[0];
       e.output_hash = job.output_hash;
@@ -432,5 +538,24 @@ namespace sst::native
       REXLOG_INFO("[sst-native] memexport VS {:016X}: {} vertices ({}) -> {} elements, format {} at {:08X} ({} streams, {} literal constants, c255 {} {} {} {}); {:.3f} ms;{}",
                   p.vs_hash, p.count, p.indexed ? "indexed" : "auto", written, job.stats.last_format, job.stats.last_base, p.stream_count, p.literals, job.constants[1020], job.constants[1021], job.constants[1022], job.constants[1023], job.ms, DescribeMicrocode(job.ucode.data(), uint32_t(job.ucode.size())));
     }
+  }
+
+  void Renderer::NoteMorphPartialRead(uint64_t read_begin, uint64_t read_end, bool previous)
+  {
+    // (`previous`: a draw read last frame's output not rewritten this frame, decoded from guest memory a GPU-only run left stale)
+    for (const auto &[mb, me] : previous ? memexport_written_prev_ : memexport_written_)
+    {
+      if (read_begin < me && read_end > mb)
+      {
+        const bool fresh = memexport_need_cpu_.find(mb) == memexport_need_cpu_.end();
+        memexport_need_cpu_[mb] = submitted_;
+
+        if (fresh && LogOnce(0xC900000000000000ull ^ mb))
+          REXLOG_INFO("[sst-native] a draw reads {} morph output {:08X}-{:08X} (vertices {:08X}-{:08X}): that memexport runs on the CPU too from the next frame", previous ? "last frame's" : "past", mb, me, uint32_t(read_begin), uint32_t(read_end));
+      }
+    }
+
+    if (memexport_need_cpu_.size() > 512)
+      memexport_need_cpu_.clear();
   }
 }

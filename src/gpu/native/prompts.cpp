@@ -1,12 +1,12 @@
-// Native renderer: button prompt icons for the device in use. The game draws Xbox icons from a few texture pages; when such a page is uploaded the icons are replaced block by block: PlayStation icons (taken from the PlayStation art the same pages hold) or keyboard keys (prompt_keys.cpp)
+// Button prompt icons for the device in use: the game's Xbox icon pages are replaced block by block on upload with PlayStation icons (from the same pages) or keyboard keys (prompt_keys.cpp)
 
 #include "gpu/native/prompts.h"
 #include "gpu/native/prompt_art.h"
 
 #include "input/controls.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
 #include <xxhash.h>
 
@@ -24,7 +24,7 @@
 #include <windows.h>
 #endif
 
-REXCVAR_DEFINE_BOOL(sst_native_prompts, true, "SST/Native", "Button prompt icons follow the device in use (PlayStation icons for PlayStation pads, keys for the keyboard)");
+SST_CVAR(bool, native_prompts, true, "Button prompt icons follow the device in use (PlayStation icons for PlayStation pads, keys for the keyboard)");
 
 namespace sst::native::prompts
 {
@@ -149,7 +149,7 @@ namespace sst::native::prompts
 
     input::PromptStyle Style()
     {
-      return REXCVAR_GET(sst_native_prompts) ? input::CurrentPromptStyle() : input::PromptStyle::kXbox;
+      return sst::cvars::native_prompts.Get() ? input::CurrentPromptStyle() : input::PromptStyle::kXbox;
     }
   }
 

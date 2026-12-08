@@ -1,20 +1,28 @@
 // The port's menu changes: startup and the switches for each of them (menu_internal.h lists where each one lives)
 
 #include "menu/graphics_menu.h"
+#include "menu/extras_settings.h"
 #include "menu/menu_internal.h"
 #include "menu/video_settings.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
-REXCVAR_DEFINE_BOOL(sst_skip_intro, true, "SST", "The boot intro (SEGA movie, logo cards) can be skipped with Start / A (Enter on the keyboard)");
-REXCVAR_DEFINE_BOOL(sst_online_play_name, true, "SST", "Main menu: the Xbox LIVE item is called ONLINE PLAY");
-REXCVAR_DEFINE_BOOL(sst_quit_item, true, "SST", "Main menu: a QUIT item below OPTIONS (asks, then closes the game; Esc on the main menu asks too)");
-REXCVAR_DEFINE_BOOL(sst_language_menu, true, "SST", "Settings > GENERAL: the port's list with the game's four settings and LANGUAGE (instead of the game's own page)");
-REXCVAR_DEFINE_BOOL(sst_controls_name, true, "SST", "Settings: the CONTROLLER page is called CONTROLS");
-REXCVAR_DEFINE_BOOL(sst_controller_diagram, true, "SST", "Settings > CONTROLLER shows the DualShock 3 diagram while a PlayStation pad is in use");
-REXCVAR_DEFINE_BOOL(sst_wide_layouts, true, "SST", "Ultrawide aspect ratios: menus, loading screens and backgrounds get layouts that fill the extra width (generated from the 16:9 ones)");
-REXCVAR_DEFINE_BOOL(sst_graphics_menu, true, "SST", "Replace Options > Settings > VIDEO with the port's VIDEO page");
+SST_CVAR(bool, skip_intro, true, "The boot intro (SEGA movie, logo cards) can be skipped with Start / A (Enter on the keyboard)");
+SST_CVAR(bool, online_play_name, true, "Main menu: the Xbox LIVE item is called ONLINE PLAY");
+SST_CVAR(bool, quit_item, !sst::menu::video::kPhone, "Main menu: a QUIT item below OPTIONS (asks, then closes the game; Esc on the main menu asks too). Off on phones (apps there are not quit)");
+SST_CVAR(bool, quick_play_item, true, "Phones: a QUICK PLAY item below OPTIONS on the main menu (what Square / X does there), when QUIT is off");
+
+bool sst::menu::QuickPlayRow()
+{
+  return sst::menu::video::kPhone && sst::cvars::quick_play_item.Get() && !sst::cvars::quit_item.Get();
+}
+SST_CVAR(bool, language_menu, true, "Settings > GENERAL: the port's list with the game's four settings and LANGUAGE (instead of the game's own page)");
+SST_CVAR(bool, controls_name, true, "Settings: the CONTROLLER page is called CONTROLS");
+SST_CVAR(bool, controller_diagram, true, "Settings > CONTROLLER shows the DualShock 3 diagram while a PlayStation pad is in use");
+SST_CVAR(bool, wide_layouts, true, "Ultrawide aspect ratios: menus, loading screens and backgrounds get layouts that fill the extra width (generated from the 16:9 ones)");
+SST_CVAR(bool, extras_menu, true, "Settings > EXTRAS, the port's extras (REACTIVE RING MONITORS, WII/PS2 RING MONITORS): a row above SAVE / LOAD (phones: in SAVE / LOAD's place, hidden there: auto save)");
+SST_CVAR(bool, graphics_menu, true, "Replace Options > Settings > VIDEO with the port's VIDEO page");
 
 namespace sst::menu
 {
@@ -43,6 +51,13 @@ namespace sst::menu
     s = video::FromFlags();
     g_loaded_from_file = video::Load(s);
 
+    // Phones: always the screen's own shape (16:9 stands for "not the 4:3 mode") and the accurate shaders (no rows for them)
+    if constexpr (video::kPhone)
+    {
+      s.v[video::kAspect] = 1;
+      s.v[video::kShaderPrecision] = 0;
+    }
+
     // Before Apply: the window's shape depends on the 4:3 mode
     video::BootSettings &boot = video::Boot();
     boot.aspect = std::clamp(s.v[video::kAspect], 0, 4);
@@ -51,14 +66,23 @@ namespace sst::menu
 
     video::Apply(s);
     REXLOG_INFO("[sst-menu] video settings{}: {}", g_loaded_from_file ? " (sst_settings.ini)" : "", video::Describe(s));
+    extras::Load(); // Settings > EXTRAS
     ApplyCameraAspect(nullptr); // scenes loaded at boot already see the aspect
 
-    // ASPECT RATIO 4:3: a 4:3 video mode (1280x1024, the game's HD 4:3 mode) makes the game pick its 4:3 layouts and cameras at boot
     if (boot.four_three)
-    {
-      rex::cvar::SetFlagByName("video_mode_width", "1280");
-      rex::cvar::SetFlagByName("video_mode_height", "1024");
       REXLOG_INFO("[sst-menu] aspect ratio 4:3: the game's own 4:3 mode (video mode 1280x1024)");
+  }
+
+  void ConfigureVideoMode()
+  {
+    video::Settings s = video::FromFlags();
+    video::Load(s);
+
+    // ASPECT RATIO 4:3: a 4:3 video mode (1280x1024, the game's HD 4:3 mode) makes the game pick its 4:3 layouts and cameras at boot
+    if (!video::kPhone && std::clamp(s.v[video::kAspect], 0, 4) == 0)
+    {
+      sst::cvars::SetDefault("video_mode_width", "1280");
+      sst::cvars::SetDefault("video_mode_height", "1024");
     }
   }
 
@@ -75,14 +99,13 @@ namespace sst::menu
       return;
 
     // First boot (no sst_settings.ini): a preset from the GPU's memory
-    const int preset = video_memory_mb < 3000 ? video::kLow : video_memory_mb < 7000 ? video::kMedium
-                                                                                     : video::kHigh;
+    const int preset = video_memory_mb < 3000 ? video::kLow : video_memory_mb < 7000 ? video::kMedium : video::kHigh;
 
     video::Settings &s = video::Current();
     video::ApplyPreset(s, preset);
 
-    // LOW (integrated GPUs, small video memory): FAST shaders too. Before the renderer starts, so this run already uses them
-    s.v[video::kShaderPrecision] = preset == video::kLow ? 1 : 0;
+    // LOW (integrated GPUs, small video memory): FAST shaders too, set before the renderer starts so this run uses them
+    s.v[video::kShaderPrecision] = preset == video::kLow && !video::kPhone ? 1 : 0;
     video::Boot().precision = s.v[video::kShaderPrecision];
     video::Apply(s);
     video::Save(s);

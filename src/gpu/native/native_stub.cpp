@@ -1,18 +1,20 @@
 // Native renderer stubs for platforms without D3D12
 
 #include "gpu/native/native.h"
-#include <rex/cvar.h>
+#include "platform/cvars.h"
 
 // The VIDEO page's SHADER QUALITY row sets it
-REXCVAR_DEFINE_BOOL(sst_fast_shaders, false, "SST", "SHADER PRECISION: FAST (native renderer only)");
+SST_CVAR(bool, fast_shaders, false, "SHADER PRECISION: FAST (native renderer only)");
 
 namespace sst::native
 {
-    void Initialize(rex::Runtime *) {}
+    void Initialize(rex::kernel::GuestAddressSpace &) {}
     void Shutdown() {}
     bool Active() { return false; }
     void OnCreateShader(const uint8_t *, uint32_t, uint32_t) {}
     void OnDrawIndexed(const uint8_t *, const HookArgs &) {}
+    bool OnDrawIndexedHook(const uint8_t *, const HookArgs &, const PPCContext &) { return false; }
+    bool SkipDroppedD3D() { return false; }
     void OnDraw(const uint8_t *, const HookArgs &) {}
     void OnDrawUP(const uint8_t *, const HookArgs &) {}
     void OnBeginVertices(const HookArgs &, uint32_t) {}

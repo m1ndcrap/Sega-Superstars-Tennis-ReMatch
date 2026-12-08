@@ -24,7 +24,7 @@ namespace sst::native::renderer_detail
       std::string list;
 
       for (size_t i = 0; i < candidates.size() && i < 64; ++i)
-        list += fmt::format(" {:016X}{}", candidates[i], i < hidden ? "*" : "");
+        list += std::format(" {:016X}{}", candidates[i], i < hidden ? "*" : "");
 
       REXLOG_INFO("[sst-bisect] {}: {} candidate pixel shaders, {} hidden (*):{}", what, candidates.size(), hidden, list);
 
@@ -36,7 +36,7 @@ namespace sst::native::renderer_detail
 
     void Poll()
     {
-      if (!REXCVAR_GET(sst_native_debug_bisect))
+      if (!sst::cvars::native_debug_bisect.Get())
         return;
 
       if (DebugKeyPressed(0x24)) // Home

@@ -1,9 +1,8 @@
-// Ultrawide shadows: the shadow view (sub_822D04B8) fits each cascade's orthographic box around a portion of the main camera's view (sub_821338F0(0)), half-width = half-height x the camera's stored aspect at cam+0xC4. That aspect stays 16:9 while the camera's projection
-// (cam+0x80, row-major: +0x80 x scale, +0x94 y scale) is the chosen wider one, so the cascades covered only the middle 16:9 area and shadows past it were stretched from the shadow map's edge (the beach and OutRun courts). The projection's aspect is used for the call (cvar sst_shadow_wide).
+// Ultrawide shadows: the shadow view (sub_822D04B8) fits its cascades with the camera's stored 16:9 aspect (cam+0xC4), leaving the wider sides' shadows stretched; the projection's aspect (cam+0x80 / +0x94) is used instead (sst_shadow_wide).
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/func.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include <atomic>
 #include <bit>
@@ -12,7 +11,7 @@
 
 #include "menu/guest.h"
 
-REXCVAR_DEFINE_BOOL(sst_shadow_wide, true, "SST", "Ultrawide: the shadow map covers the whole wide view (false: only the middle 16:9 area, as the game sets it; shadows past it stretch)");
+SST_CVAR(bool, shadow_wide, true, "Ultrawide: the shadow map covers the whole wide view (false: only the middle 16:9 area, as the game sets it; shadows past it stretch)");
 
 extern "C" void __imp__sub_822D04B8(PPCContext &__restrict, uint8_t *);
 extern "C" void sub_821338F0(PPCContext &__restrict, uint8_t *);
@@ -27,7 +26,7 @@ namespace
 
 extern "C" REX_FUNC(sub_822D04B8)
 {
-  if (!REXCVAR_GET(sst_shadow_wide))
+  if (!sst::cvars::shadow_wide.Get())
   {
     __imp__sub_822D04B8(ctx, base);
     return;

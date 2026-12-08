@@ -1,13 +1,22 @@
 // The Vulkan backend of gfx
 
 #include "gpu/native/gfx/vulkan/vulkan_gfx.h"
+#include "gpu/native/gfx/hlsl_kernels.h"
+#include "gpu/native/app_memory.h"
+#include "gpu/app_background.h"
 
-#include <rex/logging.h>
-#include <rex/ui/vulkan/mem_alloc.h>
-#include <rex/ui/vulkan/provider.h>
+#include <rex/logging/log_category.h>
+#include "gpu/xenos/host/vulkan/vulkan_mem_alloc.h"
+#include "gpu/xenos/host/vulkan/vulkan_provider.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <thread>
+#include <new>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -21,12 +30,171 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h> // os_proc_available_memory
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+extern "C" void *MTLCreateSystemDefaultDevice(void); // (Metal.framework; declared here to keep this file plain C++)
+#endif
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+namespace
+{
+  // iOS: can Metal make a texture of this size right now? MoltenVK crashes on a nil texture at first use, so a same-size Private texture is made and freed here first
+  bool MetalCanMakeTexture(uint32_t type, uint32_t vk_format, uint32_t width, uint32_t height, uint32_t depth, uint32_t layers, uint32_t mips, uint32_t texel_bytes, bool render_target)
+  {
+    using Id = void *;
+    using Sel = SEL;
+    static Id device = MTLCreateSystemDefaultDevice();
+    static Id desc_class = reinterpret_cast<Id>(objc_getClass("MTLTextureDescriptor"));
+
+    if (!device || !desc_class)
+      return true; // (can't tell)
+
+    // The Metal format MoltenVK uses for this VkFormat (common ones; mvkMTLPixelFormatFromVkFormat hangs at start-up), else a colour format of the same texel size
+    unsigned long format = 0;
+
+    switch (vk_format)
+    {
+    case VK_FORMAT_R8_UNORM:
+      format = 10;
+      break;
+    case VK_FORMAT_R8_SNORM:
+      format = 12;
+      break;
+    case VK_FORMAT_R16_UNORM:
+      format = 20;
+      break;
+    case VK_FORMAT_R16_SFLOAT:
+      format = 25;
+      break;
+    case VK_FORMAT_R8G8_UNORM:
+      format = 30;
+      break;
+    case VK_FORMAT_R8G8_SNORM:
+      format = 32;
+      break;
+    case VK_FORMAT_R32_SFLOAT:
+      format = 55;
+      break;
+    case VK_FORMAT_R16G16_UNORM:
+      format = 60;
+      break;
+    case VK_FORMAT_R16G16_SNORM:
+      format = 62;
+      break;
+    case VK_FORMAT_R16G16_SFLOAT:
+      format = 65;
+      break;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+      format = 70;
+      break;
+    case VK_FORMAT_R8G8B8A8_SRGB:
+      format = 71;
+      break;
+    case VK_FORMAT_R8G8B8A8_SNORM:
+      format = 72;
+      break;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+      format = 80;
+      break;
+    case VK_FORMAT_B8G8R8A8_SRGB:
+      format = 81;
+      break;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      format = 90;
+      break;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+      format = 92;
+      break;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      format = 94;
+      break;
+    case VK_FORMAT_R32G32_SFLOAT:
+      format = 105;
+      break;
+    case VK_FORMAT_R16G16B16A16_UNORM:
+      format = 110;
+      break;
+    case VK_FORMAT_R16G16B16A16_SNORM:
+      format = 112;
+      break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      format = 115;
+      break;
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+      format = 125;
+      break;
+    case VK_FORMAT_D32_SFLOAT:
+      format = 252;
+      break;
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      format = 260;
+      break;
+    default:
+      format = texel_bytes <= 1 ? 10 : texel_bytes == 2 ? 30
+                                   : texel_bytes <= 4   ? 70
+                                   : texel_bytes <= 8   ? 115
+                                                        : 125;
+      break;
+    }
+
+    auto send_id = reinterpret_cast<Id (*)(Id, Sel)>(objc_msgSend);
+    auto send_set = reinterpret_cast<void (*)(Id, Sel, unsigned long)>(objc_msgSend);
+    auto send_new = reinterpret_cast<Id (*)(Id, Sel, Id)>(objc_msgSend);
+    auto send_void = reinterpret_cast<void (*)(Id, Sel)>(objc_msgSend);
+    static Sel s_new = sel_registerName("new"), s_release = sel_registerName("release"), s_type = sel_registerName("setTextureType:"), s_format = sel_registerName("setPixelFormat:"),
+               s_width = sel_registerName("setWidth:"), s_height = sel_registerName("setHeight:"), s_depth = sel_registerName("setDepth:"), s_array = sel_registerName("setArrayLength:"),
+               s_mips = sel_registerName("setMipmapLevelCount:"), s_storage = sel_registerName("setStorageMode:"), s_usage = sel_registerName("setUsage:"),
+               s_make = sel_registerName("newTextureWithDescriptor:");
+
+    Id d = send_id(desc_class, s_new);
+
+    if (!d)
+      return true;
+
+    send_set(d, s_type, type);
+    send_set(d, s_format, format);
+    send_set(d, s_width, width);
+    send_set(d, s_height, height);
+    send_set(d, s_depth, depth);
+    send_set(d, s_array, layers);
+    send_set(d, s_mips, mips);
+    send_set(d, s_storage, 2);                       // MTLStorageModePrivate
+    send_set(d, s_usage, render_target ? 1 | 4 : 1); // ShaderRead (| RenderTarget)
+    Id t = send_new(device, s_make, d);
+    send_void(d, s_release);
+
+    if (!t)
+      return false;
+
+    send_void(t, s_release);
+    return true;
+  }
+}
+#endif
+
+#include "platform/cvars.h"
+
+SST_CVAR(bool, pipeline_cache_file, true, "Vulkan: read the saved pipeline cache (cache/pipelines.vulkan.bin) at start; false deletes it and starts a new one");
+SST_CVAR(bool, vk_skip_redundant, true, "Vulkan: skip binding the pipeline / index buffer already bound (less MoltenVK encoding)");
+SST_CVAR(bool, vk_clears_per_image, true, "Vulkan: a barrier or copy only runs the deferred clears of its own image (others stay deferred until their target's next render pass)");
+SST_CVAR(bool, vk_discard_loads, true, "Vulkan: a render pass that starts by overwriting its whole target (a full-size copy) doesn't load the old contents (tile-based GPUs: no read of the target into tile memory)");
+SST_CVAR(bool, vk_deferred_clears, true, "Vulkan: a whole-target clear outside a render pass is kept until the target is next drawn to and done by that render pass's load (tile-based GPUs - Apple's: no pass of its own that reads the target in, clears it and writes it out)");
+SST_CVAR(bool, mvk_pipeline_cache, true, "MoltenVK (macOS / iOS): use a VkPipelineCache, saved to cache/pipelines.vulkan.bin - later runs skip converting each shader to Metal source again");
+
 namespace sst::gfx::vulkan
 {
   namespace
   {
-    using rex::ui::vulkan::VulkanDevice;
-    using rex::ui::vulkan::VulkanProvider;
+    using rex::gpu::vulkan::VulkanDevice;
+    using rex::gpu::vulkan::VulkanProvider;
 
     // Device functions, loaded here (the SDK's table only has what its own backends use)
 #define SST_VK_FUNCTIONS(X)         \
@@ -45,6 +213,7 @@ namespace sst::gfx::vulkan
   X(vkCreateShaderModule)           \
   X(vkDestroyShaderModule)          \
   X(vkCreateGraphicsPipelines)      \
+  X(vkCreateComputePipelines)       \
   X(vkDestroyPipeline)              \
   X(vkCreatePipelineCache)          \
   X(vkDestroyPipelineCache)         \
@@ -80,6 +249,7 @@ namespace sst::gfx::vulkan
   X(vkCmdSetPrimitiveRestartEnable) \
   X(vkCmdDraw)                      \
   X(vkCmdDrawIndexed)               \
+  X(vkCmdDispatch)                  \
   X(vkCmdCopyBufferToImage)         \
   X(vkCmdCopyBuffer)                \
   X(vkCmdWriteTimestamp)            \
@@ -484,6 +654,26 @@ namespace sst::gfx::vulkan
       VkPipeline pipeline = VK_NULL_HANDLE;
       bool strip_cut = false;
       bool vertex_input = false; // has vertex bindings (and so the dynamic stride state)
+
+      // MoltenVK: depth / cull state is dynamic, so pipelines differing only in it share one VkPipeline (owned by `shared`); these are set at bind time
+      struct Shared
+      {
+        Shared(Dev &d, VkPipeline p) : dev(d), pipeline(p) {}
+        Shared(const Shared &) = delete;
+        Shared &operator=(const Shared &) = delete;
+        ~Shared();
+
+        Dev &dev;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+      };
+
+      std::shared_ptr<Shared> shared;
+      bool dynamic_depth = false;
+      VkCullModeFlags cull = VK_CULL_MODE_NONE;
+      VkFrontFace front = VK_FRONT_FACE_CLOCKWISE;
+      VkBool32 depth_test = VK_FALSE, depth_write = VK_FALSE;
+      VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
+      float bias_constant = 0, bias_clamp = 0, bias_slope = 0;
     };
 
     class VulkanTimestampPool final : public TimestampPool
@@ -505,6 +695,7 @@ namespace sst::gfx::vulkan
       VkExtent2D extent = {0, 0};
       VkFormat format = VK_FORMAT_UNDEFINED;
       VkImageAspectFlags aspect = 0;
+      VkImage image = VK_NULL_HANDLE; // (the view's image: deferred clears are only run for barriers / copies on it)
     };
 
     class VulkanCommandList;
@@ -512,7 +703,7 @@ namespace sst::gfx::vulkan
     class Dev final : public Device
     {
     public:
-      explicit Dev(const VulkanProvider &provider) : vk_(*provider.vulkan_device()) {}
+      explicit Dev(const VulkanProvider &provider) : vk_(*provider.GetVulkanDevice()) {}
       ~Dev() override;
 
       bool Initialize();
@@ -527,13 +718,34 @@ namespace sst::gfx::vulkan
         return ShaderFormat::kSpirv;
       }
 
+      KernelLanguage kernel_language() const override
+      {
+        return compute_layout_ ? KernelLanguage::kHlslSpirv : KernelLanguage::kNone;
+      }
+
+      void *ComputeKernel(const std::string *source, std::string_view entry) override
+      {
+        return source && kernels_ ? kernels_->Get(*source, entry) : nullptr;
+      }
+
+      VkPipelineLayout compute_layout() const
+      {
+        return compute_layout_;
+      }
+
       TextureRef CreateTexture(const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES initial, const D3D12_CLEAR_VALUE *clear) override;
       BufferRef CreateBuffer(uint64_t size, HeapType heap, D3D12_RESOURCE_STATES initial) override;
       uint64_t TextureBytes(const D3D12_RESOURCE_DESC &desc) override;
       void Footprints(const D3D12_RESOURCE_DESC &desc, uint32_t first, uint32_t count, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprints, uint32_t *rows, uint64_t *row_bytes, uint64_t *total) override;
       bool SupportsSamples(DXGI_FORMAT format, uint32_t samples) override;
 
-      bool CreateTables(const TableSizes &sizes) override;
+      bool SupportsSampling(DXGI_FORMAT format) override
+      {
+        const VkFormat f = Format(format).vk;
+        return f != VK_FORMAT_UNDEFINED && (Features(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+      }
+
+      bool CreateTables(TableSizes &sizes) override;
       void WriteSrv(uint32_t slot, Texture &texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &desc) override;
       void WriteSampler(uint32_t slot, const D3D12_SAMPLER_DESC &desc) override;
       void WriteRtv(uint32_t slot, Texture &texture, const D3D12_RENDER_TARGET_VIEW_DESC *desc) override;
@@ -555,7 +767,7 @@ namespace sst::gfx::vulkan
       }
 
       std::unique_ptr<CommandList> CreateCommandList(uint32_t slots) override;
-      uint64_t Submit(CommandList &list) override;
+      uint64_t Submit(CommandList &list, CommandList *first) override;
       uint64_t CompletedFence() override;
       void WaitFence(uint64_t value) override;
 
@@ -563,6 +775,41 @@ namespace sst::gfx::vulkan
       {
         return submitted_.load(std::memory_order_acquire);
       }
+
+      void FreeReleased() override;
+      std::string MemoryStats() override;
+      std::string CompileStats() override;
+      std::string SubmitStats() override;
+
+      uint64_t GpuMemoryUsed() override
+      {
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(allocator_, budgets);
+        const VkPhysicalDeviceMemoryProperties *mp = nullptr;
+        vmaGetMemoryProperties(allocator_, &mp);
+        uint64_t used = 0;
+
+        for (uint32_t i = 0; mp && i < mp->memoryHeapCount; ++i)
+          used += budgets[i].usage;
+
+        return used;
+      }
+
+      // MoltenVK: Metal always restarts strips at the cut index, so primitive restart stays on and isn't dynamic state
+      bool moltenvk() const { return moltenvk_; }
+
+      // (MoltenVK: the dynamic depth / cull state of shared pipelines, see VulkanPipeline::Shared; null elsewhere)
+      struct DepthFns
+      {
+        PFN_vkCmdSetCullMode cull = nullptr;
+        PFN_vkCmdSetFrontFace front = nullptr;
+        PFN_vkCmdSetDepthTestEnable test = nullptr;
+        PFN_vkCmdSetDepthWriteEnable write = nullptr;
+        PFN_vkCmdSetDepthCompareOp op = nullptr;
+        PFN_vkCmdSetDepthBias bias = nullptr;
+        bool ok() const { return cull && front && test && write && op && bias; }
+      };
+      const DepthFns &depth_fns() const { return depth_fns_; }
 
       // For the objects and the command list
       const Fn &fn() const
@@ -665,11 +912,24 @@ namespace sst::gfx::vulkan
 
     private:
       VmaAllocator allocator_ = nullptr;
+      VmaPool big_pool_ = nullptr;           // iOS: textures (CreateTexture)
+      std::atomic<int64_t> pool_full_ms_{0}; // when a new heap last couldn't be made
       uint32_t family_ = 0;
       VkPhysicalDeviceProperties physical_properties_ = {};
       float timestamp_period_ = 0;
       uint32_t timestamp_bits_ = 0;
       VkFormat d24s8_ = VK_FORMAT_D24_UNORM_S8_UINT;
+      bool moltenvk_ = false;
+      DepthFns depth_fns_;
+      std::mutex shared_pipelines_mutex_;
+      std::unordered_map<uint64_t, std::weak_ptr<VulkanPipeline::Shared>> shared_pipelines_;
+      uint64_t shared_hits_ = 0, shared_builds_ = 0;
+      PFN_vkGetPhysicalDeviceImageFormatProperties image_format_properties_ = nullptr;
+      PFN_vkVoidFunction mvk_performance_ = nullptr; // (MoltenVK's vkGetPerformanceStatisticsMVK)
+      double mvk_last_[11][2] = {};                  // (each compile activity's count and total ms at the last CompileStats)
+      double mvk_queue_last_[9][2] = {};             // (the same for the queue activities, at the last SubmitStats)
+      std::atomic<int64_t> low_memory_logged_{0};
+      std::atomic<uint32_t> memory_refusals_{0};
 
       VkSemaphore timeline_ = VK_NULL_HANDLE;
       std::atomic<uint64_t> submitted_{0};
@@ -704,6 +964,11 @@ namespace sst::gfx::vulkan
       std::vector<TargetView> rtvs_, dsvs_;
       VkPipelineLayout layout_ = VK_NULL_HANDLE;
       std::unordered_set<uint64_t> warned_;
+
+      // Compute (GPU memexport): kernels by device address in push constants, compiled by DXC; none without subgroup arithmetic in compute shaders
+      bool CreateCompute();
+      VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
+      std::unique_ptr<HlslKernels> kernels_;
 
       bool WarnOnce(uint64_t key)
       {
@@ -796,6 +1061,9 @@ namespace sst::gfx::vulkan
       if (!*alive_)
         return;
 
+      if (shared)
+        return; // (Shared's destructor, when the last pipeline using the VkPipeline goes)
+
       Dev &dev = dev_;
       VkPipeline p = pipeline;
 
@@ -803,6 +1071,18 @@ namespace sst::gfx::vulkan
                  {
         if (p)
           dev.fn().vkDestroyPipeline(dev.device(), p, nullptr); });
+    }
+
+    VulkanPipeline::Shared::~Shared()
+    {
+      Dev &d = dev;
+      VkPipeline p = pipeline;
+
+      if (!*d.alive || !p)
+        return;
+
+      d.Retire([&d, p]
+               { d.fn().vkDestroyPipeline(d.device(), p, nullptr); });
     }
 
     VulkanTimestampPool::~VulkanTimestampPool()
@@ -842,6 +1122,12 @@ namespace sst::gfx::vulkan
 
       void SetBlendFactor(const float factor[4]) override
       {
+        // (set for every draw; the same nearly always. Redundant state commands each cost MoltenVK encoding time)
+        if (blend_known_ && std::memcmp(blend_, factor, sizeof(blend_)) == 0)
+          return;
+
+        std::memcpy(blend_, factor, sizeof(blend_));
+        blend_known_ = true;
         fn_.vkCmdSetBlendConstants(cb_, factor);
       }
 
@@ -865,6 +1151,14 @@ namespace sst::gfx::vulkan
       void ResolveTimestamps(TimestampPool &pool, uint32_t first, uint32_t count, Buffer &dst, uint64_t dst_offset) override;
 
       void Marker(std::string_view text) override;
+      void Dispatch(void *kernel, const GpuAddress *buffers, uint32_t count, uint32_t threads, bool barrier) override;
+
+      void DiscardNext(uint32_t rtv, const D3D12_RECT &covered) override;
+
+      uint64_t DiscardedLoads() const override
+      {
+        return discarded_loads_;
+      }
 
       VkCommandBuffer cb() const
       {
@@ -875,6 +1169,34 @@ namespace sst::gfx::vulkan
       void BeginRendering(uint32_t rtv, uint32_t dsv);
       void EndRendering();
       bool PrepareDraw();
+
+      // Whole-target clears not done yet (sst_vk_deferred_clears): the next pass on the target loads with CLEAR; anything else touching images first runs them as passes
+      struct PendingClear
+      {
+        uint32_t view;
+        bool depth;
+        TargetView target; // (as the view was at the clear)
+        VkImageAspectFlags aspect;
+        VkClearValue value;
+      };
+
+      PendingClear *FindClear(uint32_t view, bool depth);
+      void RunClear(const PendingClear &c);
+      void FlushClears(VkImage image = VK_NULL_HANDLE); // (an image: only its clears, with sst_vk_clears_per_image)
+      std::vector<PendingClear> pending_clears_;
+
+      // DiscardNext: the next render pass on this colour view starts by overwriting all of it (load DONT_CARE)
+      uint32_t discard_rtv_ = kNoView;
+
+      // Dynamic state as last set in this list (redundant sets skipped)
+      float blend_[4] = {};
+      bool blend_known_ = false;
+      VkViewport viewport_ = {};
+      bool viewport_known_ = false;
+      VkRect2D scissor_ = {};
+      bool scissor_known_ = false;
+      bool constants_pushed_ = false; // (draw_constants_ is what the list holds)
+      uint64_t discarded_loads_ = 0;
 
       Dev &dev_;
       std::shared_ptr<std::atomic<bool>> alive_; // false once the device is gone (objects released after it are leaked)
@@ -897,11 +1219,25 @@ namespace sst::gfx::vulkan
       bool blit_ = false;
       GpuAddress draw_constants_[3] = {};
       VulkanPipeline *pipeline_ = nullptr;
+
+      struct DepthState
+      {
+        VkCullModeFlags cull;
+        VkFrontFace front;
+        VkBool32 test, write;
+        VkCompareOp op;
+        float bias_constant, bias_clamp, bias_slope;
+      };
+      DepthState depth_ = {};
+      bool depth_known_ = false; // (shared pipelines' dynamic depth state, as last set in this command buffer)
+      bool index_known_ = false; // (the index buffer as last bound in this command buffer)
+      GpuAddress index_address_ = 0;
+      DXGI_FORMAT index_format_ = DXGI_FORMAT_UNKNOWN;
       D3D_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
       int restart_ = -1; // primitive restart as last set (-1: unknown)
       bool viewport_empty_ = false;
 
-      // Vertex buffers as bound. Binding a pipeline without vertex input (a blit) makes the dynamic strides undefined in Vulkan; they are bound again before the next draw that has vertex input
+      // Vertex buffers as bound: a pipeline without vertex input leaves the dynamic strides undefined, so they're bound again before the next draw with vertex input
       struct VertexBinding
       {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -910,6 +1246,7 @@ namespace sst::gfx::vulkan
 
       VertexBinding vertex_bindings_[16];
       bool strides_lost_ = false;
+      bool dispatched_ = false; // (a compute dispatch in this list: End makes its writes visible to later work)
     };
 
     VulkanCommandList::VulkanCommandList(Dev &dev) : dev_(dev), alive_(dev.alive), fn_(dev.fn()) {}
@@ -936,7 +1273,7 @@ namespace sst::gfx::vulkan
       {
         VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        pi.queueFamilyIndex = dev_.vk().queue_family_graphics_compute();
+        pi.queueFamilyIndex = dev_.vk().GetQueueFamilyGraphicsCompute();
 
         if (fn_.vkCreateCommandPool(dev_.device(), &pi, nullptr, &s.pool) != VK_SUCCESS)
           return false;
@@ -967,8 +1304,12 @@ namespace sst::gfx::vulkan
 
       rendering_ = false;
       want_rtv_ = want_dsv_ = cur_rtv_ = cur_dsv_ = kNoView;
+      pending_clears_.clear();
+      discard_rtv_ = kNoView;
       blit_ = false;
       pipeline_ = nullptr;
+      depth_known_ = false;
+      index_known_ = false;
       std::memset(draw_constants_, 0, sizeof(draw_constants_));
       viewport_empty_ = false;
 
@@ -976,6 +1317,7 @@ namespace sst::gfx::vulkan
         b = {};
 
       strides_lost_ = false;
+      dispatched_ = false;
 
       if (dev_.has_sets())
         fn_.vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_GRAPHICS, dev_.layout(), 0, kSets, dev_.sets(), 0, nullptr);
@@ -983,19 +1325,38 @@ namespace sst::gfx::vulkan
       // Dynamic state every pipeline has: start from D3D12's defaults
       const float zero[4] = {0, 0, 0, 0};
       fn_.vkCmdSetBlendConstants(cb_, zero);
+      std::memset(blend_, 0, sizeof(blend_));
+      blend_known_ = true;
+      constants_pushed_ = false;
       topology_ = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
       fn_.vkCmdSetPrimitiveTopology(cb_, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-      fn_.vkCmdSetPrimitiveRestartEnable(cb_, VK_FALSE);
+      if (!dev_.moltenvk())
+        fn_.vkCmdSetPrimitiveRestartEnable(cb_, VK_FALSE);
+
       restart_ = 0;
       const VkViewport vp = {0, 0, 1, 1, 0, 1};
       fn_.vkCmdSetViewport(cb_, 0, 1, &vp);
       const VkRect2D sc = {{0, 0}, {1, 1}};
       fn_.vkCmdSetScissor(cb_, 0, 1, &sc);
+      viewport_ = vp;
+      viewport_known_ = true;
+      scissor_ = sc;
+      scissor_known_ = true;
     }
 
     void VulkanCommandList::End()
     {
       EndRendering();
+      FlushClears();
+
+      // Compute output (memexport, vertex decode): read by the frame's draws, copies and dispatches after this list
+      if (dispatched_)
+      {
+        VkMemoryBarrier cb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        cb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        cb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        fn_.vkCmdPipelineBarrier(cb_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cb, 0, nullptr, 0, nullptr);
+      }
 
       // Readback buffers (timestamps, captures) are read by the CPU once the fence passes
       VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1010,6 +1371,7 @@ namespace sst::gfx::vulkan
       auto &t = static_cast<VulkanTexture &>(texture);
       const Sync a = MapState(before), b = MapState(after);
       EndRendering();
+      FlushClears(t.image);
       VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       ib.srcAccessMask = a.access;
       ib.dstAccessMask = b.access;
@@ -1017,6 +1379,7 @@ namespace sst::gfx::vulkan
       ib.newLayout = b.layout;
       ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       ib.image = t.image;
+
       ib.subresourceRange = {t.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
       fn_.vkCmdPipelineBarrier(cb_, a.stage, b.stage, 0, 0, nullptr, 0, nullptr, 1, &ib);
     }
@@ -1063,13 +1426,87 @@ namespace sst::gfx::vulkan
       depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
       depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      VkRenderingAttachmentInfo stencil = depth;
+
+      // A clear kept for this pass: its load does it (only when the pass covers the whole target)
+      const auto same = [](VkExtent2D a, VkExtent2D b)
+      { return a.width == b.width && a.height == b.height; };
+
+      // (a clear kept for another view of an image this pass uses - a slice, or the other kind of target: done first)
+      {
+        const auto other_view = [&](const PendingClear &p)
+        { return (has_c && p.target.image == c.image && !(p.view == rtv && !p.depth)) || (has_d && p.target.image == d.image && !(p.view == dsv && p.depth)); };
+
+        if (std::any_of(pending_clears_.begin(), pending_clears_.end(), other_view))
+        {
+          if (has_c)
+            FlushClears(c.image);
+
+          if (has_d)
+            FlushClears(d.image);
+        }
+      }
+
+      if (has_c)
+      {
+        if (PendingClear *p = FindClear(rtv, false))
+        {
+          if (same(extent, c.extent) && p->target.view == c.view)
+          {
+            color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            color.clearValue = p->value;
+            pending_clears_.erase(pending_clears_.begin() + (p - pending_clears_.data()));
+          }
+          else
+          {
+            FlushClears();
+          }
+        }
+      }
+
+      // A pass that starts with a copy over the whole target: nothing to load
+      if (has_c && rtv == discard_rtv_ && color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && same(extent, c.extent))
+      {
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ++discarded_loads_;
+      }
+
+      discard_rtv_ = kNoView;
+
+      if (has_d)
+      {
+        if (PendingClear *p = FindClear(dsv, true))
+        {
+          if (same(extent, d.extent) && p->target.view == d.view)
+          {
+            if (p->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+            {
+              depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+              depth.clearValue = p->value;
+            }
+
+            if (p->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)
+            {
+              stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+              stencil.clearValue = p->value;
+            }
+
+            pending_clears_.erase(pending_clears_.begin() + (p - pending_clears_.data()));
+          }
+          else
+          {
+            FlushClears();
+          }
+        }
+      }
+
       VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
       ri.renderArea = {{0, 0}, extent};
       ri.layerCount = 1;
       ri.colorAttachmentCount = has_c ? 1 : 0;
       ri.pColorAttachments = has_c ? &color : nullptr;
       ri.pDepthAttachment = has_d && (d.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &depth : nullptr;
-      ri.pStencilAttachment = has_d && (d.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &depth : nullptr;
+      ri.pStencilAttachment = has_d && (d.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &stencil : nullptr;
       fn_.vkCmdBeginRendering(cb_, &ri);
       rendering_ = true;
       cur_rtv_ = has_c ? rtv : kNoView;
@@ -1085,6 +1522,82 @@ namespace sst::gfx::vulkan
       fn_.vkCmdEndRendering(cb_);
       rendering_ = false;
       cur_rtv_ = cur_dsv_ = kNoView;
+    }
+
+    VulkanCommandList::PendingClear *VulkanCommandList::FindClear(uint32_t view, bool depth)
+    {
+      for (PendingClear &c : pending_clears_)
+      {
+        if (c.view == view && c.depth == depth)
+          return &c;
+      }
+
+      return nullptr;
+    }
+
+    void VulkanCommandList::RunClear(const PendingClear &c)
+    {
+      // A pass of its own whose load clears (no read of the old contents) - outside any other pass
+      VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+      a.imageView = c.target.view;
+      a.imageLayout = c.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      a.clearValue = c.value;
+      VkRenderingAttachmentInfo depth = a, stencil = a;
+
+      if (c.depth)
+      {
+        if (!(c.aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+          depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+        if (!(c.aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
+          stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      }
+
+      VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+      ri.renderArea = {{0, 0}, c.target.extent};
+      ri.layerCount = 1;
+      ri.colorAttachmentCount = c.depth ? 0 : 1;
+      ri.pColorAttachments = c.depth ? nullptr : &a;
+      ri.pDepthAttachment = c.depth && (c.target.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &depth : nullptr;
+      ri.pStencilAttachment = c.depth && (c.target.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &stencil : nullptr;
+      fn_.vkCmdBeginRendering(cb_, &ri);
+      fn_.vkCmdEndRendering(cb_);
+    }
+
+    void VulkanCommandList::FlushClears(VkImage image)
+    {
+      if (pending_clears_.empty())
+        return;
+
+      if (image && sst::cvars::vk_clears_per_image.Get())
+      {
+        // Only this image's: the others don't depend on what is recorded before their target is next used
+        const auto mine = [image](const PendingClear &c)
+        { return c.target.image == image; };
+
+        if (std::none_of(pending_clears_.begin(), pending_clears_.end(), mine))
+          return;
+
+        EndRendering();
+
+        for (const PendingClear &c : pending_clears_)
+        {
+          if (mine(c))
+            RunClear(c);
+        }
+
+        std::erase_if(pending_clears_, mine);
+        return;
+      }
+
+      EndRendering();
+
+      for (const PendingClear &c : pending_clears_)
+        RunClear(c);
+
+      pending_clears_.clear();
     }
 
     void VulkanCommandList::SetTargets(uint32_t rtv, uint32_t dsv)
@@ -1112,7 +1625,7 @@ namespace sst::gfx::vulkan
 
       const int restart = pipeline_->strip_cut && IsStrip(topology_) ? 1 : 0;
 
-      if (restart != restart_)
+      if (restart != restart_ && !dev_.moltenvk())
       {
         fn_.vkCmdSetPrimitiveRestartEnable(cb_, restart ? VK_TRUE : VK_FALSE);
         restart_ = restart;
@@ -1123,6 +1636,21 @@ namespace sst::gfx::vulkan
 
     namespace
     {
+      // A clear of the whole target (no rectangles, or one covering it)
+      bool WholeTarget(const D3D12_RECT *rects, uint32_t count, VkExtent2D extent)
+      {
+        if (!count)
+          return true;
+
+        for (uint32_t i = 0; i < count; ++i)
+        {
+          if (rects[i].left <= 0 && rects[i].top <= 0 && rects[i].right >= LONG(extent.width) && rects[i].bottom >= LONG(extent.height))
+            return true;
+        }
+
+        return false;
+      }
+
       // Clear rectangles in the render area (D3D12 clips them to the view)
       uint32_t ClearRects(const D3D12_RECT *rects, uint32_t count, VkExtent2D area, std::vector<VkClearRect> &out)
       {
@@ -1147,16 +1675,41 @@ namespace sst::gfx::vulkan
       }
     }
 
+    void VulkanCommandList::DiscardNext(uint32_t rtv, const D3D12_RECT &covered)
+    {
+      const TargetView &tv = dev_.Rtv(rtv);
+
+      // (not while its pass is open: what was drawn is in tile memory, and the flag would outlive the copy)
+      discard_rtv_ = sst::cvars::vk_discard_loads.Get() && tv.view && !(rendering_ && cur_rtv_ == rtv) && WholeTarget(&covered, 1, tv.extent) ? rtv : kNoView;
+    }
+
     void VulkanCommandList::ClearRtv(uint32_t rtv, const float color[4], const D3D12_RECT *rects, uint32_t rect_count)
     {
       if (!dev_.Rtv(rtv).view)
         return;
 
       const bool inside = rendering_ && cur_rtv_ == rtv;
+      const TargetView &tv = dev_.Rtv(rtv);
+
+      if (!inside && sst::cvars::vk_deferred_clears.Get() && WholeTarget(rects, rect_count, tv.extent))
+      {
+        PendingClear *p = FindClear(rtv, false);
+
+        if (!p)
+        {
+          pending_clears_.push_back({rtv, false, tv, VK_IMAGE_ASPECT_COLOR_BIT, {}});
+          p = &pending_clears_.back();
+        }
+
+        p->target = tv;
+        std::memcpy(p->value.color.float32, color, sizeof(float) * 4);
+        return;
+      }
 
       if (!inside)
       {
         EndRendering();
+        FlushClears(tv.image);
         BeginRendering(rtv, kNoView);
       }
 
@@ -1195,9 +1748,33 @@ namespace sst::gfx::vulkan
 
       const bool inside = rendering_ && cur_dsv_ == dsv;
 
+      if (!inside && sst::cvars::vk_deferred_clears.Get() && WholeTarget(rects, rect_count, d.extent))
+      {
+        PendingClear *p = FindClear(dsv, true);
+
+        if (!p)
+        {
+          pending_clears_.push_back({dsv, true, d, 0, {}});
+          p = &pending_clears_.back();
+        }
+
+        // (a later clear of one aspect keeps the other's earlier one)
+        p->target = d;
+        p->aspect |= aspect;
+
+        if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+          p->value.depthStencil.depth = depth;
+
+        if (aspect & VK_IMAGE_ASPECT_STENCIL_BIT)
+          p->value.depthStencil.stencil = stencil;
+
+        return;
+      }
+
       if (!inside)
       {
         EndRendering();
+        FlushClears(d.image);
         BeginRendering(kNoView, dsv);
       }
 
@@ -1224,6 +1801,12 @@ namespace sst::gfx::vulkan
         return;
 
       const VkViewport vp = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, std::clamp(v.MinDepth, 0.0f, 1.0f), std::clamp(v.MaxDepth, 0.0f, 1.0f)};
+
+      if (viewport_known_ && std::memcmp(&vp, &viewport_, sizeof(vp)) == 0)
+        return;
+
+      viewport_ = vp;
+      viewport_known_ = true;
       fn_.vkCmdSetViewport(cb_, 0, 1, &vp);
     }
 
@@ -1231,6 +1814,12 @@ namespace sst::gfx::vulkan
     {
       const int32_t l = std::max<int32_t>(rect.left, 0), t = std::max<int32_t>(rect.top, 0);
       const VkRect2D sc = {{l, t}, {uint32_t(std::max<int32_t>(rect.right - l, 0)), uint32_t(std::max<int32_t>(rect.bottom - t, 0))}};
+
+      if (scissor_known_ && std::memcmp(&sc, &scissor_, sizeof(sc)) == 0)
+        return;
+
+      scissor_ = sc;
+      scissor_known_ = true;
       fn_.vkCmdSetScissor(cb_, 0, 1, &sc);
     }
 
@@ -1248,6 +1837,7 @@ namespace sst::gfx::vulkan
       {
         // Back from a blit, which overwrote the draw constants
         fn_.vkCmdPushConstants(cb_, dev_.layout(), kStages, 0, sizeof(draw_constants_), draw_constants_);
+        constants_pushed_ = true;
       }
 
       blit_ = blit;
@@ -1256,8 +1846,41 @@ namespace sst::gfx::vulkan
     void VulkanCommandList::SetPipeline(Pipeline &pipeline)
     {
       auto &p = static_cast<VulkanPipeline &>(pipeline);
+
+      // (the same pipeline again: nothing changes, and each bind costs MoltenVK encoding time)
+      if (pipeline_ == &p && sst::cvars::vk_skip_redundant.Get())
+        return;
+
       fn_.vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
       pipeline_ = &p;
+
+      if (p.dynamic_depth)
+      {
+        // (the values persist across binds of pipelines that all have them dynamic: only changes are set)
+        const Dev::DepthFns &f = dev_.depth_fns();
+        DepthState now = {p.cull, p.front, p.depth_test, p.depth_write, p.depth_op, p.bias_constant, p.bias_clamp, p.bias_slope};
+
+        if (!depth_known_ || now.cull != depth_.cull)
+          f.cull(cb_, now.cull);
+
+        if (!depth_known_ || now.front != depth_.front)
+          f.front(cb_, now.front);
+
+        if (!depth_known_ || now.test != depth_.test)
+          f.test(cb_, now.test);
+
+        if (!depth_known_ || now.write != depth_.write)
+          f.write(cb_, now.write);
+
+        if (!depth_known_ || now.op != depth_.op)
+          f.op(cb_, now.op);
+
+        if (!depth_known_ || now.bias_constant != depth_.bias_constant || now.bias_clamp != depth_.bias_clamp || now.bias_slope != depth_.bias_slope)
+          f.bias(cb_, now.bias_constant, now.bias_clamp, now.bias_slope);
+
+        depth_ = now;
+        depth_known_ = true;
+      }
 
       if (!p.vertex_input)
       {
@@ -1279,10 +1902,15 @@ namespace sst::gfx::vulkan
 
     void VulkanCommandList::SetDrawConstants(GpuAddress vs, GpuAddress ps, GpuAddress shared)
     {
+      // (unchanged and not overwritten by a blit since: nothing to push)
+      if (constants_pushed_ && !blit_ && draw_constants_[0] == vs && draw_constants_[1] == ps && draw_constants_[2] == shared)
+        return;
+
       draw_constants_[0] = vs;
       draw_constants_[1] = ps;
       draw_constants_[2] = shared;
       fn_.vkCmdPushConstants(cb_, dev_.layout(), kStages, 0, sizeof(draw_constants_), draw_constants_);
+      constants_pushed_ = !blit_;
     }
 
     void VulkanCommandList::SetBlitConstants(const int32_t *values, uint32_t count)
@@ -1290,7 +1918,10 @@ namespace sst::gfx::vulkan
       count = std::min(count, 8u);
 
       if (count)
+      {
         fn_.vkCmdPushConstants(cb_, dev_.layout(), kStages, 0, count * 4, values);
+        constants_pushed_ = false; // (over the draw constants)
+      }
     }
 
     void VulkanCommandList::SetBlitSource(uint32_t srv)
@@ -1315,6 +1946,10 @@ namespace sst::gfx::vulkan
 
     void VulkanCommandList::SetIndexBuffer(GpuAddress address, uint32_t /*size*/, DXGI_FORMAT format)
     {
+      // (the same index buffer again: nothing to bind)
+      if (index_known_ && index_address_ == address && index_format_ == format && sst::cvars::vk_skip_redundant.Get())
+        return;
+
       VkDeviceSize offset = 0;
       VulkanBuffer *b = dev_.FindBuffer(address, &offset);
 
@@ -1322,6 +1957,9 @@ namespace sst::gfx::vulkan
         return;
 
       fn_.vkCmdBindIndexBuffer(cb_, b->buffer, offset, format == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+      index_known_ = true;
+      index_address_ = address;
+      index_format_ = format;
     }
 
     void VulkanCommandList::SetTopology(D3D_PRIMITIVE_TOPOLOGY topology)
@@ -1350,7 +1988,15 @@ namespace sst::gfx::vulkan
       auto &t = static_cast<VulkanTexture &>(dst);
       auto &b = static_cast<VulkanBuffer &>(src);
       EndRendering();
-      const uint32_t mip = subresource % t.mips, layer = subresource / t.mips;
+      FlushClears(t.image);
+
+      // (subresources are numbered with the mip count asked for, which CreateTexture may have cut)
+      const uint32_t asked_mips = std::max<uint32_t>(t.desc.MipLevels, t.mips);
+      const uint32_t mip = subresource % asked_mips, layer = subresource / asked_mips;
+
+      if (mip >= t.mips)
+        return;
+
       const FormatInfo fi = dev_.Format(footprint.Footprint.Format);
       const uint32_t texel_bytes = std::max(fi.bytes, 1u);
       VkBufferImageCopy r = {};
@@ -1372,6 +2018,36 @@ namespace sst::gfx::vulkan
       EndRendering();
       const VkBufferCopy r = {src_offset, dst_offset, size};
       fn_.vkCmdCopyBuffer(cb_, static_cast<VulkanBuffer &>(src).buffer, static_cast<VulkanBuffer &>(dst).buffer, 1, &r);
+    }
+
+    // Push constants: the buffers' device addresses in order (memexport_gpu_kernel.h's MxPush); 64 threads a group
+    void VulkanCommandList::Dispatch(void *kernel, const GpuAddress *buffers, uint32_t count, uint32_t threads, bool barrier)
+    {
+      if (!kernel || !threads || !count || count > 4)
+        return;
+
+      EndRendering();
+
+      // (the first waits for the list's copies; later ones for earlier dispatches only when they read their output)
+      if (!dispatched_ || barrier)
+      {
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = dispatched_ ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        const VkPipelineStageFlags src = dispatched_ ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        fn_.vkCmdPipelineBarrier(cb_, src, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+      }
+
+      dispatched_ = true;
+      uint64_t push[4] = {};
+
+      for (uint32_t i = 0; i < count; ++i)
+        push[i] = buffers[i];
+
+      fn_.vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, static_cast<VkPipeline>(kernel));
+      fn_.vkCmdPushConstants(cb_, dev_.compute_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+      fn_.vkCmdDispatch(cb_, (threads + 63) / 64, 1, 1);
+      constants_pushed_ = false; // (another layout's push constants: the draws' are pushed again)
     }
 
     void VulkanCommandList::CopyBufferAll(Buffer &dst, Buffer &src)
@@ -1425,10 +2101,35 @@ namespace sst::gfx::vulkan
           dev_.fn().vkDestroyPipelineCache(dev_.device(), cache_, nullptr);
       }
 
+      // Opening the cache file can hang: a marker file is left while it opens (the next launch starts a new cache), files over kMaxFileBytes start over, and the open runs on its own thread with a kOpenTimeout
+      static constexpr size_t kMaxFileBytes = 192ull << 20;
+      // (an open that times out gets a new, empty cache for this session, so its pipelines are kept for the next launch)
+      static constexpr auto kOpenTimeout = std::chrono::seconds(20);
+
       bool Open()
       {
-        std::vector<uint8_t> blob;
+        std::error_code ec;
+        const auto marker = std::filesystem::path(path_).concat(".opening");
 
+        if (std::filesystem::exists(marker, ec))
+        {
+          REXLOG_WARN("[sst-native] pipeline cache {}: the last launch never finished opening it; starting a new one", path_.string());
+          std::filesystem::remove(path_, ec);
+          std::filesystem::remove(marker, ec);
+        }
+
+        if (!sst::cvars::pipeline_cache_file.Get())
+          std::filesystem::remove(path_, ec);
+
+        std::vector<uint8_t> blob;
+        const auto file_size = std::filesystem::file_size(path_, ec);
+
+        if (!ec && file_size > kMaxFileBytes)
+        {
+          REXLOG_WARN("[sst-native] pipeline cache {} is {} MB (over {} MB); starting a new one", path_.string(), file_size >> 20, kMaxFileBytes >> 20);
+          std::filesystem::remove(path_, ec);
+        }
+        else
         {
           std::ifstream in(path_, std::ios::binary);
 
@@ -1436,7 +2137,7 @@ namespace sst::gfx::vulkan
             blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
 
-        // The header names the driver it came from (a cache from another GPU or driver is started over; drivers vary in how well they check this themselves)
+        // The header names the driver it came from (a cache from another GPU or driver starts over)
         const VkPhysicalDeviceProperties &pp = dev_.physical_properties();
 
         if (blob.size() >= 16 + VK_UUID_SIZE)
@@ -1455,25 +2156,139 @@ namespace sst::gfx::vulkan
           blob.clear();
         }
 
-        VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        ci.initialDataSize = blob.size();
-        ci.pInitialData = blob.empty() ? nullptr : blob.data();
+        if (dev_.moltenvk() && !sst::cvars::mvk_pipeline_cache.Get())
+          blob.clear(); // (not used there: see Create)
 
-        if (dev_.fn().vkCreatePipelineCache(dev_.device(), &ci, nullptr, &cache_) != VK_SUCCESS)
+        REXLOG_INFO("[sst-native] pipeline cache: opening {} ({} KB)", path_.string(), blob.size() >> 10);
+
+        if (!blob.empty())
         {
-          ci.initialDataSize = 0;
-          ci.pInitialData = nullptr;
-          blob.clear();
-
-          if (dev_.fn().vkCreatePipelineCache(dev_.device(), &ci, nullptr, &cache_) != VK_SUCCESS)
-          {
-            REXLOG_WARN("[sst-native] pipeline cache unavailable");
-            return false;
-          }
+          std::ofstream(marker, std::ios::binary | std::ios::trunc) << "1";
         }
 
-        file_bytes_ = blob.size();
-        REXLOG_INFO("[sst-native] pipeline cache: {} ({} KB)", path_.string(), blob.size() >> 10);
+        // (shared with the opening thread, which may outlive this object if it hangs)
+        struct OpenState
+        {
+          std::mutex m;
+          std::condition_variable cv;
+          bool done = false, abandoned = false;
+          VkPipelineCache cache = VK_NULL_HANDLE;
+        };
+
+        auto st = std::make_shared<OpenState>();
+        const auto fn = dev_.fn().vkCreatePipelineCache;
+        const auto destroy = dev_.fn().vkDestroyPipelineCache;
+        const VkDevice device = dev_.device();
+        auto data = std::make_shared<std::vector<uint8_t>>(std::move(blob));
+        const auto t0 = std::chrono::steady_clock::now();
+
+        std::thread(
+            [st, data, fn, destroy, device, t0]
+            {
+              VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+              ci.initialDataSize = data->size();
+              ci.pInitialData = data->empty() ? nullptr : data->data();
+              VkPipelineCache c = VK_NULL_HANDLE;
+
+              if (fn(device, &ci, nullptr, &c) != VK_SUCCESS)
+              {
+                c = VK_NULL_HANDLE;
+
+                if (!data->empty())
+                {
+                  ci.initialDataSize = 0;
+                  ci.pInitialData = nullptr;
+
+                  if (fn(device, &ci, nullptr, &c) != VK_SUCCESS)
+                    c = VK_NULL_HANDLE;
+                }
+              }
+
+              std::lock_guard lock(st->m);
+
+              if (st->abandoned)
+              {
+                REXLOG_INFO("[sst-native] pipeline cache: the abandoned open finished after {:.1f} s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+
+                if (c)
+                  destroy(device, c, nullptr);
+                return;
+              }
+
+              st->cache = c;
+              st->done = true;
+              st->cv.notify_all();
+            })
+            .detach();
+
+        {
+          std::unique_lock lock(st->m);
+
+          if (!st->cv.wait_for(lock, kOpenTimeout, [&]
+                               { return st->done; }))
+          {
+            st->abandoned = true;
+            lock.unlock();
+            REXLOG_WARN("[sst-native] pipeline cache {}: still opening after {} s; starting a new one for this session (it replaces the file when saved)", path_.string(), std::chrono::duration_cast<std::chrono::seconds>(kOpenTimeout).count());
+
+            // A new, empty cache (made on its own thread too: if this one hangs as well, the session goes on without one)
+            auto fresh = std::make_shared<OpenState>();
+            std::thread(
+                [fresh, fn, destroy, device]
+                {
+                  VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+                  VkPipelineCache c = VK_NULL_HANDLE;
+
+                  if (fn(device, &ci, nullptr, &c) != VK_SUCCESS)
+                    c = VK_NULL_HANDLE;
+
+                  std::lock_guard l(fresh->m);
+
+                  if (fresh->abandoned)
+                  {
+                    if (c)
+                      destroy(device, c, nullptr);
+                    return;
+                  }
+
+                  fresh->cache = c;
+                  fresh->done = true;
+                  fresh->cv.notify_all();
+                })
+                .detach();
+
+            std::unique_lock fl(fresh->m);
+
+            if (!fresh->cv.wait_for(fl, std::chrono::seconds(2), [&]
+                                    { return fresh->done; }) ||
+                !fresh->cache)
+            {
+              fresh->abandoned = true;
+              REXLOG_WARN("[sst-native] pipeline cache: a new one couldn't be made either; going on without it (the file is started over next launch)");
+              return false; // (the marker stays: the next launch removes the file)
+            }
+
+            cache_ = fresh->cache;
+            fl.unlock();
+            std::filesystem::remove(marker, ec); // (this session's cache replaces the file when saved, after its first pipeline)
+            file_bytes_ = 0;
+            return true;
+          }
+
+          cache_ = st->cache;
+        }
+
+        std::filesystem::remove(marker, ec);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        if (!cache_)
+        {
+          REXLOG_WARN("[sst-native] pipeline cache unavailable");
+          return false;
+        }
+
+        file_bytes_ = data->size();
+        REXLOG_INFO("[sst-native] pipeline cache: {} ({} KB, opened in {:.0f} ms)", path_.string(), data->size() >> 10, ms);
         return true;
       }
 
@@ -1485,9 +2300,11 @@ namespace sst::gfx::vulkan
 
       PipelineRef Create(const std::wstring &, const PipelineDesc &desc, int32_t *error) override
       {
-        PipelineRef p = dev_.BuildPipeline(desc, cache_, error);
+        // MoltenVK keeps every shader's Metal source (LZFSE-compressed), so later runs skip SPIR-V -> MSL for shaders seen before (sst_mvk_pipeline_cache)
+        const bool use = !dev_.moltenvk() || sst::cvars::mvk_pipeline_cache.Get();
+        PipelineRef p = dev_.BuildPipeline(desc, use ? cache_ : VK_NULL_HANDLE, error);
 
-        if (p)
+        if (p && use)
           dirty_.store(true, std::memory_order_release);
 
         return p;
@@ -1503,7 +2320,19 @@ namespace sst::gfx::vulkan
         if (dev_.fn().vkGetPipelineCacheData(dev_.device(), cache_, &size, nullptr) != VK_SUCCESS || !size)
           return 0;
 
-        std::vector<uint8_t> data(size);
+        // (under memory pressure this can throw std::bad_alloc on the saving thread: the save is skipped and tried later)
+        std::vector<uint8_t> data;
+
+        try
+        {
+          data.resize(size);
+        }
+        catch (const std::bad_alloc &)
+        {
+          dirty_ = true;
+          REXLOG_WARN("[sst-native] pipeline cache: no memory for saving it now ({} KB); later", size >> 10);
+          return 0;
+        }
 
         if (dev_.fn().vkGetPipelineCacheData(dev_.device(), cache_, &size, data.data()) != VK_SUCCESS)
           return 0;
@@ -1556,6 +2385,10 @@ namespace sst::gfx::vulkan
         return; // (Initialize failed before anything was created)
 
       fn_.vkDeviceWaitIdle(device_);
+      kernels_.reset();
+
+      if (compute_layout_)
+        fn_.vkDestroyPipelineLayout(device_, compute_layout_, nullptr);
 
       // Everything retired can go now
       std::vector<std::pair<uint64_t, std::function<void()>>> garbage;
@@ -1596,12 +2429,17 @@ namespace sst::gfx::vulkan
         fn_.vkDestroySemaphore(device_, timeline_, nullptr);
 
       if (allocator_)
+      {
+        if (big_pool_)
+          vmaDestroyPool(allocator_, big_pool_);
+
         vmaDestroyAllocator(allocator_);
+      }
     }
 
     bool Dev::Load()
     {
-      const auto &ifn = vk_.vulkan_instance()->functions();
+      const auto &ifn = vk_.GetVulkanInstance()->GetFunctions();
       PFN_vkGetDeviceProcAddr gdpa = ifn.vkGetDeviceProcAddr;
       bool ok = true;
 
@@ -1640,19 +2478,37 @@ namespace sst::gfx::vulkan
       SST_VK_FUNCTIONS(SST_VK_LOAD)
 #undef SST_VK_LOAD
 
-      if (vk_.vulkan_instance()->extensions().ext_EXT_debug_utils)
-        fn_.vkCmdInsertDebugUtilsLabelEXT = reinterpret_cast<PFN_vkCmdInsertDebugUtilsLabelEXT>(ifn.vkGetInstanceProcAddr(vk_.vulkan_instance()->instance(), "vkCmdInsertDebugUtilsLabelEXT"));
+      {
+        auto opt = [&](const char *core, const char *ext)
+        {
+          PFN_vkVoidFunction f = gdpa(device_, core);
+          return f ? f : gdpa(device_, ext);
+        };
+
+        depth_fns_.cull = reinterpret_cast<PFN_vkCmdSetCullMode>(opt("vkCmdSetCullMode", "vkCmdSetCullModeEXT"));
+        depth_fns_.front = reinterpret_cast<PFN_vkCmdSetFrontFace>(opt("vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT"));
+        depth_fns_.test = reinterpret_cast<PFN_vkCmdSetDepthTestEnable>(opt("vkCmdSetDepthTestEnable", "vkCmdSetDepthTestEnableEXT"));
+        depth_fns_.write = reinterpret_cast<PFN_vkCmdSetDepthWriteEnable>(opt("vkCmdSetDepthWriteEnable", "vkCmdSetDepthWriteEnableEXT"));
+        depth_fns_.op = reinterpret_cast<PFN_vkCmdSetDepthCompareOp>(opt("vkCmdSetDepthCompareOp", "vkCmdSetDepthCompareOpEXT"));
+        depth_fns_.bias = reinterpret_cast<PFN_vkCmdSetDepthBias>(gdpa(device_, "vkCmdSetDepthBias"));
+      }
+
+      image_format_properties_ = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(ifn.vkGetInstanceProcAddr(vk_.GetVulkanInstance()->GetInstance(), "vkGetPhysicalDeviceImageFormatProperties"));
+      mvk_performance_ = ifn.vkGetInstanceProcAddr(vk_.GetVulkanInstance()->GetInstance(), "vkGetPerformanceStatisticsMVK"); // (null elsewhere)
+
+      if (vk_.GetVulkanInstance()->GetExtensions().ext_EXT_debug_utils)
+        fn_.vkCmdInsertDebugUtilsLabelEXT = reinterpret_cast<PFN_vkCmdInsertDebugUtilsLabelEXT>(ifn.vkGetInstanceProcAddr(vk_.GetVulkanInstance()->GetInstance(), "vkCmdInsertDebugUtilsLabelEXT"));
 
       return ok;
     }
 
     bool Dev::Initialize()
     {
-      device_ = vk_.device();
-      family_ = vk_.queue_family_graphics_compute();
-      const auto &p = vk_.properties();
-      const auto &ifn = vk_.vulkan_instance()->functions();
-      ifn.vkGetPhysicalDeviceProperties(vk_.physical_device(), &physical_properties_);
+      device_ = vk_.GetDevice();
+      family_ = vk_.GetQueueFamilyGraphicsCompute();
+      const auto &p = vk_.GetProperties();
+      const auto &ifn = vk_.GetVulkanInstance()->GetFunctions();
+      ifn.vkGetPhysicalDeviceProperties(vk_.GetPhysicalDevice(), &physical_properties_);
 
       // What the translated shaders and this backend rely on
       struct Need
@@ -1676,7 +2532,7 @@ namespace sst::gfx::vulkan
       {
         if (!n.have)
         {
-          REXLOG_ERROR("[sst-native] Vulkan: {} lacks {} (needed by the native renderer). Is the SDK patched (rexglue-sst.patch)?", p.deviceName, n.what);
+          REXLOG_ERROR("[sst-native] Vulkan: {} lacks {} (needed by the native renderer: an older graphics driver, or an SDK built without the edits of sdk/)", p.deviceName, n.what);
           ok = false;
         }
       }
@@ -1687,16 +2543,53 @@ namespace sst::gfx::vulkan
       loaded_ = true;
 
       uint32_t families = 0;
-      ifn.vkGetPhysicalDeviceQueueFamilyProperties(vk_.physical_device(), &families, nullptr);
+      ifn.vkGetPhysicalDeviceQueueFamilyProperties(vk_.GetPhysicalDevice(), &families, nullptr);
       std::vector<VkQueueFamilyProperties> fp(families);
-      ifn.vkGetPhysicalDeviceQueueFamilyProperties(vk_.physical_device(), &families, fp.data());
+      ifn.vkGetPhysicalDeviceQueueFamilyProperties(vk_.GetPhysicalDevice(), &families, fp.data());
 
       if (family_ < families)
         timestamp_bits_ = fp[family_].timestampValidBits;
 
       timestamp_period_ = physical_properties_.limits.timestampPeriod;
 
-      allocator_ = rex::ui::vulkan::CreateVmaAllocator(&vk_, false);
+      allocator_ = rex::gpu::vulkan::CreateVMAAllocator(&vk_, false);
+      moltenvk_ = vk_.GetProperties().driverID == VK_DRIVER_ID_MOLTENVK;
+#if defined(__APPLE__)
+      moltenvk_ = true; // (Vulkan on Apple is MoltenVK; the driver ID isn't always filled in)
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      {
+        // iOS: textures (all but render targets) come out of 64 MB Metal heaps, a few made now, at start-up.
+        // Metal stops making separate 16 MB textures after a few courts (fragmented address space, memory still free): heaps made early keep room for them
+        VkImageCreateInfo sample = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        sample.imageType = VK_IMAGE_TYPE_2D;
+        sample.format = VK_FORMAT_R8G8B8A8_UNORM;
+        sample.extent = {2048, 2048, 1};
+        sample.mipLevels = 12;
+        sample.arrayLayers = 1;
+        sample.samples = VK_SAMPLE_COUNT_1_BIT;
+        sample.tiling = VK_IMAGE_TILING_OPTIMAL;
+        sample.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo sai = {};
+        sai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        uint32_t type = 0;
+
+        if (vmaFindMemoryTypeIndexForImageInfo(allocator_, &sample, &sai, &type) == VK_SUCCESS)
+        {
+          VmaPoolCreateInfo pi = {};
+          pi.memoryTypeIndex = type;
+          pi.blockSize = 64ull << 20;
+          pi.minBlockCount = 6; // (a court's textures fit: making more later is what fails in a long session)
+          pi.maxBlockCount = 0; // (more as needed)
+
+          if (vmaCreatePool(allocator_, &pi, &big_pool_) != VK_SUCCESS)
+            big_pool_ = nullptr;
+
+          REXLOG_INFO("[sst-native] Vulkan: textures from 64 MB heaps ({} made at start-up){}", pi.minBlockCount, big_pool_ ? "" : ": failed");
+        }
+      }
+#endif
 
       if (!allocator_)
         return false;
@@ -1715,6 +2608,61 @@ namespace sst::gfx::vulkan
         d24s8_ = VK_FORMAT_D32_SFLOAT_S8_UINT;
 
       REXLOG_INFO("[sst-native] Vulkan device: {} (Vulkan {}.{}.{}, driver {:08X}){}", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion, d24s8_ != VK_FORMAT_D24_UNORM_S8_UINT ? ", D24S8 targets as D32S8" : "");
+
+      if (!CreateCompute())
+        REXLOG_INFO("[sst-native] Vulkan: no compute kernels (the GPU lacks subgroup arithmetic in compute shaders): memory-export shaders stay on the CPU");
+
+      return true;
+    }
+
+    bool Dev::CreateCompute()
+    {
+      const auto &ifn = vk_.GetVulkanInstance()->GetFunctions();
+      VkPhysicalDeviceSubgroupProperties sp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+      VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      p2.pNext = &sp;
+      ifn.vkGetPhysicalDeviceProperties2(vk_.GetPhysicalDevice(), &p2);
+      constexpr VkSubgroupFeatureFlags kNeed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT; // (WaveIsFirstLane, WaveActiveSum)
+
+      if (!(sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (sp.supportedOperations & kNeed) != kNeed)
+        return false;
+
+      const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+      VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      li.pushConstantRangeCount = 1;
+      li.pPushConstantRanges = &range;
+
+      if (fn_.vkCreatePipelineLayout(device_, &li, nullptr, &compute_layout_) != VK_SUCCESS)
+      {
+        compute_layout_ = VK_NULL_HANDLE;
+        return false;
+      }
+
+      // (the pipelines live until the device: destroyed with kernels_ after the device is idle)
+      kernels_ = std::make_unique<HlslKernels>(ShaderFormat::kSpirv, "Vulkan", [this](const std::vector<uint8_t> &code, const std::string &entry, std::string &error) -> std::shared_ptr<void>
+                                               {
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = code.size();
+        mi.pCode = reinterpret_cast<const uint32_t *>(code.data());
+        VkShaderModule module = VK_NULL_HANDLE;
+
+        if (fn_.vkCreateShaderModule(device_, &mi, nullptr, &module) != VK_SUCCESS)
+          return error = "vkCreateShaderModule failed", nullptr;
+
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = module;
+        ci.stage.pName = entry.c_str();
+        ci.layout = compute_layout_;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        const VkResult r = fn_.vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+        fn_.vkDestroyShaderModule(device_, module, nullptr);
+
+        if (r != VK_SUCCESS)
+          return error = "vkCreateComputePipelines failed (" + std::to_string(int32_t(r)) + ")", nullptr;
+
+        return std::shared_ptr<void>(pipeline, [this](void *p) { fn_.vkDestroyPipeline(device_, static_cast<VkPipeline>(p), nullptr); }); });
       return true;
     }
 
@@ -1726,7 +2674,7 @@ namespace sst::gfx::vulkan
       if (fresh)
       {
         VkFormatProperties props = {};
-        vk_.vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(vk_.physical_device(), f, &props);
+        vk_.GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceFormatProperties(vk_.GetPhysicalDevice(), f, &props);
         it->second = props.optimalTilingFeatures;
       }
 
@@ -2019,9 +2967,17 @@ namespace sst::gfx::vulkan
         for (auto it = garbage_.begin(); it != garbage_.end(); ++it)
         {
           if (it->first <= done)
+          {
             ready.push_back(std::move(it->second));
+          }
           else
-            *keep++ = std::move(*it);
+          {
+            // (never onto itself: libc++ empties a std::function moved onto itself, and calling it throws bad_function_call)
+            if (keep != it)
+              *keep = std::move(*it);
+
+            ++keep;
+          }
         }
 
         garbage_.erase(keep, garbage_.end());
@@ -2029,6 +2985,164 @@ namespace sst::gfx::vulkan
 
       for (auto &f : ready)
         f();
+    }
+
+    void Dev::FreeReleased()
+    {
+      WaitFence(LastSubmitted());
+
+      bool setup_pending;
+
+      {
+        // (not while setup commands wait to be submitted: they may still use something released since)
+        auto lock = SetupLock();
+        setup_pending = setup_.cb != VK_NULL_HANDLE;
+      }
+
+      if (setup_pending)
+      {
+        Collect();
+        return;
+      }
+
+      std::vector<std::function<void()>> all;
+
+      {
+        std::lock_guard lock(garbage_mutex_);
+        all.reserve(garbage_.size());
+
+        for (auto &g : garbage_)
+          all.push_back(std::move(g.second));
+
+        garbage_.clear();
+      }
+
+      for (auto &f : all)
+        f();
+    }
+
+    // MoltenVK's performance counters (MVK_CONFIG_PERFORMANCE_TRACKING, iOS): MVKPerformanceStatistics, shader part first (mvk_private_api.h, MoltenVK 1.4.1)
+    namespace mvk_perf
+    {
+      struct Tracker
+      {
+        uint32_t count;
+        double latest, previous, average, minimum, maximum;
+      };
+
+      struct Statistics
+      {
+        Tracker shader[11]; // hash, SPIR-V -> MSL, MSL compile, MSL load, compress, decompress, library from cache, function, specialize, pipeline, GLSL
+        Tracker cache[3];
+        Tracker queue[9];
+        Tracker device[1];
+      };
+
+      using Fn = VkResult(VKAPI_PTR *)(VkDevice, Statistics *, size_t *);
+    }
+
+    std::string Dev::CompileStats()
+    {
+      if (!mvk_performance_)
+        return {};
+
+      mvk_perf::Statistics st = {};
+      size_t size = sizeof(st);
+      const VkResult r = reinterpret_cast<mvk_perf::Fn>(mvk_performance_)(device_, &st, &size);
+
+      if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || size < sizeof(st.shader))
+        return {};
+
+      static const char *const kNames[11] = {"hash", "SPIR-V->MSL", "MSL compile", "MSL load", "compress", "decompress", "library", "function", "specialize", "pipeline", "GLSL"};
+      std::string out;
+
+      for (int i = 0; i < 11; ++i)
+      {
+        const mvk_perf::Tracker &t = st.shader[i];
+        const double count = double(t.count), total = double(t.count) * t.average;
+        const double n = count - mvk_last_[i][0], ms = total - mvk_last_[i][1];
+        mvk_last_[i][0] = count, mvk_last_[i][1] = total;
+
+        if (n >= 1)
+          out += std::format("{}{} {:.0f} x {:.1f} ms (max {:.0f})", out.empty() ? "" : ", ", kNames[i], n, ms / n, t.maximum);
+      }
+
+      return out;
+    }
+
+    std::string Dev::SubmitStats()
+    {
+      if (!mvk_performance_)
+        return {};
+
+      mvk_perf::Statistics st = {};
+      size_t size = sizeof(st);
+      const VkResult r = reinterpret_cast<mvk_perf::Fn>(mvk_performance_)(device_, &st, &size);
+
+      if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || size < offsetof(mvk_perf::Statistics, device))
+        return {};
+
+      // (MVKQueuePerformance: retrieve MTLCommandBuffer, encode, wait before encoding, submit + encode, GPU execution, drawable, wait before present, present, frame interval)
+      static const char *const kNames[9] = {"get Metal command buffer", "encode", "wait to encode", "submit (encode included)", "GPU", "drawable", "wait to present", "present", "frame interval"};
+      std::string out;
+
+      for (int i : {3, 1, 0, 2, 4})
+      {
+        const mvk_perf::Tracker &t = st.queue[i];
+        const double count = double(t.count), total = double(t.count) * t.average;
+        const double n = count - mvk_queue_last_[i][0], ms = total - mvk_queue_last_[i][1];
+        mvk_queue_last_[i][0] = count, mvk_queue_last_[i][1] = total;
+
+        if (n >= 1)
+          out += std::format("{}{} {:.0f} x {:.2f} ms", out.empty() ? "" : ", ", kNames[i], n, ms / n);
+      }
+
+      return out;
+    }
+
+    std::string Dev::MemoryStats()
+    {
+      std::string out;
+      VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+      vmaGetHeapBudgets(allocator_, budgets);
+      const VkPhysicalDeviceMemoryProperties *mp = nullptr;
+      vmaGetMemoryProperties(allocator_, &mp);
+
+      for (uint32_t i = 0; mp && i < mp->memoryHeapCount; ++i)
+      {
+        if (!budgets[i].statistics.blockCount && !budgets[i].usage)
+          continue;
+
+        out += std::format("{}heap {}: {} MB in use ({} MB in {} allocations), budget {} MB", out.empty() ? "" : "; ", i, budgets[i].usage >> 20, budgets[i].statistics.allocationBytes >> 20,
+                           budgets[i].statistics.allocationCount, budgets[i].budget >> 20);
+      }
+
+      {
+        std::lock_guard lock(shared_pipelines_mutex_);
+
+        if (shared_builds_)
+          out += std::format("; Metal pipelines {} made, {} reused for other depth / cull states", shared_builds_, shared_hits_);
+      }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      out += std::format("; {} MB left before iOS's memory limit", os_proc_available_memory() >> 20);
+
+      // Where the app's memory is: its whole footprint (what iOS counts) and the C/C++ heap within it
+      {
+        task_vm_info_data_t vi = {};
+        mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+        malloc_statistics_t ms = {};
+        malloc_zone_statistics(nullptr, &ms);
+
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vi), &n) == KERN_SUCCESS)
+          out += std::format(" (footprint {} MB, of it malloc {} MB; address space {} MB)", vi.phys_footprint >> 20, ms.size_in_use >> 20, vi.virtual_size >> 20);
+      }
+
+      if (const uint32_t n = memory_refusals_.load())
+        out += std::format(" ({} textures refused)", n);
+#endif
+
+      return out;
     }
 
     VkCommandBuffer Dev::SetupCommands()
@@ -2154,13 +3268,27 @@ namespace sst::gfx::vulkan
       const uint32_t depth_or_layers = std::max<uint32_t>(desc.DepthOrArraySize, 1);
       uint32_t mips = desc.MipLevels;
 
-      if (!mips) // D3D12: the full chain
       {
+        // The full chain's length for this size (D3D12's MipLevels = 0), capped at what Vulkan allows (Metal returns no texture past it and MoltenVK crashes)
         uint32_t m = std::max({width, height, volume ? depth_or_layers : 1u});
-        mips = 1;
+        uint32_t full = 1;
 
         while (m > 1)
-          m >>= 1, ++mips;
+          m >>= 1, ++full;
+
+        if (!mips)
+          mips = full;
+        else if (mips > full)
+        {
+          {
+            std::lock_guard lock(tables_mutex_);
+
+            if (WarnOnce(0x1D00000000000000ull ^ (uint64_t(width) << 32) ^ (uint64_t(height) << 8) ^ mips))
+              REXLOG_WARN("[sst-native] Vulkan: a {}x{}x{} texture (DXGI {}) asked for {} mips, more than its size has: {} made", width, height, depth_or_layers, uint32_t(desc.Format), mips, full);
+          }
+
+          mips = full;
+        }
       }
 
       VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -2196,16 +3324,148 @@ namespace sst::gfx::vulkan
       VmaAllocationCreateInfo ai = {};
       ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
-      if (rt || ds)
+      // MoltenVK: every texture its own allocation (a VMA block is a 256 MB Metal heap counted in full); big textures on iOS come from the start-up heaps (big_pool_)
+      bool pooled = false;
+
+      if (big_pool_ && !rt && !ds && samples == 1)
+      {
+        const uint64_t texel_bytes = std::max(Format(desc.Format).bytes / std::max(Format(desc.Format).block * Format(desc.Format).block, 1u), 1u);
+        const uint64_t estimate = uint64_t(width) * height * (volume ? depth_or_layers : 1) * ci.arrayLayers * texel_bytes * (mips > 1 ? 4 : 3) / 3;
+        pooled = estimate > 0; // (every sampled texture: Metal refuses small separate ones too under pressure)
+      }
+
+      if (pooled)
+        ai.pool = big_pool_;
+      else if (rt || ds || moltenvk_)
         ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 
       auto t = std::make_shared<VulkanTexture>(*this);
 
-      if (vmaCreateImage(allocator_, &ci, &ai, &t->image, &t->allocation, nullptr) != VK_SUCCESS)
+      // Within the driver's limits for this format / usage: MoltenVK crashes later on a texture Metal can't make, so it's refused here
+      if (image_format_properties_)
+      {
+        VkImageFormatProperties ifp = {};
+        const VkResult r = image_format_properties_(vk_.GetPhysicalDevice(), ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &ifp);
+
+        // (a combination the driver says it doesn't support but may still work - MoltenVK is strict about some flags - is only noted)
+        if (r != VK_SUCCESS)
+        {
+          std::lock_guard lock(tables_mutex_);
+
+          if (WarnOnce(0x1E00000000000000ull ^ (uint64_t(format) << 32) ^ ci.usage ^ (uint64_t(ci.flags) << 16) ^ (uint64_t(ci.imageType) << 28)))
+            REXLOG_WARN("[sst-native] Vulkan: the driver reports DXGI {} images with usage {:X} flags {:X} as unsupported ({}); made anyway", uint32_t(desc.Format), uint32_t(ci.usage),
+                        uint32_t(ci.flags), int32_t(r));
+        }
+        else if (ci.extent.width > ifp.maxExtent.width || ci.extent.height > ifp.maxExtent.height || ci.extent.depth > ifp.maxExtent.depth || ci.mipLevels > ifp.maxMipLevels ||
+                 ci.arrayLayers > ifp.maxArrayLayers || !(ifp.sampleCounts & ci.samples))
+        {
+          std::lock_guard lock(tables_mutex_);
+
+          if (WarnOnce(0x1F00000000000000ull ^ (uint64_t(format) << 40) ^ (uint64_t(ci.extent.width) << 24) ^ (uint64_t(ci.extent.height) << 8) ^ ci.arrayLayers ^ (uint64_t(ci.extent.depth) << 52)))
+            REXLOG_WARN("[sst-native] Vulkan: a {}x{}x{} texture (DXGI {}, {} mips, {} layers, {} samples) is past this GPU's limits ({}x{}x{}, {} mips, {} layers; result {}): not made",
+                        ci.extent.width, ci.extent.height, ci.extent.depth, uint32_t(desc.Format), ci.mipLevels, ci.arrayLayers, uint32_t(ci.samples), ifp.maxExtent.width, ifp.maxExtent.height,
+                        ifp.maxExtent.depth, ifp.maxMipLevels, ifp.maxArrayLayers, int32_t(r));
+
+          return nullptr;
+        }
+      }
+
+      VmaAllocationInfo alloc_info = {};
+
+      // (pool: while a new heap recently failed, only the existing heaps' room is used - no new heap asked for per texture)
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+
+      if (pooled && now_ms - pool_full_ms_.load(std::memory_order_relaxed) < 2000)
+        ai.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+
+      VkResult made = vmaCreateImage(allocator_, &ci, &ai, &t->image, &t->allocation, &alloc_info);
+
+      if (made != VK_SUCCESS && pooled)
+      {
+        // Heaps full and no new one possible: the texture waits (the renderer frees unused ones and asks again on a later draw)
+        if (!(ai.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT))
+          REXLOG_WARN("[sst-native] Vulkan: the texture heaps are full and Metal can't make another: freeing textures not used lately");
+
+        pool_full_ms_.store(now_ms, std::memory_order_relaxed);
+        sst::native::ReportTextureShortage();
+        t->image = VK_NULL_HANDLE;
+        return nullptr;
+      }
+
+      if (made != VK_SUCCESS)
       {
         t->image = VK_NULL_HANDLE;
         return nullptr;
       }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      // iOS: refused here with room to spare rather than crash in MoltenVK's first use: the caller goes without the texture (a missing effect, not a crash)
+      {
+        constexpr uint64_t kSpare = 192ull << 20;
+        const uint64_t available = os_proc_available_memory();
+
+        // (MTLTextureType: 2D 2, 2D array 3, cube 5, cube array 6, 3D 7; multisampled textures aren't probed)
+        const uint32_t mtl_type = volume ? 7 : cube             ? (ci.arrayLayers > 6 ? 6 : 5)
+                                           : ci.arrayLayers > 1 ? 3
+                                                                : 2;
+        // (MoltenVK adds RenderTarget usage for TRANSFER_DST - every image here - when the format can be rendered to)
+        const bool renderable = rt || ds || (features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+        // (a texture in one of the heaps has its place already: nothing to probe)
+        const bool metal_ok = pooled || ci.samples != VK_SAMPLE_COUNT_1_BIT || MetalCanMakeTexture(mtl_type, uint32_t(format), width, height, volume ? depth_or_layers : 1, cube ? ci.arrayLayers / 6 : volume ? 1
+                                                                                                                                                                                                               : ci.arrayLayers,
+                                                                                                   mips, std::max(Format(desc.Format).bytes / std::max(Format(desc.Format).block * Format(desc.Format).block, 1u), 1u), renderable);
+
+        if (!metal_ok)
+        {
+          const uint32_t n = memory_refusals_.fetch_add(1) + 1;
+          sst::native::ReportTextureShortage(); // (the renderer frees textures not used lately)
+
+          // What still works when Metal says no (first time, then every 1000): smaller textures and plain heap blocks (all memory gone, or only big pieces)
+          if (n == 1 || n % 1000 == 0)
+          {
+            std::string probes;
+
+            for (uint32_t side : {2048u, 1024u, 512u, 256u, 64u})
+              probes += std::format(" {}:{}", side, MetalCanMakeTexture(2, VK_FORMAT_R8G8B8A8_UNORM, side, side, 1, 1, 1, 4, false) ? "ok" : "no");
+
+            for (size_t mb : {256u, 64u, 16u})
+            {
+              void *p = std::malloc(mb << 20);
+              probes += std::format(" malloc {}MB:{}", mb, p ? "ok" : "no");
+              std::free(p);
+            }
+
+            task_vm_info_data_t vi = {};
+            mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+            task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vi), &vn);
+            REXLOG_WARN("[sst-native] Vulkan: Metal refuses textures now; RGBA8 textures that can still be made:{}; footprint {} MB, address space {} MB", probes,
+                        vi.phys_footprint >> 20, vi.virtual_size >> 20);
+          }
+
+          if (n <= 20 || n % 500 == 0)
+            REXLOG_WARN("[sst-native] Vulkan: Metal can't make a {}x{}x{} texture now (DXGI {}, {} KB, {} mips): not made; {} MB left before iOS's memory limit (refused {} so far)", width, height,
+                        depth_or_layers, uint32_t(desc.Format), alloc_info.size >> 10, mips, available >> 20, n);
+
+          return nullptr;
+        }
+
+        if (available && uint64_t(alloc_info.size) + kSpare > available)
+        {
+          const uint32_t n = memory_refusals_.fetch_add(1) + 1;
+
+          if (n <= 20 || n % 500 == 0)
+            REXLOG_WARN("[sst-native] Vulkan: not making a {}x{}x{} texture (DXGI {}, {} KB): {} MB left before iOS's memory limit (refused {} so far)", width, height, depth_or_layers,
+                        uint32_t(desc.Format), alloc_info.size >> 10, available >> 20, n);
+
+          return nullptr; // (the destructor frees the image)
+        }
+
+        // Every texture made with under 1000 MB left (the last one logged is the one being made), and every big one
+        if (available < (1000ull << 20) || alloc_info.size >= (24u << 20))
+          REXLOG_INFO("[sst-native] Vulkan: {}x{}x{} texture (DXGI {}, VkFormat {}, type {}, {} mips, {} layers, usage {:X}, flags {:X}, {} KB); {} MB left before iOS's memory limit", width, height,
+                      depth_or_layers, uint32_t(desc.Format), uint32_t(format), mtl_type, mips, ci.arrayLayers, uint32_t(ci.usage), uint32_t(ci.flags), alloc_info.size >> 10, available >> 20);
+      }
+#endif
 
       t->desc = desc;
       t->format = format;
@@ -2264,10 +3524,40 @@ namespace sst::gfx::vulkan
         ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         break;
 
+      case HeapType::kGpuOutput:
+        ai.usage = VMA_MEMORY_USAGE_AUTO;
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        ai.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT; // (mapped for good: no flushes or invalidates)
+        ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        break;
+
       default:
         ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         break;
       }
+
+      // (MoltenVK: big buffers their own allocation, as textures above)
+      if (moltenvk_ && size >= (1u << 20))
+        ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      // iOS: as CreateTexture, refused with room to spare rather than taking the app past its memory limit
+      if (size >= (1u << 20))
+      {
+        constexpr uint64_t kSpare = 192ull << 20;
+        const uint64_t available = os_proc_available_memory();
+
+        if (available && size + kSpare > available)
+        {
+          const uint32_t n = memory_refusals_.fetch_add(1) + 1;
+
+          if (n <= 20 || n % 500 == 0)
+            REXLOG_WARN("[sst-native] Vulkan: not making a {} MB buffer: {} MB left before iOS's memory limit (refused {} so far)", size >> 20, available >> 20, n);
+
+          return nullptr;
+        }
+      }
+#endif
 
       auto b = std::make_shared<VulkanBuffer>(*this);
       VmaAllocationInfo info = {};
@@ -2294,7 +3584,7 @@ namespace sst::gfx::vulkan
 
     void Dev::Footprints(const D3D12_RESOURCE_DESC &desc, uint32_t first, uint32_t count, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprints, uint32_t *rows, uint64_t *row_bytes, uint64_t *total)
     {
-      // The same layout as D3D12's GetCopyableFootprints: rows padded to 256 bytes, subresources placed at 512-byte boundaries
+      // D3D12's GetCopyableFootprints layout: rows padded to 256 bytes, subresources at 512-byte boundaries
       const FormatInfo fi = Format(desc.Format);
       const uint32_t bytes = std::max(fi.bytes, 1u), block = fi.block;
       const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -2347,35 +3637,56 @@ namespace sst::gfx::vulkan
       if (f == VK_FORMAT_UNDEFINED)
         return false;
 
-      const auto &p = vk_.properties();
+      const auto &p = vk_.GetProperties();
       const bool depth = IsDepth(f);
       const VkSampleCountFlags counts = depth ? (p.framebufferDepthSampleCounts & (HasStencil(f) ? p.framebufferStencilSampleCounts : ~0u)) : p.framebufferColorSampleCounts;
       const VkFormatFeatureFlags need = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
       return (Features(f) & need) && (counts & samples) && (p.sampledImageColorSampleCounts & samples);
     }
 
-    bool Dev::CreateTables(const TableSizes &sizes)
+    bool Dev::CreateTables(TableSizes &sizes)
     {
-      srv_count_ = std::max(sizes.srv, 1u);
-      sampler_count_ = std::max(sizes.sampler, 1u) + 1; // + the blit sampler
+      VkPhysicalDeviceDescriptorIndexingProperties dip = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+      VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      pp2.pNext = &dip;
+      const bool have_limits = vk_.GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceProperties2 != nullptr;
+
+      if (have_limits)
+        vk_.GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceProperties2(vk_.GetPhysicalDevice(), &pp2);
+
+      // Tables the GPU can't hold are made smaller (MoltenVK is bound by Metal's argument-buffer and sampler limits); the texture cache works within them
+      auto limit = [](uint32_t want, std::initializer_list<uint32_t> caps)
+      {
+        for (uint32_t c : caps)
+          if (c)
+            want = std::min(want, c);
+
+        return want;
+      };
+
+      const uint32_t want_srv = std::max(sizes.srv, 1u), want_sampler = std::max(sizes.sampler, 1u);
+      const auto &lim = physical_properties_.limits;
+
+      // Three image sets (2D, 3D, cube) of srv_count_ each, visible to every stage at once
+      srv_count_ = have_limits ? limit(want_srv, {dip.maxPerStageDescriptorUpdateAfterBindSampledImages / 3, dip.maxDescriptorSetUpdateAfterBindSampledImages / 3}) : want_srv;
+
+      //  the blit sampler, plus headroom for samplers retired but not yet destroyed (maxSamplerAllocationCount counts live objects)
+      // + the blit sampler; a little headroom for samplers retired but not yet destroyed (maxSamplerAllocationCount counts live objects)
+      const uint32_t alloc_cap = lim.maxSamplerAllocationCount > 64 ? lim.maxSamplerAllocationCount - 32 : lim.maxSamplerAllocationCount;
+      sampler_count_ = (have_limits ? limit(want_sampler + 1, {dip.maxPerStageDescriptorUpdateAfterBindSamplers, dip.maxDescriptorSetUpdateAfterBindSamplers, alloc_cap}) : want_sampler + 1);
+      sampler_count_ = std::max(sampler_count_, 2u);
+
+      if (srv_count_ < want_srv || sampler_count_ < want_sampler + 1)
+        REXLOG_WARN("[sst-native] Vulkan: descriptor tables lowered to the GPU's limits: {} textures per set (asked {}), {} samplers (asked {})", srv_count_, want_srv, sampler_count_ - 1, want_sampler);
+
+      sizes.srv = srv_count_;
+      sizes.sampler = sampler_count_ - 1;
       blit_sampler_slot_ = sampler_count_ - 1;
       samplers_.assign(sampler_count_, VK_NULL_HANDLE);
       rtvs_.assign(sizes.rtv, TargetView{});
       dsvs_.assign(sizes.dsv, TargetView{});
 
-      VkPhysicalDeviceDescriptorIndexingProperties dip = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
-      VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-      pp2.pNext = &dip;
-
-      if (auto get2 = vk_.vulkan_instance()->functions().vkGetPhysicalDeviceProperties2)
-      {
-        get2(vk_.physical_device(), &pp2);
-
-        if (dip.maxPerStageDescriptorUpdateAfterBindSampledImages && 3ull * srv_count_ > dip.maxPerStageDescriptorUpdateAfterBindSampledImages)
-          REXLOG_WARN("[sst-native] Vulkan: {} texture descriptors per stage needed, the GPU allows {}", 3ull * srv_count_, dip.maxPerStageDescriptorUpdateAfterBindSampledImages);
-      }
-
-      const auto &p = vk_.properties();
+      const auto &p = vk_.GetProperties();
       VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
 
       if (p.descriptorBindingUpdateUnusedWhilePending)
@@ -2557,7 +3868,7 @@ namespace sst::gfx::vulkan
       if (slot >= sampler_count_)
         return;
 
-      const auto &p = vk_.properties();
+      const auto &p = vk_.GetProperties();
       const uint32_t f = uint32_t(desc.Filter);
       const bool aniso = (f & 0x40) != 0;
       const uint32_t reduction = (f >> 7) & 3;
@@ -2647,7 +3958,7 @@ namespace sst::gfx::vulkan
       vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, layer, 1};
       const VkImageView view = t.AddView(vi);
       std::lock_guard lock(tables_mutex_);
-      rtvs_[slot] = {view, {std::max(t.extent.width >> mip, 1u), std::max(t.extent.height >> mip, 1u)}, t.format, VK_IMAGE_ASPECT_COLOR_BIT};
+      rtvs_[slot] = {view, {std::max(t.extent.width >> mip, 1u), std::max(t.extent.height >> mip, 1u)}, t.format, VK_IMAGE_ASPECT_COLOR_BIT, t.image};
     }
 
     void Dev::WriteDsv(uint32_t slot, Texture &texture, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc)
@@ -2668,7 +3979,7 @@ namespace sst::gfx::vulkan
       vi.subresourceRange = {t.aspect, mip, 1, 0, 1};
       const VkImageView view = t.AddView(vi);
       std::lock_guard lock(tables_mutex_);
-      dsvs_[slot] = {view, {std::max(t.extent.width >> mip, 1u), std::max(t.extent.height >> mip, 1u)}, t.format, t.aspect};
+      dsvs_[slot] = {view, {std::max(t.extent.width >> mip, 1u), std::max(t.extent.height >> mip, 1u)}, t.format, t.aspect, t.image};
     }
 
     bool Dev::CreateLayouts()
@@ -2718,6 +4029,107 @@ namespace sst::gfx::vulkan
 
       if (!layout_ || !desc.vs)
         return fail(VK_ERROR_INITIALIZATION_FAILED);
+
+      // MoltenVK: depth, cull, front face and depth bias are dynamic, so pipelines differing only in those share a VkPipeline. The key: everything else
+      const bool share = moltenvk_ && depth_fns_.ok();
+      const D3D12_RASTERIZER_DESC &r0 = desc.raster;
+      const D3D12_DEPTH_STENCIL_DESC &d0 = desc.depth;
+      uint64_t share_key = 0;
+
+      auto with_dynamic = [&](VulkanPipeline &pl)
+      {
+        pl.dynamic_depth = true;
+        pl.cull = r0.CullMode == D3D12_CULL_MODE_FRONT ? VK_CULL_MODE_FRONT_BIT : r0.CullMode == D3D12_CULL_MODE_BACK ? VK_CULL_MODE_BACK_BIT
+                                                                                                                      : VK_CULL_MODE_NONE;
+        pl.front = r0.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        pl.depth_test = d0.DepthEnable ? VK_TRUE : VK_FALSE;
+        pl.depth_write = d0.DepthEnable && d0.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL ? VK_TRUE : VK_FALSE;
+        pl.depth_op = CompareOp(d0.DepthFunc);
+        pl.bias_constant = float(r0.DepthBias);
+        pl.bias_clamp = r0.DepthBiasClamp;
+        pl.bias_slope = r0.SlopeScaledDepthBias;
+      };
+
+      if (share)
+      {
+        uint64_t h = 0xCBF29CE484222325ull;
+        auto mix = [&](const void *data, size_t size)
+        {
+          const auto *b = static_cast<const uint8_t *>(data);
+
+          for (size_t i = 0; i < size; ++i)
+            h = (h ^ b[i]) * 0x100000001B3ull;
+        };
+        auto mix_v = [&](const auto &v)
+        { mix(&v, sizeof(v)); };
+
+        mix_v(desc.vs.data);
+        mix_v(desc.vs.size);
+        mix_v(desc.vs.spec);
+        mix_v(desc.ps.data);
+        mix_v(desc.ps.size);
+        mix_v(desc.ps.spec);
+
+        for (const InputElement &e : desc.inputs)
+        {
+          if (e.d3d.SemanticName)
+            mix(e.d3d.SemanticName, std::strlen(e.d3d.SemanticName));
+
+          mix_v(e.d3d.SemanticIndex);
+          mix_v(e.d3d.Format);
+          mix_v(e.d3d.InputSlot);
+          mix_v(e.d3d.AlignedByteOffset);
+          mix_v(e.d3d.InputSlotClass);
+          mix_v(e.location);
+        }
+
+        D3D12_RASTERIZER_DESC r = desc.raster;
+        r.CullMode = D3D12_CULL_MODE_NONE;
+        r.FrontCounterClockwise = FALSE;
+        r.DepthBias = 0;
+        r.DepthBiasClamp = 0;
+        r.SlopeScaledDepthBias = 0;
+        mix_v(r.FillMode);
+        mix_v(r.DepthClipEnable);
+        D3D12_DEPTH_STENCIL_DESC d = desc.depth;
+        d.DepthEnable = FALSE;
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.DepthFunc = D3D12_COMPARISON_FUNC(0);
+        mix_v(d.StencilEnable);
+        mix_v(d.StencilReadMask);
+        mix_v(d.StencilWriteMask);
+        mix_v(d.FrontFace);
+        mix_v(d.BackFace);
+        mix_v(desc.blend.AlphaToCoverageEnable);
+        mix_v(desc.blend.RenderTarget[0]);
+        mix_v(desc.rtv);
+        mix_v(desc.dsv);
+        mix_v(desc.samples);
+        mix_v(desc.topology);
+        mix_v(desc.strip_cut);
+        share_key = h;
+        std::lock_guard lock(shared_pipelines_mutex_);
+
+        if (auto it = shared_pipelines_.find(share_key); it != shared_pipelines_.end())
+        {
+          if (auto existing = it->second.lock())
+          {
+            // No compile: the same Metal pipeline, other depth / cull values
+            auto pipeline = std::make_shared<VulkanPipeline>(*this);
+            pipeline->shared = existing;
+            pipeline->pipeline = existing->pipeline;
+            pipeline->strip_cut = desc.strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            pipeline->vertex_input = !desc.inputs.empty();
+            with_dynamic(*pipeline);
+            ++shared_hits_;
+
+            if (error)
+              *error = 0;
+
+            return pipeline;
+          }
+        }
+      }
 
       const VkShaderModule vs = Module(desc.vs);
       const VkShaderModule ps = desc.ps ? Module(desc.ps) : VK_NULL_HANDLE;
@@ -2785,12 +4197,13 @@ namespace sst::gfx::vulkan
       VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
       ia.topology = desc.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : desc.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
                                                                                                                                                                   : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      ia.primitiveRestartEnable = moltenvk_ ? VK_TRUE : VK_FALSE; // (see moltenvk())
 
       VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
       vp.viewportCount = 1;
       vp.scissorCount = 1;
 
-      const auto &p = vk_.properties();
+      const auto &p = vk_.GetProperties();
       const D3D12_RASTERIZER_DESC &r = desc.raster;
       VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
       rs.depthClampEnable = !r.DepthClipEnable && p.depthClamp ? VK_TRUE : VK_FALSE;
@@ -2800,7 +4213,7 @@ namespace sst::gfx::vulkan
 
       // (-fvk-invert-y keeps the screen-space winding D3D12 sees)
       rs.frontFace = r.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-      rs.depthBiasEnable = r.DepthBias != 0 || r.SlopeScaledDepthBias != 0 ? VK_TRUE : VK_FALSE;
+      rs.depthBiasEnable = share || r.DepthBias != 0 || r.SlopeScaledDepthBias != 0 ? VK_TRUE : VK_FALSE; // (shared: the values are dynamic, 0 = none)
       rs.depthBiasConstantFactor = float(r.DepthBias);
       rs.depthBiasClamp = r.DepthBiasClamp;
       rs.depthBiasSlopeFactor = r.SlopeScaledDepthBias;
@@ -2848,10 +4261,25 @@ namespace sst::gfx::vulkan
       cb.attachmentCount = color ? 1 : 0;
       cb.pAttachments = &att;
 
-      // (The vertex strides only with vertex input: Vulkan wants them bound even for a pipeline with no vertex buffers)
-      const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+      // (vertex strides only with vertex input: Vulkan wants them bound even for a pipeline with no vertex buffers)
+      VkDynamicState dynamic[12] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY};
+      uint32_t dynamic_count = 4;
+
+      if (!moltenvk_)
+        dynamic[dynamic_count++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+
+      if (share)
+      {
+        for (VkDynamicState st : {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                                  VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BIAS})
+          dynamic[dynamic_count++] = st;
+      }
+
+      if (!bindings.empty())
+        dynamic[dynamic_count++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+
       VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-      dy.dynamicStateCount = uint32_t(std::size(dynamic)) - (bindings.empty() ? 1 : 0);
+      dy.dynamicStateCount = dynamic_count;
       dy.pDynamicStates = dynamic;
 
       const VkFormat color_format = color ? Format(desc.rtv).vk : VK_FORMAT_UNDEFINED;
@@ -2890,6 +4318,21 @@ namespace sst::gfx::vulkan
 
       pipeline->strip_cut = desc.strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
       pipeline->vertex_input = !bindings.empty();
+
+      if (share)
+      {
+        pipeline->shared = std::make_shared<VulkanPipeline::Shared>(*this, pipeline->pipeline);
+        with_dynamic(*pipeline);
+        std::lock_guard lock(shared_pipelines_mutex_);
+        shared_pipelines_[share_key] = pipeline->shared;
+        ++shared_builds_;
+
+        // (now and then: drop the keys of shared pipelines that are gone)
+        if (shared_pipelines_.size() > 256 && (shared_builds_ & 63) == 0)
+          std::erase_if(shared_pipelines_, [](const auto &e)
+                        { return e.second.expired(); });
+      }
+
       return pipeline;
     }
 
@@ -2933,10 +4376,10 @@ namespace sst::gfx::vulkan
       return list->Create(slots) ? std::move(list) : nullptr;
     }
 
-    uint64_t Dev::Submit(CommandList &list)
+    uint64_t Dev::Submit(CommandList &list, CommandList *first)
     {
       const uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
-      VkCommandBuffer cbs[2];
+      VkCommandBuffer cbs[3];
       uint32_t n = 0;
 
       {
@@ -2952,6 +4395,9 @@ namespace sst::gfx::vulkan
         }
       }
 
+      if (first)
+        cbs[n++] = static_cast<VulkanCommandList &>(*first).cb();
+
       cbs[n++] = static_cast<VulkanCommandList &>(list).cb();
       VkTimelineSemaphoreSubmitInfo ts = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
       ts.signalSemaphoreValueCount = 1;
@@ -2963,10 +4409,10 @@ namespace sst::gfx::vulkan
       si.signalSemaphoreCount = 1;
       si.pSignalSemaphores = &timeline_;
       VkResult result;
-
       {
+        const sst::gpu::background::SubmitScope gate; // (iOS: no GPU work in the background - gpu/app_background.h)
         auto queue = vk_.AcquireQueue(family_, 0);
-        result = fn_.vkQueueSubmit(queue.queue(), 1, &si, VK_NULL_HANDLE);
+        result = fn_.vkQueueSubmit(queue.GetQueue(), 1, &si, VK_NULL_HANDLE);
       }
 
       if (result != VK_SUCCESS)
@@ -2999,7 +4445,7 @@ namespace sst::gfx::vulkan
 
   std::unique_ptr<Device> CreateDevice(const VulkanProvider &provider)
   {
-    if (!provider.vulkan_device())
+    if (!provider.GetVulkanDevice())
       return nullptr;
 
     auto device = std::make_unique<Dev>(provider);

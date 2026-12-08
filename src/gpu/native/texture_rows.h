@@ -1,10 +1,8 @@
-// The fast texture load path for formats loaded as a plain copy (most of them: everything but 565 / 1555 / 4444 and depth). TextureCache::Upload used to handle every block on its own (a tiling call into the SDK, a block-sized copy, the endian swap and the conversion switch), ~6 ns a block.
-// Fine for 4x4-compressed textures, but an 8-bit video plane is one block per texel: the menus' background movie (1280x720 Y + two 640x360 planes, re-uploaded every frame) cost ~15 ms a frame on the render thread. THis loads a guest row at a time into a scratch row, swaps it in one pass and
-// writes it to the upload buffer in one copy...
+// The fast texture load path for plain-copy formats (all but 565 / 1555 / 4444 and depth): a guest row at a time into a scratch row, swapped in one pass and written in one copy (per-block loads made video planes cost ~15 ms a frame)
 
 #pragma once
 
-#include <rex/graphics/pipeline/texture/util.h>
+#include <rex/xenos/texture.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -15,7 +13,7 @@
 
 namespace sst::native::texture_rows
 {
-  // Whether a texture's rows can take the fast path: a plain copy into a host block of the same size, an endian swap that works on whole rows (the swap unit divides the block: per block, a smaller block isn't swapped at all), and no 3D tiling. Tiled rows also need a tile-aligned pitch (TiledPitchOk), checked per level
+  // Whether rows can take the fast path: a plain copy into a same-size host block, an endian swap working on whole rows, no 3D tiling. Tiled rows also need a tile-aligned pitch (TiledPitchOk), per level
   inline bool CanCopyRows(texture_format::Load load, uint32_t host_bpb, uint32_t bpb, uint32_t endian, bool tiled, bool is3d)
   {
     if (load != texture_format::Load::kCopy || host_bpb != bpb || !bpb || bpb > 16)
@@ -41,7 +39,7 @@ namespace sst::native::texture_rows
     uint64_t memory_size; // guest physical size
   };
 
-  // Loads `cols` blocks of guest row (gy, gz) starting at column gx0 into `scratch`, swapped, then writes host_cols blocks to dst (columns past `cols` are zero). Same result as the per-block loop in TextureCache::Upload
+  // Loads `cols` blocks of guest row (gy, gz) from column gx0 into `scratch`, swapped, then writes host_cols blocks to dst (past `cols`: zero). Same result as TextureCache::Upload's per-block loop
   inline void CopyRow(const RowSource &src, uint64_t slice_addr, bool tiled, uint32_t gx0, uint32_t gy, uint32_t gz, uint32_t cols, uint32_t host_cols, uint32_t bpb, uint32_t bpb_log2, uint32_t pitch_blocks, uint32_t row_pitch_bytes, uint32_t z_slice_stride_block_rows, uint32_t endian, std::vector<uint8_t> &scratch, uint8_t *dst)
   {
     cols = std::min(cols, host_cols);
@@ -87,7 +85,7 @@ namespace sst::native::texture_rows
     }
     else
     {
-      namespace tu = rex::graphics::texture_util;
+      namespace tu = rex::xenos;
       int32_t table[128];
 
       for (int32_t i = 0; i < 128; ++i)

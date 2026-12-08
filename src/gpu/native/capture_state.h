@@ -1,4 +1,4 @@
-// The game thread captures each D3D call it hooks (the call's arguments plus copies of the guest memory the call reads that may change before it is drawn) into Commands; the render thread runs them on the Renderer a frame behind. Private to native*.cpp, capture*.cpp and render_thread.cpp.
+// The game thread captures each hooked D3D call (arguments plus copies of guest memory that may change) into Commands that the render thread runs a frame behind. Private to native*.cpp, capture*.cpp and render_thread.cpp.
 
 #pragma once
 
@@ -8,7 +8,7 @@
 #include "gpu/native/guest_watch.h"
 #include "gpu/native/texture_cache.h"
 
-#include <rex/system/xmemory.h>
+#include "platform/guest_space.h"
 
 #include <xxhash.h>
 
@@ -26,13 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(_M_X64) || defined(__x86_64__)
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
-#include <x86intrin.h>
-#endif
-#endif
+#include "platform/cycle_counter.h"
 
 namespace sst::native::capture
 {
@@ -53,17 +47,13 @@ namespace sst::native::capture
   // Looks like a guest heap / physical-view pointer (not null, not a small integer)
   inline bool Plausible(uint32_t addr) { return addr >= 0x40000000u; }
 
-  // Cheap timestamps for the capture timing (a dozen per draw call): the CPU's time-stamp counter, converted to ms when the perf lines are logged (calibrated against steady_clock over the period). QueryPerformanceCounter was a visible share of the capture
+  // Cheap timestamps for capture timing: the CPU's cycle counter (platform/cycle_counter.h), converted to ms when logged
   inline uint64_t Ticks()
   {
-#if defined(_M_X64) || defined(__x86_64__)
-    return __rdtsc();
-#else
-    return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
+    return sst::CycleCount();
   }
 
-  // The guest D3D device's state block: registers, shader constants, fetch constants and bound objects, at fixed offsets from the device object (see renderer_internal.h). [kDevSnapBegin, kDevSnapEnd) is what a draw reads. It is sent as a delta: the 256-byte chunks that changed since the previous call (a draw typically changes a few constants and pointers, not all 11.5 KB); the render thread keeps its own copy up to date
+  // The guest D3D device's state block (registers, constants, fetch constants, bound objects); [kDevSnapBegin, kDevSnapEnd) is sent as a delta of changed 256-byte chunks
   constexpr uint32_t kDevSnapBegin = 0x480, kDevSnapEnd = 0x31A0;
   constexpr uint32_t kDevSnapSize = kDevSnapEnd - kDevSnapBegin;
   constexpr uint32_t kDevFetchConstants = 0x480; // 32 texture fetch constants of 6 dwords = 96 vertex fetch constants of 2
@@ -99,7 +89,7 @@ namespace sst::native::capture
     size_t current_ = 0, used_ = 0, bytes_ = 0;
   };
 
-  // A texture a draw samples: a copy of its data, or (data == nullptr) unchanged since its last copy, with that copy's content hash
+  // A texture a draw samples: a copy of its data, or (data == nullptr) unchanged since its last copy, with that copy's hash
   struct TextureSnap
   {
     uint32_t begin, end; // physical
@@ -122,7 +112,7 @@ namespace sst::native::capture
 
     Kind kind = kDraw;
 
-    // Small guest ranges the call reads (pointers, rects, microcode), seen by the renderer instead of live memory while it runs
+    // Small guest ranges the call reads (pointers, rects, microcode), seen by the renderer instead of live memory
     uint8_t overlay_count = 0;
     GuestOverlay overlays[8];
 
@@ -155,7 +145,7 @@ namespace sst::native::capture
     uint64_t frame = 0;
   };
 
-  // Game thread to render thread: batches of commands, and the arenas frames are captured into (one frame of lag at most)
+  // Game thread to render thread: batches of commands and the frame arenas (one frame of lag at most)
   struct CommandQueue
   {
     std::mutex mutex;
@@ -168,7 +158,7 @@ namespace sst::native::capture
     std::thread thread;
   };
 
-  // The device block as last sent, and which constant chunks each bound shader reads (published by the renderer: guest_watch::ConstantUse)
+  // The device block as last sent, and which constant chunks each bound shader reads (guest_watch::ConstantUse)
   struct DeviceCapture
   {
     uint32_t snap_addr = 0;
@@ -195,7 +185,7 @@ namespace sst::native::capture
 
     std::unordered_map<uint32_t, Copy> copies; // live address -> copy
 
-    // Microcode pages written while the microcode stays the same (busy data on the same pages): over 32 in a frame turns the microcode watch off for the session (each such write is a page fault)
+    // Microcode pages written while the microcode stays the same: over 32 in a frame turns the microcode watch off for the session (each write is a page fault)
     uint64_t false_frame = 0;
     uint32_t false_alarms = 0;
 
@@ -216,12 +206,33 @@ namespace sst::native::capture
     std::unordered_set<uint32_t> copied_this_frame; // base pages
     uint64_t frame_bytes = 0;
 
-    // UI textures not seen changing: content hash of the last copy, so an unchanged one isn't copied again (hashing reads it once; a copy reads it, writes it, and the renderer hashes the copy). The draw carries the hash instead, and the renderer keeps the texture it uploaded from that copy without reading guest memory (the game may already be rewriting it for a later frame)
+    // UI textures not seen changing: the last copy's content hash, so an unchanged one isn't copied again; the draw carries the hash and the renderer keeps the texture it uploaded
     struct Check
     {
       uint64_t hash = 0;
       bool known = false;
+      // Write watch: pages not written since the last check -> unchanged without hashing, for up to kTextureReverifyFrames frames
+      bool armed = false, no_watch = false;
+      uint8_t false_alarms = 0;
+      uint32_t stamp = 0;
+      uint32_t bulk = 0;          // write_watch::BulkCount() with the stamp
+      uint64_t verified_frame = 0;
+      uint64_t rewatch_frame = 0; // no_watch: watched again from this frame
     };
+    static constexpr uint64_t kTextureReverifyFrames = 60;
+    static constexpr uint64_t kTextureRewatchFrames = 1800; // (30 s)
+    bool watch_off = false; // a change the watch missed: hashed every time again
+    uint64_t checks_by_watch = 0;
+
+    // Write watch false alarms this period (pages written, bytes the same): the texture's own pages / memory released anywhere; textures given up on
+    uint64_t false_alarms_pages = 0, false_alarms_bulk = 0, unwatched = 0;
+    uint32_t unwatched_logged = 0;
+
+    // The last draw's texture fetch constants: a draw with the same ones in the same frame has nothing left to do, so its scan is skipped
+    uint8_t last_fetch[32 * 24] = {};
+    bool last_valid = false, last_ui = false;
+    uint64_t last_frame = 0, last_version = 0;
+    uint64_t scans = 0, scans_skipped = 0;
 
     std::unordered_map<uint32_t, Check> checks; // page -> content hash at its last copy
     XXH3_state_t *hash_state = nullptr;
@@ -239,7 +250,7 @@ namespace sst::native::capture
 
   struct VertexCapture
   {
-    // Buffers whose watched pages keep getting written while the buffer's own bytes don't change (other data shares the page, or the buffer is streamed): each such write is a page fault, so they go back to per-draw compares for a while
+    // Buffers whose watched pages keep being written while their bytes don't change: back to per-draw compares for a while (each write is a page fault)
     struct WatchHealth
     {
       uint64_t frame = 0;       // frame of `writes`
@@ -247,7 +258,7 @@ namespace sst::native::capture
       uint64_t quiet_until = 0; // not watched before this frame
     };
 
-    // This frame's last copy of a buffer (reused while the guest data is unchanged: some small buffers are read by hundreds of draws)
+    // This frame's last copy of a buffer (reused while unchanged: some small buffers feed hundreds of draws)
     struct LastCopy
     {
       const uint8_t *data;
@@ -304,7 +315,6 @@ namespace sst::native::capture
   {
     // The renderer (render thread; game thread when not threaded). `mutex` serializes its use against Shutdown
     std::mutex mutex;
-    SstSetFrameSourceFn set_frame_source = nullptr;
     ShaderCache shaders;
     Renderer renderer;
     const uint8_t *base = nullptr; // guest memory

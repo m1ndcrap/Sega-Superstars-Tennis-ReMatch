@@ -2,8 +2,8 @@
 
 #include "input/cursor.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
 #include <atomic>
 #include <chrono>
@@ -24,7 +24,7 @@
 #include <SDL3/SDL_timer.h>
 #endif
 
-REXCVAR_DEFINE_BOOL(sst_hide_cursor, true, "SST", "Hide the mouse cursor over the game window when the mouse is not moving");
+SST_CVAR(bool, hide_cursor, true, "Hide the mouse cursor over the game window when the mouse is not moving");
 
 namespace sst::input
 {
@@ -89,7 +89,7 @@ namespace sst::input
         {
           Moved();
 
-          if (!g_hidden && REXCVAR_GET(sst_hide_cursor) && NowMs() - g_last_move >= kIdleMs && OverClient(hwnd))
+          if (!g_hidden && sst::cvars::hide_cursor.Get() && NowMs() - g_last_move >= kIdleMs && OverClient(hwnd))
           {
             g_hidden = true;
             SetCursor(nullptr);
@@ -173,7 +173,7 @@ namespace sst::input
 
                 // (the timer starts with the window's next message)
                 PostMessageW(found, WM_NULL, 0, 0);
-                REXLOG_INFO("[sst-input] mouse cursor: hidden after {} s without movement{}", kIdleMs / 1000, REXCVAR_GET(sst_hide_cursor) ? "" : " (off: --sst_hide_cursor=false)");
+                REXLOG_INFO("[sst-input] mouse cursor: hidden after {} s without movement{}", kIdleMs / 1000, sst::cvars::hide_cursor.Get() ? "" : " (off: --sst_hide_cursor=false)");
               }
 
               break;
@@ -206,7 +206,7 @@ namespace sst::input
 
     uint32_t OnTimer(void *, SDL_TimerID, uint32_t interval)
     {
-      if (!g_hidden && REXCVAR_GET(sst_hide_cursor) && SDL_GetTicks() - g_last_move >= kIdleMs)
+      if (!g_hidden && sst::cvars::hide_cursor.Get() && SDL_GetTicks() - g_last_move >= kIdleMs)
       {
         SDL_RunOnMainThread(
             [](void *)
@@ -234,7 +234,7 @@ namespace sst::input
     g_last_move = SDL_GetTicks();
     SDL_AddEventWatch(OnEvent, nullptr);
     SDL_AddTimer(250, OnTimer, nullptr);
-    REXLOG_INFO("[sst-input] mouse cursor: hidden after {} s without movement{}", kIdleMs / 1000, REXCVAR_GET(sst_hide_cursor) ? "" : " (off: --sst_hide_cursor=false)");
+    REXLOG_INFO("[sst-input] mouse cursor: hidden after {} s without movement{}", kIdleMs / 1000, sst::cvars::hide_cursor.Get() ? "" : " (off: --sst_hide_cursor=false)");
   }
 #endif
 }

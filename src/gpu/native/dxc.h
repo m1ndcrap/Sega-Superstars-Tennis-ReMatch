@@ -1,6 +1,6 @@
 // Runtime shader compiler (DXC), for DXIL (D3D12) or SPIR-V (Vulkan):
 // DXIL: dxcompiler.dll next to the exe (the one the SDK's D3D12 provider loads; dxil.dll signs its output).
-// SPIR-V: a DXC build with the SPIR-V back end (the Windows SDK's has none): <exe>/dxcompiler-spirv.dll on Windows, libdxcompiler.so next to the exe elsewhere (CMake copies both from a DXC release, see SST_DXC_SPIRV_DIR).
+// SPIR-V needs a DXC with the SPIR-V back end: dxcompiler-spirv.dll (Windows), libdxcompiler.so (Linux), libdxcompiler.dylib (macOS), next to the exe (see SST_DXC_SPIRV_DIR).
 
 #pragma once
 

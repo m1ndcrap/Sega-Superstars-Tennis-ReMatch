@@ -1,4 +1,4 @@
-// sst_rematch - the achievements' scenes: the list on Options > ACHIEVEMENTS (a page added to the RECORDS scene) and the unlock popup (a page added to MsgBox). achievements.cpp fills them...
+// The achievements' scenes: the list on Options > ACHIEVEMENTS (a page added to RECORDS) and the unlock popup (a page added to MsgBox), filled by achievements.cpp
 
 #include "menu/scene_format.h"
 #include "menu/scene_patches.h"
@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstring>
 
-#include <fmt/format.h>
+#include <format>
 
 namespace sst::menu::scenes
 {
@@ -88,7 +88,7 @@ namespace sst::menu::scenes
 
       for (uint32_t h : p.slots)
         if (s.used.count(h))
-          return error = fmt::format("texture {:08X} exists", h), false;
+          return error = std::format("texture {:08X} exists", h), false;
 
       Scene::Page pg = s.pages[0];
       uint8_t *fc = pg.header.data() + 0x1C;          // fetch constant
@@ -117,7 +117,7 @@ namespace sst::menu::scenes
 
   bool AddAchievementList(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, AchievementList &list, Bytes &out_dat, Bytes &out_rel, std::string &error)
   {
-    // RECORDS page: the content group (scrolls between d32c49f0 and 03ccad8d) in group 07c39636, the panel's clip (SCIS), a section's blue panel, a label (left) and a value (right), the title group and text
+    // RECORDS page: the content group (scrolls between d32c49f0 and 03ccad8d) in group 07c39636, the panel's clip (SCIS), a section's blue panel, a label (left) and value (right), the title group and text
     constexpr uint32_t kContent = 0x165C0375, kParent = 0x07C39636, kClip = 0xD8018F46, kPanel = 0x127BA0C0;
     constexpr uint32_t kLabel = 0x6BE99606, kValue = 0x55CC6209, kTitleGroup = 0xA4AB0C99, kTitle = 0xECC2F67F;
     constexpr uint32_t kBottom = 0x03CCAD8D; // the content group's end key (top: d32c49f0)
@@ -129,7 +129,7 @@ namespace sst::menu::scenes
     for (uint32_t h : {kContent, kParent, kClip, kPanel, kLabel, kValue, kTitleGroup, kTitle})
     {
       if (!s.objects.count(h) || !s.tracks.count(h))
-        return error = fmt::format("object {:08X} missing", h), false;
+        return error = std::format("object {:08X} missing", h), false;
     }
 
     const size_t rows = list.icon_slot.size();
@@ -148,7 +148,7 @@ namespace sst::menu::scenes
     for (uint32_t h : fresh)
     {
       if (s.used.count(h))
-        return error = fmt::format("{:08X} already used", h), false;
+        return error = std::format("{:08X} already used", h), false;
     }
 
     for (const SceneEntry &se : s.scenes)
@@ -160,7 +160,7 @@ namespace sst::menu::scenes
     for (uint32_t h : {kContent, kClip, kPanel, kLabel, kValue, kTitle})
     {
       if (s.tracks[h].kind != 0 || !s.tracks[h].count)
-        return error = fmt::format("track {:08X}", h), false;
+        return error = std::format("track {:08X}", h), false;
     }
 
     if (s.parent[kContent] != kParent || s.parent[kTitle] != kTitleGroup || s.objects[kLabel].blob.size() < 0x34 || s.objects[kPanel].blob.size() < 0x30)
@@ -174,7 +174,7 @@ namespace sst::menu::scenes
     const float clip_top = RdF(clip_key + 0x10), clip_h = RdF(clip_key + 0x18);
 
     if (!(clip_top > 0.1f && clip_top < 0.5f && clip_h > 0.2f && clip_h < 0.8f))
-      return error = fmt::format("clip {:.3f} + {:.3f}", clip_top, clip_h), false;
+      return error = std::format("clip {:.3f} + {:.3f}", clip_top, clip_h), false;
 
     const float pitch = clip_h / float(list.visible_rows);
     list.pitch = pitch;
@@ -276,7 +276,7 @@ namespace sst::menu::scenes
       SetText(o, list.text_blank, Rd32(s.objects[kTitle].blob.data() + 0xC), 2);
     }
 
-    // Both on a page of their own, entered with the RECORDS page by the port's script only (the RECORDS page shows and hides its own objects, children included). The records content group and the title group sit at the layout origin, so the positions stay
+    // Both on a page of their own, entered with the RECORDS page by the port's script only; the content and title groups sit at the layout origin, so positions stay
     {
       SceneEntry se = s.scenes.front();
       se.hash = list.page_hash;
@@ -304,7 +304,7 @@ namespace sst::menu::scenes
     for (uint32_t h : {kGroup, kPicture, kBar, kTitle, kBody})
     {
       if (!s.objects.count(h) || !s.tracks.count(h))
-        return error = fmt::format("object {:08X} missing", h), false;
+        return error = std::format("object {:08X} missing", h), false;
     }
 
     std::vector<uint32_t> fresh = {popup.group, popup.bar, popup.header, popup.name};
@@ -318,7 +318,7 @@ namespace sst::menu::scenes
     for (uint32_t h : fresh)
     {
       if (!h || s.used.count(h))
-        return error = fmt::format("{:08X} already used", h), false;
+        return error = std::format("{:08X} already used", h), false;
     }
 
     for (const SceneEntry &se : s.scenes)

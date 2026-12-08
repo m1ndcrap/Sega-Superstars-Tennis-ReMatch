@@ -1,0 +1,21 @@
+Building SST Rematch on macOS
+
+Needs macOS 15 Sequoia or newer to build (the result runs on 13.3+), Xcode 16.4 or newer (or its command-line tools), Homebrew with: brew install cmake ninja git python
+
+1. The SDK (ReXGlue v0.12.0):
+     git clone --recurse-submodules --branch v0.12.0 https://github.com/rexglue/rexglue-sdk.git ~/rexglue-sdk
+   The port's SDK edits are the files in 'sdk/'. The configure step copies the checkout into the build folder and puts them over it (cmake/sdk_copy.cmake), so the checkout itself stays as cloned.
+
+2. The extracted game in assets/ at the repo root (default.xex and the rest), as on Windows / Linux.
+
+3. Configure and build (Apple Silicon; on an Intel Mac or VM use mac-amd64-release):
+     cmake --preset mac-arm64-release -DREXSDK_DIR=$HOME/rexglue-sdk -DREXGLUE_USE_VULKAN=ON
+     cmake --build out/build/mac-arm64-release
+
+   The first configure builds the shader compiler (DXC) from source into out/build/<preset>/dxc-spirv. May take 10-30 minutes. With the LunarG Vulkan SDK installed (VULKAN_SDK set) its libdxcompiler.dylib is used instead.
+   The SPIR-V shader packs (shaders/spirv*.pack) are the same files as on Linux / Windows Vulkan. They can be copied from another build into out/build/<preset>/shaders/.
+
+4. Test from the build folder: put the game in out/build/<preset>/assets and run ./sst_rematch there
+   (outside an app bundle everything stays next to the exe, as on Linux).
+
+5. The app can be built with cmake --build out/build/mac-arm64-release --target sst_package_macos -> out/build/<preset>/package/sst_rematch_macos.zip ("SST Rematch.app" + README.txt), ad-hoc signed.

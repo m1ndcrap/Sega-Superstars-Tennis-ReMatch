@@ -1,18 +1,22 @@
 // D3D12 backend of gfx
 
 #include "gpu/native/gfx/d3d12/d3d12_gfx.h"
+#include "gpu/native/gfx/hlsl_kernels.h"
 
-#include <rex/logging.h>
-#include <rex/ui/d3d12/d3d12_provider.h>
-#include <rex/ui/d3d12/d3d12_util.h>
+#include <rex/logging/log_category.h>
+#include "gpu/xenos/host/d3d12/d3d12_provider.h"
+#include "gpu/xenos/host/d3d12/d3d12_objects.h"
 
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
+#include <unordered_set>
 
 namespace sst::gfx::d3d12
 {
@@ -56,9 +60,12 @@ namespace sst::gfx::d3d12
       ComPtr<ID3D12Resource> resource;
     };
 
+    class D3D12Device;
+
     class D3D12Buffer final : public Buffer
     {
     public:
+      ~D3D12Buffer() override;
       void SetName(std::string_view name) override { resource->SetName(Wide(name).c_str()); }
 
       const uint8_t *Map(size_t begin, size_t end) override
@@ -79,6 +86,12 @@ namespace sst::gfx::d3d12
       }
 
       ComPtr<ID3D12Resource> resource;
+      HeapType heap = HeapType::kDefault;
+
+      // (compute: the device that knows the buffer by address, and the buffer's descriptors for kernels - ShaderAddress)
+      D3D12Device *owner = nullptr;
+      std::shared_ptr<std::atomic<bool>> alive;
+      uint32_t srv = UINT32_MAX, uav = UINT32_MAX;
     };
 
     class D3D12Pipeline final : public Pipeline
@@ -93,8 +106,6 @@ namespace sst::gfx::d3d12
       ComPtr<ID3D12QueryHeap> heap;
     };
 
-    class D3D12Device;
-
     class D3D12CommandList final : public CommandList
     {
     public:
@@ -102,7 +113,7 @@ namespace sst::gfx::d3d12
       bool Create(uint32_t slots);
 
       void Begin(uint32_t slot, std::string_view name) override;
-      void End() override { list_->Close(); }
+      void End() override;
 
       void Barrier(Texture &texture, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) override
       {
@@ -185,10 +196,13 @@ namespace sst::gfx::d3d12
         list_->SetMarker(0, wide.c_str(), UINT((wide.size() + 1) * sizeof(wchar_t)));
       }
 
+      void Dispatch(void *kernel, const GpuAddress *buffers, uint32_t count, uint32_t threads, bool barrier) override;
+
       ID3D12GraphicsCommandList *list() const { return list_.Get(); }
 
     private:
       D3D12Device &device_;
+      bool dispatched_ = false;
       std::vector<ComPtr<ID3D12CommandAllocator>> allocators_;
       ComPtr<ID3D12GraphicsCommandList> list_;
     };
@@ -198,12 +212,15 @@ namespace sst::gfx::d3d12
     class D3D12Device final : public Device
     {
     public:
-      explicit D3D12Device(const rex::ui::d3d12::D3D12Provider &provider) : provider_(provider), device_(provider.GetDevice()), queue_(provider.GetDirectQueue()) {}
+      explicit D3D12Device(const rex::gpu::d3d12::D3D12Provider &provider) : provider_(provider), device_(provider.GetDevice()), queue_(provider.GetDirectQueue()) {}
 
       ~D3D12Device() override
       {
         if (fence_)
           WaitFence(fence_value_);
+
+        kernels_.reset();
+        alive_->store(false);
 
         if (event_)
           CloseHandle(event_);
@@ -214,18 +231,107 @@ namespace sst::gfx::d3d12
         if (!device_ || !queue_ || FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))))
           return false;
 
+        // Compute kernels (GPU memexport) need unbounded SRV tables, 64-bit integers and wave operations
+        D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
+        D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_0};
+        compute_supported_ = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o))) && o.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+                             SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1))) && o1.WaveOps && o1.Int64ShaderOps &&
+                             SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) && sm.HighestShaderModel >= D3D_SHADER_MODEL_6_0;
+
+        if (!compute_supported_)
+          REXLOG_INFO("[sst-native] D3D12: no compute kernels (needs resource binding tier 2, wave operations and 64-bit integers in shaders): memory-export shaders stay on the CPU");
+
         event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         return event_ != nullptr;
       }
 
       Backend backend() const override { return Backend::kD3D12; }
       ShaderFormat shader_format() const override { return ShaderFormat::kDxil; }
+      KernelLanguage kernel_language() const override { return kernels_ ? KernelLanguage::kHlslDxil : KernelLanguage::kNone; }
+
+      void *ComputeKernel(const std::string *source, std::string_view entry) override { return source && kernels_ ? kernels_->Get(*source, entry) : nullptr; }
+
+      // An address in an upload buffer: an SRV in the kernels' read table; in compute output: a UAV in their writable table (bit 31 of the slot). The slot is the high word, the offset in the buffer the low
+      GpuAddress ShaderAddress(GpuAddress address) override
+      {
+        std::lock_guard lock(buffers_mutex_);
+        D3D12Buffer *b = Find(address);
+
+        if (!b || !kernels_ || address - b->gpu > 0xFFFFFFFFu)
+          return 0;
+
+        const bool rw = b->heap == HeapType::kGpuOutput;
+        uint32_t &slot = rw ? b->uav : b->srv;
+
+        if (slot == UINT32_MAX)
+        {
+          slot = TakeSlot(rw ? uav_slots_ : srv_slots_);
+
+          if (slot == UINT32_MAX)
+          {
+            if (!slots_full_logged_.exchange(true))
+              REXLOG_WARN("[sst-native] D3D12: compute descriptors used up ({} buffers read by kernels): the rest go to the CPU", kComputeSrvs + kComputeUavs);
+
+            return 0;
+          }
+
+          WriteComputeView(*b, rw);
+        }
+
+        if (rw)
+          uavs_.insert(b->resource.Get());
+
+        return (uint64_t(slot | (rw ? 0x80000000u : 0)) << 32) | (address - b->gpu);
+      }
+
+      // A dispatch's root UAV: compute output memory only; remembered for the transition back at the list's end
+      bool NoteUav(GpuAddress address)
+      {
+        std::lock_guard lock(buffers_mutex_);
+        D3D12Buffer *b = Find(address);
+
+        if (!b || b->heap != HeapType::kGpuOutput)
+          return false;
+
+        uavs_.insert(b->resource.Get());
+        return true;
+      }
+
+      std::vector<ID3D12Resource *> TakeUavs()
+      {
+        std::lock_guard lock(buffers_mutex_);
+        std::vector<ID3D12Resource *> out(uavs_.begin(), uavs_.end());
+        uavs_.clear();
+        return out;
+      }
+
+      void ForgetBuffer(D3D12Buffer *b)
+      {
+        std::lock_guard lock(buffers_mutex_);
+
+        if (auto it = buffers_.find(b->gpu); it != buffers_.end() && it->second == b)
+          buffers_.erase(it);
+
+        // (a list being recorded may still read the slots: reused once the GPU is past it)
+        const uint64_t after = fence_value_.load() + 2;
+
+        if (b->srv != UINT32_MAX)
+          srv_slots_.retired.push_back({after, b->srv});
+
+        if (b->uav != UINT32_MAX)
+          uav_slots_.retired.push_back({after, b->uav});
+      }
+
+      ID3D12RootSignature *compute_root() const { return compute_root_.Get(); }
+      D3D12_GPU_DESCRIPTOR_HANDLE compute_srvs() const { return SrvGpu(compute_base_); }
+      D3D12_GPU_DESCRIPTOR_HANDLE compute_uavs() const { return SrvGpu(compute_base_ + kComputeSrvs); }
 
       TextureRef CreateTexture(const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES initial, const D3D12_CLEAR_VALUE *clear) override
       {
         auto t = std::make_shared<D3D12Texture>();
 
-        if (FAILED(device_->CreateCommittedResource(&rex::ui::d3d12::util::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc, initial, clear, IID_PPV_ARGS(&t->resource))))
+        if (FAILED(device_->CreateCommittedResource(&rex::gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc, initial, clear, IID_PPV_ARGS(&t->resource))))
           return nullptr;
 
         t->desc = desc;
@@ -236,20 +342,39 @@ namespace sst::gfx::d3d12
       {
         D3D12_HEAP_PROPERTIES props = {heap == HeapType::kUpload ? D3D12_HEAP_TYPE_UPLOAD : heap == HeapType::kReadback ? D3D12_HEAP_TYPE_READBACK
                                                                                                                         : D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC bd = BufferDesc(size);
+        const bool output = heap == HeapType::kGpuOutput;
 
-        const D3D12_RESOURCE_DESC bd = BufferDesc(size);
+        // Compute output: system memory the CPU reads cached and kernels write as UAVs (a readback heap can't be one); starts in COMMON, promoted by each use
+        if (output)
+        {
+          props = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
+          bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+          initial = D3D12_RESOURCE_STATE_COMMON;
+        }
+
         auto b = std::make_shared<D3D12Buffer>();
 
         if (FAILED(device_->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &bd, initial, nullptr, IID_PPV_ARGS(&b->resource))))
           return nullptr;
 
         b->size = size;
+        b->heap = heap;
 
         if (heap != HeapType::kReadback)
           b->gpu = b->resource->GetGPUVirtualAddress();
 
         if (heap == HeapType::kUpload && FAILED(b->resource->Map(0, nullptr, reinterpret_cast<void **>(&b->cpu))))
           return nullptr;
+
+        // (what kernels may read or write: known by address)
+        if (heap == HeapType::kUpload || output)
+        {
+          std::lock_guard lock(buffers_mutex_);
+          b->owner = this;
+          b->alive = alive_;
+          buffers_[b->gpu] = b.get();
+        }
 
         return b;
       }
@@ -269,7 +394,7 @@ namespace sst::gfx::d3d12
         return SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) && q.NumQualityLevels > 0;
       }
 
-      bool CreateTables(const TableSizes &sizes) override
+      bool CreateTables(TableSizes &sizes) override
       {
         auto heap = [&](D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count, bool visible, ComPtr<ID3D12DescriptorHeap> &out, uint32_t &increment)
         {
@@ -281,7 +406,26 @@ namespace sst::gfx::d3d12
           return SUCCEEDED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&out)));
         };
 
-        return heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, sizes.srv, true, srv_heap_, srv_size_) && heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, sizes.sampler, true, sampler_heap_, sampler_size_) && heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, sizes.rtv, false, rtv_heap_, rtv_size_) && heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, sizes.dsv, false, dsv_heap_, dsv_size_);
+        // (compute's read and writable tables after the renderer's views: the draw shaders index from the heap's start)
+        compute_base_ = sizes.srv;
+        const uint32_t compute = compute_supported_ ? kComputeSrvs + kComputeUavs : 0;
+
+        if (!heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, sizes.srv + compute, true, srv_heap_, srv_size_) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, sizes.sampler, true, sampler_heap_, sampler_size_) ||
+            !heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, sizes.rtv, false, rtv_heap_, rtv_size_) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, sizes.dsv, false, dsv_heap_, dsv_size_))
+          return false;
+
+        // (binding tier 2: a UAV table's every descriptor must be valid)
+        for (uint32_t i = 0; compute && i < kComputeUavs; ++i)
+        {
+          D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+          ud.Format = DXGI_FORMAT_R32_TYPELESS;
+          ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+          ud.Buffer.NumElements = 1;
+          ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+          device_->CreateUnorderedAccessView(nullptr, nullptr, &ud, Cpu(srv_heap_.Get(), srv_size_, compute_base_ + kComputeSrvs + i));
+        }
+
+        return true;
       }
 
       void WriteSrv(uint32_t slot, Texture &texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &desc) override
@@ -304,7 +448,14 @@ namespace sst::gfx::d3d12
         device_->CreateDepthStencilView(static_cast<D3D12Texture &>(texture).resource.Get(), desc, Dsv(slot));
       }
 
-      bool CreateLayouts() override { return CreateDrawRoot() && CreateBlitRoot(); }
+      bool CreateLayouts() override
+      {
+        if (!CreateDrawRoot() || !CreateBlitRoot())
+          return false;
+
+        CreateCompute();
+        return true;
+      }
 
       PipelineRef CreatePipeline(const PipelineDesc &desc, int32_t *error) override
       {
@@ -346,12 +497,19 @@ namespace sst::gfx::d3d12
         return l->Create(slots) ? std::move(l) : nullptr;
       }
 
-      uint64_t Submit(CommandList &list) override
+      uint64_t Submit(CommandList &list, CommandList *first) override
       {
-        ID3D12CommandList *lists[] = {static_cast<D3D12CommandList &>(list).list()};
-        queue_->ExecuteCommandLists(1, lists);
-        queue_->Signal(fence_.Get(), ++fence_value_);
-        return fence_value_;
+        ID3D12CommandList *lists[2];
+        UINT n = 0;
+
+        if (first)
+          lists[n++] = static_cast<D3D12CommandList &>(*first).list();
+
+        lists[n++] = static_cast<D3D12CommandList &>(list).list();
+        queue_->ExecuteCommandLists(n, lists);
+        const uint64_t value = ++fence_value_;
+        queue_->Signal(fence_.Get(), value);
+        return value;
       }
 
       uint64_t CompletedFence() override { return fence_->GetCompletedValue(); }
@@ -440,7 +598,7 @@ namespace sst::gfx::d3d12
         return SUCCEEDED(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&out)));
       }
 
-      // XenosRecomp's D3D12 layout: root CBVs b0-b2 space4 (VS / PS / shared constants), b3-b4 space4 (the VS / PS constants again, read as an array for relative addressing), unbounded SRV tables t0 spaces 0-2 (2D / 3D / cube) and samplers s0 space3
+      // XenosRecomp's D3D12 layout: root CBVs b0-b2 space4 (VS / PS / shared constants), b3-b4 space4 (VS / PS constants as arrays), SRV tables t0 spaces 0-2 (2D / 3D / cube), samplers s0 space3
       bool CreateDrawRoot()
       {
         D3D12_ROOT_PARAMETER params[9] = {};
@@ -476,7 +634,124 @@ namespace sst::gfx::d3d12
         return Serialize(rs, draw_root_);
       }
 
-      // b0 = 8 root constants (source offset, flags, gamma; source rectangle for FXAA), t0 = source, s0 = linear clamp
+      // Compute (memexport_gpu_kernel.h's D3D12 prelude): 0 root SRV t0 (parameters), 1 / 2 root UAVs u0 / u1 (output, counters), 3 the read table (t0 space1, unbounded), 4 the writable table (u0 space1)
+      void CreateCompute()
+      {
+        if (!compute_supported_ || !srv_heap_)
+          return;
+
+        const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kComputeUavs, 0, 1, 0}};
+        D3D12_ROOT_PARAMETER params[5] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[2].Descriptor.ShaderRegister = 1;
+
+        for (UINT i = 0; i < 2; ++i)
+        {
+          params[3 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+          params[3 + i].DescriptorTable = {1, &ranges[i]};
+        }
+
+        D3D12_ROOT_SIGNATURE_DESC rs = {};
+        rs.NumParameters = 5;
+        rs.pParameters = params;
+
+        if (!Serialize(rs, compute_root_))
+          return;
+
+        // (the pipelines live until the device: released with kernels_ once the GPU is idle)
+        kernels_ = std::make_unique<HlslKernels>(ShaderFormat::kDxil, "D3D12", [this](const std::vector<uint8_t> &code, const std::string &, std::string &error) -> std::shared_ptr<void>
+                                                 {
+          D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+          d.pRootSignature = compute_root_.Get();
+          d.CS = {code.data(), code.size()};
+          ID3D12PipelineState *pso = nullptr;
+          const HRESULT hr = device_->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+
+          if (FAILED(hr))
+          {
+            char text[96];
+            std::snprintf(text, sizeof(text), "CreateComputePipelineState failed (%08X; is dxil.dll next to the exe?)", uint32_t(hr));
+            error = text;
+            return nullptr;
+          }
+
+          return std::shared_ptr<void>(pso, [](void *p) { static_cast<ID3D12PipelineState *>(p)->Release(); }); });
+      }
+
+      struct SlotPool
+      {
+        uint32_t count = 0, next = 0;
+        std::vector<uint32_t> free;
+        std::vector<std::pair<uint64_t, uint32_t>> retired; // (reusable once the fence reaches .first)
+      };
+
+      uint32_t TakeSlot(SlotPool &pool)
+      {
+        const uint64_t done = fence_->GetCompletedValue();
+
+        for (auto it = pool.retired.begin(); it != pool.retired.end();)
+        {
+          if (it->first <= done)
+          {
+            pool.free.push_back(it->second);
+            it = pool.retired.erase(it);
+          }
+          else
+          {
+            ++it;
+          }
+        }
+
+        if (!pool.free.empty())
+        {
+          const uint32_t slot = pool.free.back();
+          pool.free.pop_back();
+          return slot;
+        }
+
+        return pool.next < pool.count ? pool.next++ : UINT32_MAX;
+      }
+
+      // A raw view of the whole buffer at its slot (buffers_mutex_ held)
+      void WriteComputeView(const D3D12Buffer &b, bool rw)
+      {
+        const UINT words = UINT(std::min<uint64_t>(b.size / 4, 1u << 27));
+
+        if (rw)
+        {
+          D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+          ud.Format = DXGI_FORMAT_R32_TYPELESS;
+          ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+          ud.Buffer.NumElements = words;
+          ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+          device_->CreateUnorderedAccessView(b.resource.Get(), nullptr, &ud, Cpu(srv_heap_.Get(), srv_size_, compute_base_ + kComputeSrvs + b.uav));
+          return;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = DXGI_FORMAT_R32_TYPELESS;
+        sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Buffer.NumElements = words;
+        sd.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        device_->CreateShaderResourceView(b.resource.Get(), &sd, Cpu(srv_heap_.Get(), srv_size_, compute_base_ + b.srv));
+      }
+
+      // The buffer holding `address` (buffers_mutex_ held)
+      D3D12Buffer *Find(GpuAddress address)
+      {
+        auto it = buffers_.upper_bound(address);
+
+        if (it == buffers_.begin())
+          return nullptr;
+
+        --it;
+        return address < it->first + it->second->size ? it->second : nullptr;
+      }
+
+      // b0 = 8 root constants (source offset, flags, gamma; FXAA source rect), t0 = source, s0 = linear clamp
       bool CreateBlitRoot()
       {
         D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -500,16 +775,35 @@ namespace sst::gfx::d3d12
         return Serialize(rs, blit_root_);
       }
 
-      const rex::ui::d3d12::D3D12Provider &provider_;
+      const rex::gpu::d3d12::D3D12Provider &provider_;
       ID3D12Device *device_;
       ID3D12CommandQueue *queue_;
       ComPtr<ID3D12Fence> fence_;
       HANDLE event_ = nullptr;
-      uint64_t fence_value_ = 0;
+      std::atomic<uint64_t> fence_value_{0};
       ComPtr<ID3D12DescriptorHeap> srv_heap_, sampler_heap_, rtv_heap_, dsv_heap_;
       uint32_t srv_size_ = 0, sampler_size_ = 0, rtv_size_ = 0, dsv_size_ = 0;
       ComPtr<ID3D12RootSignature> draw_root_, blit_root_;
+
+      // Compute: kernels' descriptors (8192 read, 32 writable: binding tier 2 allows 64 UAVs a stage), buffers by address
+      static constexpr uint32_t kComputeSrvs = 8192, kComputeUavs = 32;
+      bool compute_supported_ = false;
+      uint32_t compute_base_ = 0;
+      ComPtr<ID3D12RootSignature> compute_root_;
+      std::mutex buffers_mutex_;
+      std::map<GpuAddress, D3D12Buffer *> buffers_;
+      SlotPool srv_slots_{kComputeSrvs, 1}, uav_slots_{kComputeUavs}; // (read slot 0 unused: its offset 0 would encode as 0, "no address")
+      std::unordered_set<ID3D12Resource *> uavs_;                     // (promoted to UAVs since the last list's end)
+      std::atomic<bool> slots_full_logged_{false};
+      const std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+      std::unique_ptr<HlslKernels> kernels_;
     };
+
+    D3D12Buffer::~D3D12Buffer()
+    {
+      if (owner && *alive)
+        owner->ForgetBuffer(this);
+    }
 
     bool D3D12CommandList::Create(uint32_t slots)
     {
@@ -533,6 +827,7 @@ namespace sst::gfx::d3d12
       ID3D12CommandAllocator *a = allocators_[slot % allocators_.size()].Get();
       a->Reset();
       list_->Reset(a, nullptr);
+      dispatched_ = false;
 
       if (!name.empty())
         list_->SetName(Wide(name).c_str());
@@ -542,6 +837,57 @@ namespace sst::gfx::d3d12
         ID3D12DescriptorHeap *heaps[] = {device_.srv_heap(), device_.sampler_heap()};
         list_->SetDescriptorHeaps(2, heaps);
       }
+    }
+
+    void D3D12CommandList::End()
+    {
+      // Compute output read later (vertices, copies, the next frames' kernels): back to COMMON, from which each use promotes it
+      if (dispatched_)
+      {
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+
+        for (ID3D12Resource *r : device_.TakeUavs())
+          barriers.push_back(Transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON));
+
+        if (!barriers.empty())
+          list_->ResourceBarrier(UINT(barriers.size()), barriers.data());
+
+        dispatched_ = false;
+      }
+
+      list_->Close();
+    }
+
+    // The kernels' buffers (memexport_gpu_kernel.h): 0 parameters (root SRV); memexport's 2 output and 3 counters, the vertex decode's 1 output (root UAVs). Memexport's 1 (its old input) is unused
+    void D3D12CommandList::Dispatch(void *kernel, const GpuAddress *buffers, uint32_t count, uint32_t threads, bool barrier)
+    {
+      if (!kernel || !threads || count < 2 || count > 4)
+        return;
+
+      const GpuAddress output = buffers[count >= 3 ? 2 : 1], stats = count >= 4 ? buffers[3] : output;
+
+      if (!device_.NoteUav(output) || !device_.NoteUav(stats))
+        return;
+
+      if (!dispatched_)
+      {
+        list_->SetComputeRootSignature(device_.compute_root());
+        list_->SetComputeRootDescriptorTable(3, device_.compute_srvs());
+        list_->SetComputeRootDescriptorTable(4, device_.compute_uavs());
+      }
+      else if (barrier)
+      {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; // (every UAV: a dispatch reading an earlier one's output)
+        list_->ResourceBarrier(1, &b);
+      }
+
+      dispatched_ = true;
+      list_->SetPipelineState(static_cast<ID3D12PipelineState *>(kernel));
+      list_->SetComputeRootShaderResourceView(0, buffers[0]);
+      list_->SetComputeRootUnorderedAccessView(1, output);
+      list_->SetComputeRootUnorderedAccessView(2, stats);
+      list_->Dispatch((threads + 63) / 64, 1, 1);
     }
 
     void D3D12CommandList::ClearRtv(uint32_t rtv, const float color[4], const D3D12_RECT *rects, uint32_t rect_count)
@@ -734,7 +1080,7 @@ namespace sst::gfx::d3d12
     }
   }
 
-  std::unique_ptr<Device> CreateDevice(const rex::ui::d3d12::D3D12Provider &provider)
+  std::unique_ptr<Device> CreateDevice(const rex::gpu::d3d12::D3D12Provider &provider)
   {
     auto device = std::make_unique<D3D12Device>(provider);
     return device->Initialize() ? std::move(device) : nullptr;

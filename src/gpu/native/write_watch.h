@@ -7,15 +7,15 @@
 
 #include <cstdint>
 
-namespace rex::memory
+namespace rex::kernel
 {
-  class Memory;
+  class GuestAddressSpace;
 }
 
 namespace sst::native::write_watch
 {
   // Registers with the SDK (once). False: not available, and Enabled() stays false
-  bool Install(rex::memory::Memory *memory);
+  bool Install(rex::kernel::GuestAddressSpace *memory);
   bool Enabled();
 
   // Changes whenever any page of [phys, phys + size) is written (or memory is released)
@@ -29,4 +29,7 @@ namespace sst::native::write_watch
 
   // Write faults since the last call
   uint64_t TakeFaults();
+
+  // How many times memory was released or written in bulk (> 16 MB at once): each changes every Stamp, so a stamp moved only by these says nothing about the range
+  uint32_t BulkCount();
 }

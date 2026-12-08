@@ -1,4 +1,4 @@
-// Native renderer: what the renderer_*.cpp files share (includes, options, guest-memory and state helpers, the pipeline key). Private to the renderer.
+// What the renderer_*.cpp files share (includes, options, guest-memory and state helpers, the pipeline key). Private to the renderer.
 
 #pragma once
 
@@ -8,13 +8,13 @@
 #include "gpu/native/shader_cache.h"
 #include "gpu/native/texture_cache.h"
 #include "gpu/native/vertex_format.h"
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/graphics/xenos.h>
-#include <rex/logging.h>
-#include <rex/system/xmemory.h>
+#include "platform/cvars.h"
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
+#include <rex/logging/log_category.h>
+#include "platform/guest_space.h"
 #include <xxhash.h>
-#include <fmt/format.h>
+#include <format>
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
@@ -29,55 +29,98 @@
 #include <cstring>
 
 // Renderer options (defined in renderer.cpp)
-REXCVAR_DECLARE(bool, sst_native_quads);
-REXCVAR_DECLARE(bool, sst_native_debug_shading);
-REXCVAR_DECLARE(bool, sst_native_half_pixel);
-REXCVAR_DECLARE(bool, sst_native_memexport);
-REXCVAR_DECLARE(bool, sst_native_present_queue);
-REXCVAR_DECLARE(int32_t, sst_native_present_wait_ms);
-REXCVAR_DECLARE(int32_t, sst_native_geometry_cache_mb);
-REXCVAR_DECLARE(bool, sst_native_geometry_watch);
-REXCVAR_DECLARE(int32_t, sst_native_slow_frame_ms);
-REXCVAR_DECLARE(bool, sst_native_pipeline_async);
-REXCVAR_DECLARE(bool, sst_native_pipeline_library);
-REXCVAR_DECLARE(int32_t, sst_native_rt_trace);
-REXCVAR_DECLARE(bool, sst_native_render_targets);
-REXCVAR_DECLARE(bool, sst_native_memexport_async);
-REXCVAR_DECLARE(bool, sst_native_diagnostics);
-REXCVAR_DECLARE(bool, sst_native_memexport_cache);
-REXCVAR_DECLARE(std::string, sst_native_memexport_dump);
-REXCVAR_DECLARE(int32_t, sst_native_memexport_threads);
-REXCVAR_DECLARE(bool, sst_native_check_vs);
-REXCVAR_DECLARE(bool, sst_native_check_vs_all);
-REXCVAR_DECLARE(bool, sst_native_depth_flip_vs);
-REXCVAR_DECLARE(std::string, sst_native_trace_vs);
-REXCVAR_DECLARE(std::string, sst_native_skip_vs);
-REXCVAR_DECLARE(bool, sst_native_debug_markers);
-REXCVAR_DECLARE(bool, sst_native_debug_bisect);
-REXCVAR_DECLARE(bool, sst_native_skip_blended);
-REXCVAR_DECLARE(bool, sst_native_check_late_writes);
-REXCVAR_DECLARE(int32_t, sst_native_capture_frame);
-REXCVAR_DECLARE(bool, sst_native_ui_fit);
-REXCVAR_DECLARE(bool, sst_native_ui_fit_skip_3d);
-REXCVAR_DECLARE(bool, sst_native_wide_targets);
-REXCVAR_DECLARE(bool, sst_native_frame_16bit);
-REXCVAR_DECLARE(bool, sst_present_dither);
-REXCVAR_DECLARE(bool, sst_native_bloom_smooth);
-REXCVAR_DECLARE(bool, sst_native_fringe_depth);
-REXCVAR_DECLARE(bool, sst_native_scissor);
-REXCVAR_DECLARE(std::string, sst_native_rt);
+SST_CVAR_DECLARE(bool, native_quads);
+SST_CVAR_DECLARE(bool, native_vertex_fast_path);
+SST_CVAR_DECLARE(bool, native_ui_fit_3d_verdict);
+SST_CVAR_DECLARE(bool, native_parallel_decode);
+SST_CVAR_DECLARE(bool, native_morph_reuse);
+SST_CVAR_DECLARE(bool, native_geo_copy_at_end);
+SST_CVAR_DECLARE(bool, native_ui_fit_cache);
+SST_CVAR_DECLARE(bool, native_debug_shading);
+SST_CVAR_DECLARE(bool, native_half_pixel);
+SST_CVAR_DECLARE(bool, native_memexport);
+SST_CVAR_DECLARE(bool, native_present_queue);
+SST_CVAR_DECLARE(int32_t, native_present_wait_ms);
+SST_CVAR_DECLARE(int32_t, native_geometry_cache_mb);
+SST_CVAR_DECLARE(bool, native_geometry_watch);
+SST_CVAR_DECLARE(int32_t, native_slow_frame_ms);
+SST_CVAR_DECLARE(bool, native_pipeline_async);
+SST_CVAR_DECLARE(bool, native_pipeline_library);
+SST_CVAR_DECLARE(int32_t, native_rt_trace);
+SST_CVAR_DECLARE(bool, native_render_targets);
+SST_CVAR_DECLARE(bool, native_memexport_async);
+SST_CVAR_DECLARE(bool, native_diagnostics);
+SST_CVAR_DECLARE(bool, native_memexport_cache);
+SST_CVAR_DECLARE(std::string, native_memexport_dump);
+SST_CVAR_DECLARE(std::string, gpu_memexport);
+SST_CVAR_DECLARE(bool, gpu_memexport_cpu);
+SST_CVAR_DECLARE(bool, gpu_morph_prev);
+SST_CVAR_DECLARE(int32_t, native_memexport_threads);
+SST_CVAR_DECLARE(bool, native_check_vs);
+SST_CVAR_DECLARE(bool, native_check_vs_all);
+SST_CVAR_DECLARE(bool, native_depth_flip_vs);
+SST_CVAR_DECLARE(std::string, native_trace_vs);
+SST_CVAR_DECLARE(std::string, native_skip_vs);
+SST_CVAR_DECLARE(bool, native_debug_markers);
+SST_CVAR_DECLARE(bool, native_debug_bisect);
+SST_CVAR_DECLARE(bool, native_skip_blended);
+SST_CVAR_DECLARE(bool, native_check_late_writes);
+SST_CVAR_DECLARE(int32_t, native_capture_frame);
+SST_CVAR_DECLARE(bool, native_ui_fit);
+SST_CVAR_DECLARE(bool, native_ui_fit_skip_3d);
+SST_CVAR_DECLARE(bool, native_wide_targets);
+SST_CVAR_DECLARE(bool, native_frame_16bit);
+SST_CVAR_DECLARE(bool, native_present_from_target);
+SST_CVAR_DECLARE(bool, native_scene_direct);
+SST_CVAR_DECLARE(bool, native_uniform_copies);
+SST_CVAR_DECLARE(bool, native_model_stats);
+SST_CVAR_DECLARE(bool, native_weld);
+SST_CVAR_DECLARE(bool, native_layout_cache);
+SST_CVAR_DECLARE(int32_t, model_detail);
+SST_CVAR_DECLARE(double, model_lod_ratio);
+SST_CVAR_DECLARE(double, model_lod_ratio_char);
+SST_CVAR_DECLARE(double, model_lod_ratio_npc);
+SST_CVAR_DECLARE(double, model_lod_error_npc);
+SST_CVAR_DECLARE(bool, model_lod_opaque_only);
+SST_CVAR_DECLARE(double, model_lod_uv_weight);
+SST_CVAR_DECLARE(bool, model_lod_blended_court);
+SST_CVAR_DECLARE(std::string, model_lod_tight_chars);
+SST_CVAR_DECLARE(double, model_lod_error_tight);
+SST_CVAR_DECLARE(double, model_lod_error);
+SST_CVAR_DECLARE(double, model_lod_error_court);
+SST_CVAR_DECLARE(int32_t, native_lod_budget);
+SST_CVAR_DECLARE(bool, native_10bit_as_16);
+SST_CVAR_DECLARE(bool, native_merge_split_resolves);
+SST_CVAR_DECLARE(int32_t, native_scene_split);
+SST_CVAR_DECLARE(bool, present_dither);
+SST_CVAR_DECLARE(bool, native_bloom_smooth);
+SST_CVAR_DECLARE(bool, native_bloom_smooth_half);
+SST_CVAR_DECLARE(bool, native_depth_copy_reduce);
+SST_CVAR_DECLARE(bool, native_lazy_resolve_clears);
+SST_CVAR_DECLARE(bool, native_clear_padding_rows);
+SST_CVAR_DECLARE(bool, native_present_timing);
+SST_CVAR_DECLARE(bool, native_glow_occlusion);
+SST_CVAR_DECLARE(bool, native_shimmer_occlusion);
+SST_CVAR_DECLARE(int32_t, native_pass_sample);
+SST_CVAR_DECLARE(bool, court_shadows);
+SST_CVAR_DECLARE(bool, char_shadows);
+SST_CVAR_DECLARE(int32_t, shadow_quality);
+SST_CVAR_DECLARE(int32_t, court_shadowless_light);
+SST_CVAR_DECLARE(bool, native_fringe_depth);
+SST_CVAR_DECLARE(bool, native_scissor);
+SST_CVAR_DECLARE(std::string, native_rt);
 
 // Video settings (menu/graphics_menu.cpp)
-REXCVAR_DECLARE(int32_t, sst_resolution);
-REXCVAR_DECLARE(int32_t, sst_render_scale);
-REXCVAR_DECLARE(int32_t, sst_shadow_size);
-REXCVAR_DECLARE(int32_t, sst_brightness);
-REXCVAR_DECLARE(int32_t, sst_fps_limit);
-REXCVAR_DECLARE(int32_t, sst_aa_type);
-REXCVAR_DECLARE(int32_t, sst_aa_level);
-REXCVAR_DECLARE(bool, sst_bloom);
-REXCVAR_DECLARE(bool, sst_fps_counter);
-REXCVAR_DECLARE(int32_t, sst_aspect);
+SST_CVAR_DECLARE(int32_t, resolution);
+SST_CVAR_DECLARE(int32_t, render_scale);
+SST_CVAR_DECLARE(int32_t, shadow_size);
+SST_CVAR_DECLARE(int32_t, brightness);
+SST_CVAR_DECLARE(int32_t, fps_limit);
+SST_CVAR_DECLARE(int32_t, aa_type);
+SST_CVAR_DECLARE(int32_t, aa_level);
+SST_CVAR_DECLARE(bool, bloom);
+SST_CVAR_DECLARE(bool, fps_counter);
+SST_CVAR_DECLARE(int32_t, aspect);
 
 namespace sst::native
 {
@@ -86,7 +129,12 @@ namespace sst::native
     constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
     // The presenter's guest output format (the SDK's D3D12 / Vulkan presenters: 10:10:10:2 UNORM)
+    // The image handed to the presenter. Apple: 8 bits (the drawable is BGRA8 and the present dithers at 8-bit steps; 10 bits only cost)
+#if defined(__APPLE__)
+    constexpr DXGI_FORMAT kOutputFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+#else
     constexpr DXGI_FORMAT kOutputFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+#endif
 
     // A debug hotkey (F9 capture, F10 render-target trace, bisect keys) was pressed since the last check. Windows virtual-key codes
     inline bool DebugKeyPressed(int vk)
@@ -108,7 +156,7 @@ namespace sst::native
     // Placeholder descriptor indices (heap slots)
     constexpr uint32_t kPlaceholder2D = 0, kPlaceholder3D = 1, kPlaceholderCube = 2;
 
-    // Black 3D: stands in for the stacked shadow map (sampled as 3D) until render targets are emulated - depth 0 reads as "lit" in the game's shadow test
+    // Black 3D: stands in for the stacked shadow map (sampled as 3D) until render targets are emulated; depth 0 reads as "lit"
     constexpr uint32_t kPlaceholder3DBlack = 3;
 
     // Heap slots below these are placeholders / default samplers; the rest belong to the texture cache
@@ -123,7 +171,7 @@ namespace sst::native
     // Slot for VS inputs the declaration doesn't provide (reads zeros)
     constexpr UINT kZeroInputSlot = 31;
 
-    // On the render thread, the guest memory a command needs as it was when the game issued it (device state, patched microcode, vertex data from the caller) is read from snapshots taken by the hook (see native.cpp)
+    // On the render thread, the guest memory a command needs as the game issued it (device state, patched microcode, caller vertex data) is read from the hook's snapshots (native.cpp)
     inline thread_local const GuestOverlay *t_overlays = nullptr;
     inline thread_local uint32_t t_overlay_count = 0;
     inline const uint8_t *GuestPtr(const uint8_t *base, uint32_t addr)
@@ -185,7 +233,7 @@ namespace sst::native
       return {Px(r.left, s.x), Px(r.top, s.y), Px(r.right, s.x), Px(r.bottom, s.y)};
     }
 
-    // Vertex declaration bound at dev+0x2E2C (CreateVertexDeclaration sub_82300CA8 / its init sub_82300BB8): +0x18 element count, elements from +0x34, 12 bytes each {u16 stream, u16 offset, u32 D3DDECLTYPE (bits 0-5: the vertex format), u8 method, u8 usage, u8 usage index}. Vertex declaration bound at dev+0x2E2C (CreateVertexDeclaration sub_82300CA8, filled by sub_82300BB8): +0x18 element count, elements from +0x34, 12 bytes each {u16 stream, u16 offset, u32 D3DDECLTYPE (bits 0-5: the vertex format), u8 method, u8 usage, u8 usage index}; the list ends at stream 0xFF
+    // Vertex declaration at dev+0x2E2C (CreateVertexDeclaration sub_82300CA8, filled by sub_82300BB8): +0x18 count, elements from +0x34, 12 bytes {u16 stream, u16 offset, u32 D3DDECLTYPE (bits 0-5 format), u8 method, u8 usage, u8 usage index}; ends at stream 0xFF
     struct DeclInput
     {
       uint32_t stream = 0, offset = 0, format = 0, components = 0, stride = 0;
@@ -228,7 +276,7 @@ namespace sst::native
           out.stream = all[i].stream;
           out.offset = all[i].offset;
           out.format = all[i].format;
-          out.components = uint32_t(rex::graphics::xenos::GetVertexFormatComponentCount(rex::graphics::xenos::VertexFormat(all[i].format)));
+          out.components = uint32_t(rex::xenos::GetVertexFormatComponentCount(rex::xenos::VertexFormat(all[i].format)));
           found = true;
         }
       }
@@ -366,10 +414,10 @@ namespace sst::native
       }
     }
 
-    // --sst_native_rt: which render targets draw into the single output until render targets are emulated. "auto" = targets whose viewport covers the 1280x720 frame (main scene + UI; skips shadow maps and bloom), "all", or a size as logged in 'render target' lines (e.g. 640x736).
+    // --sst_native_rt: which targets draw into the single output: "auto" = viewport covers the 1280x720 frame (scene + UI), "all", or a logged size (e.g. 640x736)
     inline bool RenderTargetSelected(const uint8_t *base, uint32_t dev, uint32_t size_word)
     {
-      const std::string filter = REXCVAR_GET(sst_native_rt);
+      const std::string filter = sst::cvars::native_rt.Get();
 
       if (filter == "all" || filter.empty())
         return true;
@@ -495,7 +543,7 @@ namespace sst::native
     float slope_bias;      // polygon offset scale (per pixel)
   };
 
-  // Pipelines are compiled on background threads (PipelineWorkers) and kept in an ID3D12PipelineLibrary saved to cache/pipelines.bin, so a pipeline is only ever compiled once per machine / driver. Until a new one is ready, draws that need it are skipped (no stall when a court loads).
+  // Pipelines compile on background threads (PipelineWorkers) into an ID3D12PipelineLibrary (cache/pipelines.bin), once per machine / driver; draws needing one are skipped until ready
   struct PipelineJob
   {
     uint64_t hash = 0;

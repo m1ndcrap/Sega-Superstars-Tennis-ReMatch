@@ -456,7 +456,7 @@ namespace sst::native::cpu_shader
       if (!ReadCf(ucode, dwords, cf, &ci))
         break;
 
-      const Op op = ci.opcode();
+      const Op op = ci.GetOpcode();
 
       switch (op)
       {
@@ -468,7 +468,7 @@ namespace sst::native::cpu_shader
       {
         const auto &c = *reinterpret_cast<const ucode::ControlFlowCondCallInstruction *>(&ci);
 
-        if (!c.is_unconditional() && c.is_predicated())
+        if (!c.IsUnconditional() && c.IsPredicated())
           return true;
 
         break;
@@ -478,7 +478,7 @@ namespace sst::native::cpu_shader
       {
         const auto &c = *reinterpret_cast<const ucode::ControlFlowCondJmpInstruction *>(&ci);
 
-        if (!c.is_unconditional() && c.is_predicated())
+        if (!c.IsUnconditional() && c.IsPredicated())
           return true;
 
         break;
@@ -488,7 +488,7 @@ namespace sst::native::cpu_shader
       {
         const auto &l = *reinterpret_cast<const ucode::ControlFlowLoopEndInstruction *>(&ci);
 
-        if (l.is_predicated_break())
+        if (l.IsPredicatedBreak())
           return true;
 
         break;
@@ -502,59 +502,58 @@ namespace sst::native::cpu_shader
       case Op::kCondExecPredCleanEnd:
       {
         const auto &e = *reinterpret_cast<const ucode::ControlFlowExecInstruction *>(&ci);
-        cf_end = std::min(cf_end, 2 * e.address());
+        cf_end = std::min(cf_end, 2 * e.GetAddress());
 
-        for (uint32_t i = 0; i < e.count(); ++i)
+        for (uint32_t i = 0; i < e.GetCount(); ++i)
         {
-          if (3 * size_t(e.address() + i) + 3 > dwords)
+          if (3 * size_t(e.GetAddress() + i) + 3 > dwords)
             return true;
 
-          const uint32_t *ins = &ucode[3 * (e.address() + i)];
+          const uint32_t *ins = &ucode[3 * (e.GetAddress() + i)];
 
-          if ((e.sequence() >> (2 * i)) & 1)
+          if ((e.GetSequence() >> (2 * i)) & 1)
           {
             const auto &f = *reinterpret_cast<const ucode::FetchInstruction *>(ins);
 
-            if (f.is_predicated())
+            if (f.IsPredicated())
               return true;
 
-            use(f.dest(), f.is_dest_relative());
+            use(f.GetDest(), f.IsDestRelative());
             const auto &v = *reinterpret_cast<const ucode::VertexFetchInstruction *>(ins);
 
-            if (!v.is_mini_fetch()) // a mini fetch's src field is unused (it reuses the full fetch's address)
-              use(v.src(), v.is_src_relative());
+            if (!v.IsMiniFetch()) // a mini fetch's src field is unused (it reuses the full fetch's address)
+              use(v.GetSrcReg(), v.IsSrcRelative());
           }
           else
           {
             const auto &a = *reinterpret_cast<const ucode::AluInstruction *>(ins);
 
-            if (a.is_predicated())
+            if (a.IsPredicated())
               return true;
 
-            // a0-relative constants are fine: operands are gathered per lane. Exports write export registers, not temps; also the scalar result: counting e62 here made every batch clear 64 registers. Only registers actually written (non-zero write mask) or read (operands the opcodes use) count:
-            // unused fields hold arbitrary register numbers (a retain_prev scalar dest of r63 made every batch clear all 64 registers)
-            const ucode::AluVectorOpcodeInfo &vinfo = ucode::GetAluVectorOpcodeInfo(a.vector_opcode());
-            const ucode::AluScalarOpcodeInfo &sinfo = ucode::GetAluScalarOpcodeInfo(a.scalar_opcode());
+            // Registers a batch must clear. Only those actually written (non-zero write mask) or read; exports and unused fields don't count
+            const ucode::AluVectorOpcodeTraits &vinfo = ucode::GetAluVectorOpcodeTraits(a.GetVectorOpcode());
+            const ucode::AluScalarOpcodeTraits &sinfo = ucode::GetAluScalarOpcodeTraits(a.GetScalarOpcode());
 
-            if (!a.is_export())
+            if (!a.IsExport())
             {
               if (a.GetVectorOpResultWriteMask())
-                use(a.vector_dest(), a.is_vector_dest_relative());
+                use(a.GetVectorDest(), a.IsVectorDestRelative());
 
               if (a.GetScalarOpResultWriteMask())
-                use(a.scalar_dest(), a.is_scalar_dest_relative());
+                use(a.GetScalarDest(), a.IsScalarDestRelative());
             }
 
             for (uint32_t s = 1; s <= 2; ++s)
-              if (vinfo.operand_components_used[s - 1] && a.src_is_temp(s))
-                use(ucode::AluInstruction::src_temp_reg(a.src_reg(s)), ucode::AluInstruction::is_src_temp_relative(a.src_reg(s)));
+              if (vinfo.operand_components_used[s - 1] && a.IsSrcTemp(s))
+                use(ucode::AluInstruction::GetSrcTempReg(a.GetSrcReg(s)), ucode::AluInstruction::IsSrcTempRelative(a.GetSrcReg(s)));
 
             // src3: the vector op's third operand, or the scalar op's operand
-            if ((vinfo.operand_components_used[2] || (a.scalar_opcode() != S::kRetainPrev && sinfo.operand_count == 1)) && a.src_is_temp(3))
-              use(ucode::AluInstruction::src_temp_reg(a.src_reg(3)), ucode::AluInstruction::is_src_temp_relative(a.src_reg(3)));
+            if ((vinfo.operand_components_used[2] || (a.GetScalarOpcode() != S::kRetainPrev && sinfo.operand_count == 1)) && a.IsSrcTemp(3))
+              use(ucode::AluInstruction::GetSrcTempReg(a.GetSrcReg(3)), ucode::AluInstruction::IsSrcTempRelative(a.GetSrcReg(3)));
 
             if (sinfo.operand_count == 2)
-              use(a.scalar_const_reg_op_src_temp_reg(), false);
+              use(a.GetScalarConstRegOpSrcTempReg(), false);
           }
         }
 
@@ -588,12 +587,12 @@ namespace sst::native::cpu_shader
         return;
       }
 
-      const Op op = ci.opcode();
+      const Op op = ci.GetOpcode();
 
       switch (op)
       {
       case Op::kNop:
-      case Op::kMarkVsFetchDone:
+      case Op::kMarkVSFetchDone:
         break;
 
       case Op::kExec:
@@ -611,48 +610,48 @@ namespace sst::native::cpu_shader
         if (op == Op::kCondExec || op == Op::kCondExecEnd || op == Op::kCondExecPredClean || op == Op::kCondExecPredCleanEnd)
         {
           const auto &cond = *reinterpret_cast<const ucode::ControlFlowCondExecInstruction *>(&ci);
-          run = cond.condition() == BoolConstant(cond.bool_address());
+          run = cond.GetCondition() == BoolConstant(cond.GetBoolAddress());
         }
         else if (op == Op::kCondExecPred || op == Op::kCondExecPredEnd)
         {
           const auto &cond = *reinterpret_cast<const ucode::ControlFlowCondExecPredInstruction *>(&ci);
-          run = cond.condition() == pred_[0];
+          run = cond.GetCondition() == pred_[0];
         }
 
         if (run)
         {
-          for (uint32_t i = 0; i < exec.count(); ++i)
+          for (uint32_t i = 0; i < exec.GetCount(); ++i)
           {
-            if (3 * size_t(exec.address() + i) + 3 > dwords_)
+            if (3 * size_t(exec.GetAddress() + i) + 3 > dwords_)
             {
               ++stats_->malformed;
               return;
             }
 
-            const uint32_t *ins = &ucode_[3 * (exec.address() + i)];
+            const uint32_t *ins = &ucode_[3 * (exec.GetAddress() + i)];
 
-            if ((exec.sequence() >> (2 * i)) & 1)
+            if ((exec.GetSequence() >> (2 * i)) & 1)
             {
               const auto &fetch = *reinterpret_cast<const ucode::FetchInstruction *>(ins);
 
-              if (fetch.is_predicated() && fetch.predicate_condition() != pred_[0])
+              if (fetch.IsPredicated() && fetch.GetPredicateCondition() != pred_[0])
                 continue;
 
-              if (fetch.opcode() == ucode::FetchOpcode::kVertexFetch)
+              if (fetch.GetOpcode() == ucode::FetchOpcode::kVertexFetch)
               {
-                ExecuteVfetch(ins, exec.address() + i);
+                ExecuteVfetch(ins, exec.GetAddress() + i);
               }
               else
               {
                 float zero[4][kLanes] = {}; // texture fetches: not supported (zero)
-                StoreFetch(fetch.dest(), fetch.is_dest_relative(), fetch.dest_swizzle(), zero);
+                StoreFetch(fetch.GetDest(), fetch.IsDestRelative(), fetch.GetDestSwizzle(), zero);
               }
             }
             else
             {
               const auto &alu = *reinterpret_cast<const ucode::AluInstruction *>(ins);
 
-              if (alu.is_predicated() && alu.predicate_condition() != pred_[0])
+              if (alu.IsPredicated() && alu.GetPredicateCondition() != pred_[0])
                 continue;
 
               ExecuteAlu(alu);
@@ -661,7 +660,7 @@ namespace sst::native::cpu_shader
         }
 
         // An *End exec ends the shader even when its condition skipped it.
-        if (ucode::DoesControlFlowOpcodeEndShader(op))
+        if (ucode::IsControlFlowOpcodeEnd(op))
           return;
 
         break;
@@ -673,21 +672,21 @@ namespace sst::native::cpu_shader
 
         if (state_.loop_depth >= 4)
         {
-          cf_next = ls.address();
+          cf_next = ls.GetAddress();
           break;
         }
 
         xenos::LoopConstant lc;
-        lc.value = c_.loop_constants ? c_.loop_constants[ls.loop_id() & 31] : 0;
+        lc.value = c_.loop_constants ? c_.loop_constants[ls.GetLoopID() & 31] : 0;
         const uint32_t d = state_.loop_depth;
         state_.loops[d] = lc;
 
-        if (!ls.is_repeat())
+        if (!ls.IsRepeat())
           state_.loop_iterators[d] = 0;
 
         if (state_.loop_iterators[d] >= lc.count)
         {
-          cf_next = ls.address(); // skip the loop
+          cf_next = ls.GetAddress(); // skip the loop
           break;
         }
 
@@ -704,9 +703,9 @@ namespace sst::native::cpu_shader
         const uint32_t d = state_.loop_depth - 1;
         const uint32_t it = ++state_.loop_iterators[d];
 
-        if (it < state_.loops[d].count && (!le.is_predicated_break() || le.condition() != pred_[0]))
+        if (it < state_.loops[d].count && (!le.IsPredicatedBreak() || le.GetCondition() != pred_[0]))
         {
-          cf_next = le.address();
+          cf_next = le.GetAddress();
           break;
         }
 
@@ -721,16 +720,16 @@ namespace sst::native::cpu_shader
 
         const auto &cc = *reinterpret_cast<const ucode::ControlFlowCondCallInstruction *>(&ci);
 
-        if (!cc.is_unconditional())
+        if (!cc.IsUnconditional())
         {
-          const bool v = cc.is_predicated() ? pred_[0] : BoolConstant(cc.bool_address());
+          const bool v = cc.IsPredicated() ? pred_[0] : BoolConstant(cc.GetBoolAddress());
 
-          if (cc.condition() != v)
+          if (cc.GetCondition() != v)
             break;
         }
 
         state_.call_return[state_.call_stack_depth++] = cf + 1;
-        cf_next = cc.address();
+        cf_next = cc.GetAddress();
         break;
       }
 
@@ -744,15 +743,15 @@ namespace sst::native::cpu_shader
       {
         const auto &cj = *reinterpret_cast<const ucode::ControlFlowCondJmpInstruction *>(&ci);
 
-        if (!cj.is_unconditional())
+        if (!cj.IsUnconditional())
         {
-          const bool v = cj.is_predicated() ? pred_[0] : BoolConstant(cj.bool_address());
+          const bool v = cj.IsPredicated() ? pred_[0] : BoolConstant(cj.GetBoolAddress());
 
-          if (cj.condition() != v)
+          if (cj.GetCondition() != v)
             break;
         }
 
-        cf_next = cj.address();
+        cf_next = cj.GetAddress();
         break;
       }
 
@@ -773,7 +772,7 @@ namespace sst::native::cpu_shader
     float vr[4][kLanes];
     float sr[kLanes];
 
-    // Gathers source operand `src` (1-3) of every lane into out[comp][lane], components in the order given by `comps` (already swizzled by the caller when it needs a subset). With `ptrs`: ptrs[comp] points at the values - straight at the temp register when the operand has no modifiers (temps are stored with denormals already flushed, see StoreTemp), else at out[comp]
+    // Gathers source operand 'src' of every lane into out[comp][lane] in 'comps' order; with 'ptrs', ptrs[comp] points at the temp register itself when the operand has no modifiers
     auto gather = [&](uint32_t src, bool scalar_const_op, float (*out)[kLanes], const uint32_t *comps, uint32_t ncomps, uint32_t need = 0xF, const float **ptrs = nullptr)
     {
       if (ptrs)
@@ -781,14 +780,14 @@ namespace sst::native::cpu_shader
           ptrs[j] = out[j];
 
       const uint32_t L = lanes_; // (a local here: through the capture the compiler can't rule out aliasing, which blocks vectorizing)
-      const uint32_t reg = instr.src_reg(src);
-      const uint32_t neg = uint32_t(instr.src_negate(src)) << 31;
+      const uint32_t reg = instr.GetSrcReg(src);
+      const uint32_t neg = uint32_t(instr.IsSrcNegated(src)) << 31;
 
-      // Two-operand scalar ops (c#.w with r#.x) always read a constant here: src3_sel is then part of the temp register number.
-      if (!scalar_const_op && instr.src_is_temp(src))
+      // Two-operand scalar ops (c#.w with r#.x) always read a constant here: src3_sel is part of the temp register number.
+      if (!scalar_const_op && instr.IsSrcTemp(src))
       {
-        const uint32_t t = TempIndex(ucode::AluInstruction::src_temp_reg(reg), ucode::AluInstruction::is_src_temp_relative(reg));
-        const bool absolute = ucode::AluInstruction::is_src_temp_value_absolute(reg);
+        const uint32_t t = TempIndex(ucode::AluInstruction::GetSrcTempReg(reg), ucode::AluInstruction::IsSrcTempRelative(reg));
+        const bool absolute = ucode::AluInstruction::IsSrcTempValueAbsolute(reg);
         const uint32_t abs_mask = ~(uint32_t(absolute) << 31);
 
         for (uint32_t j = 0; j < ncomps; ++j)
@@ -814,9 +813,9 @@ namespace sst::native::cpu_shader
         return;
       }
 
-      const bool addressed = instr.src_const_is_addressed(src);
+      const bool addressed = instr.IsSrcConstAddressed(src);
 
-      if (addressed && instr.is_const_address_register_relative())
+      if (addressed && instr.IsConstAddressRegisterRelative())
       {
         for (uint32_t l = 0; l < L; ++l)
         {
@@ -841,8 +840,8 @@ namespace sst::native::cpu_shader
     };
 
     // Vector operation.
-    const V vop = instr.vector_opcode();
-    const ucode::AluVectorOpcodeInfo &vinfo = ucode::GetAluVectorOpcodeInfo(vop);
+    const V vop = instr.GetVectorOpcode();
+    const ucode::AluVectorOpcodeTraits &vinfo = ucode::GetAluVectorOpcodeTraits(vop);
     const uint32_t vmask = instr.GetVectorOpResultWriteMask();
 
     if (vmask || vinfo.changed_state)
@@ -858,7 +857,7 @@ namespace sst::native::cpu_shader
         if (!vinfo.operand_components_used[i])
           continue;
 
-        const uint32_t swz = instr.src_swizzle(1 + i);
+        const uint32_t swz = instr.GetSrcSwizzle(1 + i);
         uint32_t comps[4];
 
         for (uint32_t j = 0; j < 4; ++j)
@@ -911,14 +910,43 @@ namespace sst::native::cpu_shader
           }
         }
       }
+      else if (!vinfo.changed_state && (vop == V::kDp4 || vop == V::kDp3 || vop == V::kDp2Add) && vinfo.operand_components_used[0] && vinfo.operand_components_used[1] &&
+               (vop != V::kDp2Add || vinfo.operand_components_used[2]))
+      {
+        // Dot products across all lanes at once (skinning and transforms): the same sums in the same order as VectorOp, so results are bit-identical
+        float *r0 = vr[0];
+
+        if (vop == V::kDp2Add)
+        {
+          for (uint32_t l = 0; l < L; ++l)
+            r0[l] = Mul(ops[0][0][l], ops[1][0][l]) + Mul(ops[0][1][l], ops[1][1][l]) + ops[2][0][l];
+        }
+        else
+        {
+          for (uint32_t l = 0; l < L; ++l)
+            r0[l] = ((0.0f + Mul(ops[0][0][l], ops[1][0][l])) + Mul(ops[0][1][l], ops[1][1][l])) + Mul(ops[0][2][l], ops[1][2][l]);
+
+          if (vop == V::kDp4)
+          {
+            for (uint32_t l = 0; l < L; ++l)
+              r0[l] += Mul(ops[0][3][l], ops[1][3][l]);
+          }
+        }
+
+        for (uint32_t j = 1; j < 4; ++j)
+          std::memcpy(vr[j], r0, sizeof(float) * L);
+      }
       else
+      {
         for (uint32_t l = 0; l < L; ++l)
         {
           float o[3][4], r[4];
 
           for (uint32_t i = 0; i < 3; ++i)
+          {
             for (uint32_t j = 0; j < 4; ++j)
               o[i][j] = vinfo.operand_components_used[i] ? ops[i][j][l] : 0.0f;
+          }
 
           if (VectorOp(vop, o, r, pred_[l], a0_[l]))
             r[1] = r[2] = r[3] = r[0];
@@ -926,6 +954,7 @@ namespace sst::native::cpu_shader
           for (uint32_t j = 0; j < 4; ++j)
             vr[j][l] = r[j];
         }
+      }
     }
     else
     {
@@ -933,10 +962,10 @@ namespace sst::native::cpu_shader
     }
 
     // Scalar operation.
-    const S sop = instr.scalar_opcode();
-    const ucode::AluScalarOpcodeInfo &sinfo = ucode::GetAluScalarOpcodeInfo(sop);
+    const S sop = instr.GetScalarOpcode();
+    const ucode::AluScalarOpcodeTraits &sinfo = ucode::GetAluScalarOpcodeTraits(sop);
     float so[2][kLanes];
-    const uint32_t swz = instr.src_swizzle(3);
+    const uint32_t swz = instr.GetSrcSwizzle(3);
 
     if (sop == S::kRetainPrev)
     {
@@ -953,8 +982,8 @@ namespace sst::native::cpu_shader
       // c#.w and r#.x (the temp is never relative).
       const uint32_t c_comp = ucode::AluInstruction::GetSwizzledComponentIndex(swz, 3);
       gather(3, true, so, &c_comp, 1);
-      const uint32_t neg = uint32_t(instr.src_negate(3)) << 31;
-      const float *p = T(instr.scalar_const_reg_op_src_temp_reg() & (kTempCount - 1), ucode::AluInstruction::GetSwizzledComponentIndex(swz, 0));
+      const uint32_t neg = uint32_t(instr.IsSrcNegated(3)) << 31;
+      const float *p = T(instr.GetScalarConstRegOpSrcTempReg() & (kTempCount - 1), ucode::AluInstruction::GetSwizzledComponentIndex(swz, 0));
 
       for (uint32_t l = 0; l < L; ++l)
         so[1][l] = AsFloat(AsUint(FlushDenormal(p[l])) ^ neg);
@@ -974,22 +1003,30 @@ namespace sst::native::cpu_shader
     // (The scalar result is only read when written somewhere.)
     if (smask)
     {
-      if (instr.scalar_clamp())
+      if (instr.IsScalarClamped())
+      {
         for (uint32_t l = 0; l < L; ++l)
           sr[l] = Saturate(ps_[l]);
+      }
       else
+      {
         std::memcpy(sr, ps_, L * sizeof(float));
+      }
     }
 
-    if (instr.vector_clamp())
+    if (instr.IsVectorClamped())
       for (uint32_t j = 0; j < 4; ++j)
+      {
         if ((vmask >> j) & 1)
+        {
           for (uint32_t l = 0; l < L; ++l)
             vr[j][l] = Saturate(vr[j][l]);
+        }
+      }
 
-    if (instr.is_export())
+    if (instr.IsExport())
     {
-      const uint32_t reg = instr.vector_dest();
+      const uint32_t reg = instr.GetVectorDest();
       const uint32_t c0 = instr.GetConstant0WriteMask(), c1 = instr.GetConstant1WriteMask();
       const uint32_t mask = vmask | smask | c0 | c1;
 
@@ -1013,8 +1050,10 @@ namespace sst::native::cpu_shader
         Flush(); // a new address ends the previous export
 
         for (uint32_t j = 0; j < 4; ++j)
+        {
           for (uint32_t l = 0; l < L; ++l)
             address_[j][l] = AsUint(value(j, l));
+        }
 
         address_valid_ = true;
       }
@@ -1039,9 +1078,13 @@ namespace sst::native::cpu_shader
       if (reg == uint32_t(ucode::ExportRegister::kVSPosition) && positions_)
       {
         for (uint32_t j = 0; j < 4; ++j)
+        {
           if (mask & (1u << j))
+          {
             for (uint32_t l = 0; l < L; ++l)
               positions_[4 * l + j] = value(j, l);
+          }
+        }
       }
 
       // Interpolators / point size: not needed.
@@ -1050,7 +1093,7 @@ namespace sst::native::cpu_shader
 
     if (vmask)
     {
-      const uint32_t t = TempIndex(instr.vector_dest(), instr.is_vector_dest_relative());
+      const uint32_t t = TempIndex(instr.GetVectorDest(), instr.IsVectorDestRelative());
 
       for (uint32_t j = 0; j < 4; ++j)
         if (vmask & (1u << j))
@@ -1059,7 +1102,7 @@ namespace sst::native::cpu_shader
 
     if (smask)
     {
-      const uint32_t t = TempIndex(instr.scalar_dest(), instr.is_scalar_dest_relative());
+      const uint32_t t = TempIndex(instr.GetScalarDest(), instr.IsScalarDestRelative());
 
       for (uint32_t j = 0; j < 4; ++j)
         if (smask & (1u << j))
@@ -1089,11 +1132,11 @@ namespace sst::native::cpu_shader
   {
     const auto &instr = *reinterpret_cast<const ucode::VertexFetchInstruction *>(dw);
 
-    if (!instr.is_mini_fetch())
+    if (!instr.IsMiniFetch())
       std::memcpy(state_.vfetch_full, dw, 12);
 
     const auto &full = *reinterpret_cast<const ucode::VertexFetchInstruction *>(state_.vfetch_full);
-    const uint32_t slot = full.fetch_constant_index();
+    const uint32_t slot = full.GetFetchConstantIndex();
     const uint32_t fc0 = c_.fetch_constants[2 * slot], fc1 = c_.fetch_constants[2 * slot + 1];
     const bool override = c_.override_data && slot == c_.override_slot;
     const uint64_t buffer_begin = override ? 0 : uint64_t(fc0 & 0x1FFFFFFCu); // bytes
@@ -1102,10 +1145,10 @@ namespace sst::native::cpu_shader
     const uint8_t *const source = override ? c_.override_data : membase_;
     const uint32_t L = lanes_;
 
-    if (!instr.is_mini_fetch())
+    if (!instr.IsMiniFetch())
     {
-      const float *src = T(TempIndex(instr.src(), instr.is_src_relative()), instr.src_swizzle());
-      const float round = instr.is_index_rounded() ? 0.5f : 0.0f;
+      const float *src = T(TempIndex(instr.GetSrcReg(), instr.IsSrcRelative()), instr.GetSrcSwizzle());
+      const float round = instr.IsIndexRounded() ? 0.5f : 0.0f;
       std::vector<int32_t> *record = nullptr;
 
       if (fetch_records_)
@@ -1119,7 +1162,7 @@ namespace sst::native::cpu_shader
       for (uint32_t l = 0; l < L; ++l)
       {
         const int32_t index = int32_t(std::floor(src[l] + round));
-        vfetch_address_[l] = instr.stride() * uint32_t(index) + uint32_t(buffer_begin >> 2);
+        vfetch_address_[l] = instr.GetStride() * uint32_t(index) + uint32_t(buffer_begin >> 2);
 
         if (record)
           (*record)[fetch_lane_base_ + l] = index;
@@ -1127,15 +1170,15 @@ namespace sst::native::cpu_shader
     }
 
     FetchElement e;
-    e.format = uint32_t(instr.data_format());
-    e.is_signed = instr.is_signed();
-    e.normalized = instr.is_normalized();
-    e.no_zero = instr.signed_rf_mode() == xenos::SignedRepeatingFractionMode::kNoZero;
-    e.exp_adjust = instr.exp_adjust();
+    e.format = uint32_t(instr.GetDataFormat());
+    e.is_signed = instr.IsSigned();
+    e.normalized = instr.IsNormalized();
+    e.no_zero = instr.GetSignedRFMode() == xenos::SignedRepeatingFractionMode::kNoZero;
+    e.exp_adjust = instr.GetExpAdjust();
     e.out = FetchElement::Out::kFloat;
     const uint32_t bytes = DeclFormatSize(e.format);
 
-    // 32-bit float formats: plain swapped dwords (the common case here). Half-float formats: halves through DecodeElement's table.
+    // 32-bit float formats: swapped dwords; half formats: through DecodeElement's table.
     uint32_t float_words = 0, half_words = 0;
 
     if (!e.exp_adjust)
@@ -1178,7 +1221,7 @@ namespace sst::native::cpu_shader
     if (valid && (float_words || half_words))
     {
       const uint32_t rows = float_words ? float_words : 2 * half_words;
-      const int32_t offset = instr.offset();
+      const int32_t offset = instr.GetOffset();
 
       for (uint32_t j = rows; j < 4; ++j)
         std::memset(result[j], 0, L * sizeof(float));
@@ -1266,13 +1309,13 @@ namespace sst::native::cpu_shader
 
       stats_->fetch_oob += oob;
 
-      StoreFetch(instr.dest(), instr.is_dest_relative(), instr.dest_swizzle(), result);
+      StoreFetch(instr.GetDest(), instr.IsDestRelative(), instr.GetDestSwizzle(), result);
       return;
     }
 
     for (uint32_t l = 0; l < L; ++l)
     {
-      const uint64_t first = uint64_t(uint32_t(int32_t(vfetch_address_[l]) + instr.offset())) * 4;
+      const uint64_t first = uint64_t(uint32_t(int32_t(vfetch_address_[l]) + instr.GetOffset())) * 4;
       uint32_t out[4] = {};
 
       if (valid && first >= buffer_begin && first + bytes <= buffer_end && (override || first + bytes <= kGuestPhysicalSize))
@@ -1313,7 +1356,7 @@ namespace sst::native::cpu_shader
         result[j][l] = AsFloat(out[j]);
     }
 
-    StoreFetch(instr.dest(), instr.is_dest_relative(), instr.dest_swizzle(), result);
+    StoreFetch(instr.GetDest(), instr.IsDestRelative(), instr.GetDestSwizzle(), result);
   }
 
   void Interpreter::Flush()
@@ -1333,7 +1376,7 @@ namespace sst::native::cpu_shader
     uint64_t elements = 0, bad_address = 0, out_of_range = 0, bad_format = 0;
     uint32_t last_format = stats_->last_format, last_base = stats_->last_base, last_count = stats_->last_count;
 
-    // Fast path, the usual case: eA = stream constant + index * (0, 1, 0, 0), the same stream in every lane, a 32-bit float format. Then only the index differs per lane; the results are the same as the general loop below
+    // Fast path: eA = stream constant + index * (0, 1, 0, 0), the same stream in every lane, a 32-bit float format; same results as the general loop
     {
       const uint32_t L = lanes_;
       const uint32_t a0 = address_[0][0], a2 = address_[2][0], a3 = address_[3][0];
@@ -1510,7 +1553,7 @@ namespace sst::native::cpu_shader
 
         Swap128(packed, endian);
 
-        // Little-endian dwords = guest byte order; 8 / 16-bit elements take the low bytes of the swapped dword (as Xenia replaces bytes in place).
+        // Little-endian dwords = guest byte order; 8 / 16-bit elements take the swapped dword's low bytes (as Xenia).
         std::memcpy(membase_ + address, packed, size);
         ++elements;
       }
