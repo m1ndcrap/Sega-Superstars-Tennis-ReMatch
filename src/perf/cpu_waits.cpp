@@ -5,6 +5,7 @@
 #include "perf/cpu_waits.h"
 
 #include "platform/cvars.h"
+#include <rex/kernel/object/kernel_thread.h>
 #include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/recompiled_code.h>
@@ -66,6 +67,9 @@ extern "C" REX_FUNC(sub_8230DFE8)
   thread_local clock::time_point t_last{};
   thread_local int t_calls = 0;
   thread_local uint64_t t_epoch = 0; // Last GPU progress count
+
+  // Allow guest thread shutdown while waiting on an unwritten GPU fence.
+  rex::kernel::KernelThread::CheckStop();
 
   const auto now = clock::now();
 
