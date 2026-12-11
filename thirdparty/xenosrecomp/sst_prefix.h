@@ -1,4 +1,4 @@
-// sst_rematch - prefix header for the vendored XenosRecomp translator
+// prefix header for the vendored XenosRecomp translator
 
 #pragma once
 
@@ -13,7 +13,7 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include <fmt/core.h>
+#include <format>
 
 template <typename T>
 static T byteSwap(T value)

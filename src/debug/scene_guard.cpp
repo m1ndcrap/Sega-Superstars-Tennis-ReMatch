@@ -1,15 +1,15 @@
-// sst_rematch - guard for the scene manager's update list
+// guard for the scene manager's update list
 
 #include "menu/achievements.h"
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include <atomic>
 #include <cstdint>
-#include <fmt/format.h>
+#include <format>
 #include <string>
 
 namespace
@@ -17,7 +17,7 @@ namespace
   constexpr uint32_t kNodeOffset = 0x24; // node inside the object
   constexpr uint32_t kMaxNodes = 8192;
 
-  // Guest memory as the recompiled code addresses it (the 0xE0000000+ physical window sits 0x1000 bytes further into host memory)
+  // Guest memory as the recompiled code addresses it (the 0xE0000000+ physical window is 0x1000 bytes further in)
   uint8_t *GuestPtr(uint8_t *base, uint32_t a)
   {
     return base + a + rex::memory::detail::PhysicalHostOffset(a);
@@ -49,7 +49,7 @@ namespace
     std::string s;
 
     for (uint32_t i = 0; i < words; ++i)
-      s += fmt::format("{}{:08X}", i ? " " : "", Load32(base, a + 4 * i));
+      s += std::format("{}{:08X}", i ? " " : "", Load32(base, a + 4 * i));
 
     return s;
   }
@@ -88,7 +88,7 @@ namespace
 
       if (owner != obj)
       {
-        // A live object's node always holds the object. The object was freed while still listed and its memory now belongs to another object (in the ring mission: one with vtable 8207A338, whose +0x24 is a running count), so the node is taken out of the list without writing to it
+        // A live node always holds its object; this object was freed while still listed (its memory reused), so the node is unlinked without writing to it
         if (g_reports.fetch_add(1) < 16)
           REXLOG_WARN("[sst-scene] update list: node {:08X} (#{}) holds {:08X} instead of its object {:08X} - unlinked (memory now: {})", node, n, owner, obj, Dump(base, obj, 12));
 

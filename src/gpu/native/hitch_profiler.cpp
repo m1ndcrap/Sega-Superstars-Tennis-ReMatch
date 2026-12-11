@@ -1,12 +1,12 @@
-// sst_rematch - game-thread sampling profiler. See hitch_profiler.h
+// game-thread sampling profiler. See hitch_profiler.h
 
 #include "gpu/native/hitch_profiler.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/func.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
 
-#include <fmt/format.h>
+#include <format>
 
 #include <algorithm>
 #include <atomic>
@@ -26,14 +26,12 @@
 #include <psapi.h> // K32EnumProcessModules (kernel32, no psapi.lib needed)
 #endif
 
-REXCVAR_DEFINE_BOOL(sst_hitch_profiler, false, "SST",
-                    "Debug: sample the game thread ~1000x/s and log where slow game frames (and "
-                    "the game thread in general) spend their time");
+SST_CVAR(bool, hitch_profiler, false, "Debug: sample the game thread ~1000x/s and log where slow game frames (and "
+                                      "the game thread in general) spend their time");
 
-REXCVAR_DEFINE_INT32(sst_hitch_threshold_ms, 20, "SST",
-                     "Debug (--sst_hitch_profiler): game frames longer than this are reported");
+SST_CVAR(int32_t, hitch_threshold_ms, 20, "Debug (--sst_hitch_profiler): game frames longer than this are reported");
 
-REXCVAR_DECLARE(int32_t, sst_native_log_every);
+SST_CVAR_DECLARE(int32_t, native_log_every);
 
 #if !defined(_WIN32)
 // (The sampler suspends the game thread and walks its stack with Windows APIs; elsewhere the profiler is off)
@@ -128,8 +126,7 @@ namespace sst::native::hitch
       return t.QuadPart;
     }
 
-    // Guest function containing host address `pc`, or 0. Uses the exe's unwind table for the exact function start, so host code
-    // linked into the exe (hooks, SDK) is not taken for the guest function laid out before it
+    // Guest function containing host address 'pc', or 0 (the exe's unwind table gives exact starts, so host code linked into the exe isn't taken for guest code)
     uint32_t GuestFunction(const Profiler &p, uintptr_t pc, uintptr_t *host_start = nullptr)
     {
       if (pc < p.exe_begin || pc >= p.exe_end || p.funcs.empty())
@@ -285,7 +282,7 @@ namespace sst::native::hitch
       std::sort(m.exports.begin(), m.exports.end());
     }
 
-    // "sub_XXXXXXXX" (guest), "exe+0xRVA" (host function in the exe; look it up in sst_rematch.map) or "module!NearestExport"
+    // "sub_XXXXXXXX" (guest), "exe+0xRVA" (host function in the exe; see sst_rematch.map) or "module!NearestExport"
     std::string Label(Profiler &p, uintptr_t pc, std::unordered_map<uintptr_t, std::string> &cache)
     {
       if (auto it = cache.find(pc); it != cache.end())
@@ -296,11 +293,11 @@ namespace sst::native::hitch
 
       if (const uint32_t g = GuestFunction(p, pc, &host))
       {
-        out = fmt::format("sub_{:08X}", g);
+        out = std::format("sub_{:08X}", g);
       }
       else if (pc >= p.exe_begin && pc < p.exe_end)
       {
-        out = host ? fmt::format("exe+0x{:X}", host - p.exe_begin) : fmt::format("exe@0x{:X}", pc - p.exe_begin);
+        out = host ? std::format("exe+0x{:X}", host - p.exe_begin) : std::format("exe@0x{:X}", pc - p.exe_begin);
       }
       else if (const int mi = CodeModule(p, pc); mi >= 0)
       {
@@ -327,9 +324,7 @@ namespace sst::native::hitch
       return out;
     }
 
-    // Aggregates the samples in [begin, end) into "where (from)" shares
-    // detail: only samples whose leaf is outside guest code, labelled with the host call chain (leaf <- callers, up to the first
-    // guest function), to see what the system / runtime calls are doing and who makes them
+    // Aggregates samples in [begin, end) into "where (from)" shares: samples whose leaf is outside guest code, labelled with the host call chain up to the first guest function
     std::string Describe(Profiler &p, int64_t begin, int64_t end, uint32_t top, uint32_t *total, bool detail = false)
     {
       std::unordered_map<std::string, uint32_t> counts;
@@ -382,7 +377,7 @@ namespace sst::native::hitch
 
         if (leaf)
         {
-          where = fmt::format("sub_{:08X}", leaf);
+          where = std::format("sub_{:08X}", leaf);
         }
         else
         {
@@ -407,7 +402,7 @@ namespace sst::native::hitch
         }
 
         if (from)
-          where += fmt::format(" <- sub_{:08X}", from);
+          where += std::format(" <- sub_{:08X}", from);
 
         ++counts[where];
       }
@@ -419,7 +414,7 @@ namespace sst::native::hitch
       std::string out;
 
       for (uint32_t i = 0; i < sorted.size() && i < top; ++i)
-        out += fmt::format("{}{}% {}", i ? ", " : "", (sorted[i].second * 100 + n / 2) / std::max(1u, n), sorted[i].first);
+        out += std::format("{}{}% {}", i ? ", " : "", (sorted[i].second * 100 + n / 2) / std::max(1u, n), sorted[i].first);
 
       return out;
     }
@@ -555,8 +550,8 @@ namespace sst::native::hitch
       p.exe_begin = uintptr_t(base);
       p.exe_end = p.exe_begin + nt->OptionalHeader.SizeOfImage;
 
-      for (const PPCFuncMapping *m = PPCFuncMappings; m->host; ++m)
-        p.funcs.emplace_back(reinterpret_cast<uintptr_t>(m->host), uint32_t(m->guest));
+      for (const PPCFuncMapping *m = kPPCFuncMappings; m->address && m->host; ++m)
+        p.funcs.emplace_back(reinterpret_cast<uintptr_t>(m->host), uint32_t(m->address));
 
       std::sort(p.funcs.begin(), p.funcs.end());
       LARGE_INTEGER f;
@@ -565,7 +560,7 @@ namespace sst::native::hitch
       p.sampler = std::thread(SamplerMain, &p);
       REXLOG_INFO("[sst-hitch] sampling the game thread (~1000/s); {} guest functions mapped; "
                   "reporting frames over {} ms",
-                  p.funcs.size(), REXCVAR_GET(sst_hitch_threshold_ms));
+                  p.funcs.size(), sst::cvars::hitch_threshold_ms.Get());
       return true;
     }
 
@@ -573,7 +568,7 @@ namespace sst::native::hitch
 
   void OnGameFrame()
   {
-    if (!REXCVAR_GET(sst_hitch_profiler))
+    if (!sst::cvars::hitch_profiler.Get())
       return;
 
     static bool started = false;
@@ -604,16 +599,16 @@ namespace sst::native::hitch
     const int64_t now = Qpc();
     const double ms = double(now - p->last_swap) * p->qpc_ms;
     ++p->frame;
-    const int every = REXCVAR_GET(sst_native_log_every);
+    const int every = sst::cvars::native_log_every.Get();
     std::lock_guard lock(p->mutex);
 
     // Report slow frames: all of the first 40, then one in 10
-    if (ms > double(REXCVAR_GET(sst_hitch_threshold_ms)) && (p->logged_slow < 40 || p->logged_slow % 10 == 0))
+    if (ms > double(sst::cvars::hitch_threshold_ms.Get()) && (p->logged_slow < 40 || p->logged_slow % 10 == 0))
     {
       p->slow.push_back({p->last_swap, now, ms, p->frame});
     }
 
-    if (ms > double(REXCVAR_GET(sst_hitch_threshold_ms)))
+    if (ms > double(sst::cvars::hitch_threshold_ms.Get()))
       ++p->logged_slow;
 
     ++p->period_frames;

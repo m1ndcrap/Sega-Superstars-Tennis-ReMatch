@@ -1,4 +1,4 @@
-// sst_rematch - in-game achievements: Options > ACHIEVEMENTS list and unlock popups
+// in-game achievements: Options > ACHIEVEMENTS list and unlock popups
 
 #pragma once
 
@@ -8,9 +8,9 @@
 
 struct PPCContext;
 
-namespace rex::system
+namespace rex::kernel
 {
-  class AchievementManager;
+  class TitleRuntime;
 }
 
 namespace sst::ach
@@ -22,7 +22,7 @@ namespace sst::ach
   bool UseGameUi();
 
   // At startup: listen for unlocks
-  void Initialize(rex::system::AchievementManager &manager);
+  void Initialize(rex::kernel::TitleRuntime &title);
 
   // Scene files: extra buffer room for a scene .DAT / .REL (lower-case name) this module patches
   uint32_t ExtraRoom(const std::string &name);

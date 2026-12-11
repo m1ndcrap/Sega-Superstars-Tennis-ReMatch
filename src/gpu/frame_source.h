@@ -1,28 +1,43 @@
-// sst_rematch - frame hand-off between the exe (native renderer) and the "sst" GPU plugin (presentation)
+// The frame hand-off between the native renderer (src/gpu/native) and the sst graphics driver (src/gpu/driver), which presents it
 
 #pragma once
 
 #include <cstdint>
 
-struct SstFrameSource
+namespace rex::gpu
 {
-  uint32_t struct_size;
-  void *user;
+  class GraphicsProvider;
+}
 
-  // Newest finished frame, or nullptr if none yet: an ID3D12Resource* (D3D12), or a VkImage handle (Vulkan), in the copy-source state (VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), its format the presenter's guest output format. Written on the provider's graphics queue before it is handed over.
-  void *(*acquire)(void *user, uint32_t *slot, uint32_t *width, uint32_t *height);
-  void (*release)(void *user, uint32_t slot);
+namespace sst::gpu
+{
+  struct FrameSource
+  {
+    void *user = nullptr;
 
-  // Display aspect ratio for the frames (VIDEO > ASPECT RATIO), e.g. 21:9
-  void (*display_aspect)(void *user, uint32_t *x, uint32_t *y);
-};
+    // Newest finished frame, or nullptr: an ID3D12Resource* (D3D12), a VkImage in TRANSFER_SRC_OPTIMAL (Vulkan) or an MTL::Texture* (Metal), in the presenter's output format. Written on the provider's queue before it's handed over
+    void *(*acquire)(void *user, uint32_t *slot, uint32_t *width, uint32_t *height) = nullptr;
+    void (*release)(void *user, uint32_t slot) = nullptr;
 
-// Exported by rexgpu-sst*.dll. Passing nullptr detaches the source (the plugin then presents its own placeholder). The struct is copied.
-using SstSetFrameSourceFn = void (*)(const SstFrameSource *source);
-#define SST_SET_FRAME_SOURCE_EXPORT "sst_gpu_set_frame_source"
+    // Display aspect ratio for the frames (VIDEO > ASPECT RATIO), e.g. 21:9
+    void (*display_aspect)(void *user, uint32_t *x, uint32_t *y) = nullptr;
+  };
 
-// Exported by rexgpu-sst*.dll: the graphics API its provider uses (sst_gpu_api), so the exe's renderer picks the matching backend
-inline constexpr uint32_t kSstGpuApiD3D12 = 0;
-inline constexpr uint32_t kSstGpuApiVulkan = 1;
-using SstGpuApiFn = uint32_t (*)();
-#define SST_GPU_API_EXPORT "sst_gpu_api"
+  // nullptr detaches the source (the driver presents black). The struct is copied; waits for a copy in progress
+  void SetFrameSource(const FrameSource *source);
+
+  // The graphics API of the driver's provider, so the renderer picks the matching backend
+  inline constexpr uint32_t kApiD3D12 = 0;
+  inline constexpr uint32_t kApiVulkan = 1;
+  inline constexpr uint32_t kApiMetal = 2; // (iOS, Apple silicon Macs: src/gpu/driver/metal_presenter.h)
+  uint32_t Api();
+
+  // The driver's provider (rex::gpu::d3d12::D3D12Provider, rex::gpu::vulkan::VulkanProvider or metal::MetalProvider by Api()); nullptr until the window has one
+  rex::gpu::GraphicsProvider *Provider();
+
+  // Metal: the provider's MTL::Device and MTL::CommandQueue, which the renderer renders on (ordering each frame before the presenter's copy). False without Metal
+  bool MetalObjects(void **device, void **queue);
+
+  // The function the command processor calls after each write a guest GPU wait may wait for (src/perf/cpu_waits.cpp)
+  void SetProgressCallback(void (*callback)());
+}

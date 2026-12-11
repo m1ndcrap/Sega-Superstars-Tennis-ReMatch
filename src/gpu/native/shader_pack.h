@@ -1,8 +1,6 @@
-// sst_rematch - native renderer: shader pack shared by the build-time baker (tools/shader_bake) and the runtime shader cache.
+// Shader pack shared by the build-time baker (tools/shader_bake) and the runtime shader cache.
 //
-// The build translates and compiles every shader container in the game's ShaderCache files (plus optional dumps) ahead of time and embeds the
-// resulting DXIL in the exe as a resource. At runtime ShaderCache looks shaders up there first, so players never compile them.
-// Header-only and free of Windows / D3D dependencies so the baker and tests can include it anywhere.
+// The build translates and compiles every shader container ahead of time and embeds the DXIL in the exe; ShaderCache looks there first. Header-only, no Windows / D3D dependencies.
 
 #pragma once
 
@@ -15,17 +13,10 @@
 
 namespace sst::native::pack
 {
-  // Bump when the translator, the prelude or the compile options change: stale disk cache files are rebuilt and an embedded pack built
-  // with another version is ignored.
-  // 2: D3D9 multiply rule; 3: vertex index in r0.x; 4: 3D fetch offsets; 5: screen position / render scale; 6: clip transform (c18);
-  // 7: render scale per axis (c17.zw); 8: loop-form shaders as an if-chain, alpha test after the loop;
-  // 9: reversed depth flipped in the vertex shader (g_SstDepthFlip, c19.x); 10: loop-form shaders stop after 4096 jumps;
-  // 11: ... after 256 jumps; 12: vertices with non-finite / absurd positions are clipped; 13: loop form back to switch
-  // (not the cause of the Intel hangs after all); 14: cube map directions in two named fields, not a dynamically indexed array (scratch
-  // memory, which hung Intel GPUs in the loop-form character lighting shaders)
+  // Bump when the translator, prelude or compile options change: stale disk caches are rebuilt and packs of another version ignored
   inline constexpr uint32_t kCacheVersion = 14;
 
-  // SHADER PRECISION: FAST (plain multiplies, see SST_FAST_MATH in shader_recompiler.cpp) has its own pack and version, so the two never mix
+  // SHADER PRECISION: FAST (plain multiplies, SST_FAST_MATH in shader_recompiler.cpp) has its own pack and version, so the two never mix
   inline constexpr uint32_t kCacheVersionFast = kCacheVersion + 1000;
   inline constexpr uint32_t CacheVersion(bool fast) { return fast ? kCacheVersionFast : kCacheVersion; }
 
@@ -34,7 +25,7 @@ namespace sst::native::pack
   inline constexpr uint32_t kCacheVersionSpirvFast = kCacheVersion + 3000;
   inline constexpr uint32_t CacheVersion(bool fast, bool spirv) { return spirv ? (fast ? kCacheVersionSpirvFast : kCacheVersionSpirv) : CacheVersion(fast); }
 
-  // SPIR-V packs are files next to the exe (not resources: they serve Vulkan only, and Linux has no resource section)
+  // SPIR-V packs are files next to the exe (Vulkan only, and Linux has no resource section; Contents/Resources/shaders in a macOS bundle)
   inline constexpr const char *kSpirvPackFile = "shaders/spirv.pack";
   inline constexpr const char *kSpirvPackFileFast = "shaders/spirv_fast.pack";
 
@@ -48,8 +39,7 @@ namespace sst::native::pack
       L"-Qstrip_debug",
   };
 
-  // SPIR-V (Vulkan) instead of kDxcArgs: one module per shader, its variant is specialization constant 0 (XenosRecomp's __spirv__ layout: push-constant buffer addresses, descriptor sets = register spaces)
-  // Vertex shaders also get kDxcSpirvVsArg (Vulkan's clip space is y-down: flipping in the shader keeps viewports and winding as in D3D12)
+  // SPIR-V instead of kDxcArgs: one module per shader, variant = specialization constant 0 (XenosRecomp's __spirv__ layout). Vertex shaders add kDxcSpirvVsArg (flip y in the shader, viewports / winding as D3D12)
   inline constexpr const wchar_t *kDxcSpirvArgs[] = {
       L"-HV",
       L"2021",
@@ -70,8 +60,7 @@ namespace sst::native::pack
   inline constexpr const wchar_t *kResourceName = L"SST_SHADER_PACK";
   inline constexpr const wchar_t *kResourceNameFast = L"SST_SHADER_PACK_FAST";
 
-  // Spec-constant bits the renderer can request at draw time (renderer.cpp, Draw: vs_spec is always 0, ps_spec may set kSpecAlphaTest).
-  // The baker compiles every subset of (shader's spec mask & these bits). Keep in sync with the renderer.
+  // Spec-constant bits the renderer can request at draw time (vs_spec always 0, ps_spec may set kSpecAlphaTest); the baker compiles every subset of (shader's mask & these). Keep in sync with the renderer
   inline constexpr uint32_t kRuntimeSpecBitsVS = 0;
   inline constexpr uint32_t kRuntimeSpecBitsPS = 1u << 1; // sst::xenos::kSpecAlphaTest
 
@@ -103,8 +92,7 @@ namespace sst::native::pack
 
   static_assert(sizeof(Header) == 16 && sizeof(Entry) == 24);
 
-  // The pack as embedded in the exe is normally compressed with the Windows Compression API (cabinet.dll, buffer mode):
-  // CompressedHeader, then the compressed bytes of the whole pack above. A pack that starts with kMagic is uncompressed.
+  // The embedded pack is normally compressed with the Windows Compression API (cabinet.dll, buffer mode): CompressedHeader, then the bytes. A pack starting with kMagic is uncompressed
   inline constexpr uint32_t kCompressedMagic = 0x5A505353; // "SSPZ"
   inline constexpr uint32_t kAlgorithmXpressHuff = 4;      // COMPRESS_ALGORITHM_XPRESS_HUFF: fast to decompress at startup
   inline constexpr uint32_t kAlgorithmLzPlanar = 0x504C;   // "LP": lz below over the 4 byte planes of the 32-bit words (portable; SPIR-V packs)
@@ -199,9 +187,7 @@ namespace sst::native::pack
     return uint32_t(len);
   }
 
-  // Calls fn(container, size) for every shader container in a game ShaderCache code-cache file ("<words> u32 len, container" records), or
-  // for a single raw container (a --sst_dump_shaders file). Containers are recognised by their magic and a preceding big-endian length
-  // that matches the container's own sizes, so the variable-length record headers don't need parsing.
+  // Calls fn(container, size) for every container in a ShaderCache file ("<words> u32 len, container" records) or one raw container: found by magic plus a matching big-endian length before it
   template <class Fn>
   void ForEachContainer(const uint8_t *data, size_t size, Fn &&fn)
   {
@@ -364,7 +350,7 @@ namespace sst::native::pack
     }
   }
 
-  // A pack compressed with lz over byte planes (SPIR-V is a stream of 32-bit words whose high bytes are mostly zero: split into planes of byte 0, 1, 2, 3 of each word it compresses ~3x, against ~1.4x as it is)
+  // A pack lz-compressed over byte planes: SPIR-V words' high bytes are mostly zero, so planes of byte 0-3 compress ~3x against ~1.4x
   inline std::vector<uint8_t> CompressPlanar(const std::vector<uint8_t> &raw)
   {
     const size_t words = raw.size() / 4;

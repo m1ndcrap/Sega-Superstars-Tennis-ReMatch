@@ -1,4 +1,4 @@
-// sst_rematch - native renderer: button prompt icons for the device in use
+// native renderer: button prompt icons for the device in use
 
 #pragma once
 
@@ -13,7 +13,7 @@ namespace sst::native::prompts
   // Changes whenever the prompts drawn into the pages change (input device, newly captured art, key bindings)
   uint32_t Generation();
 
-  // Upload of a known page's base level, block by block (host BC2 blocks, 16 bytes, after endian conversion). BeginPage prepares the replacement blocks for the current style; Block() captures source art and replaces target blocks in place
+  // Upload of a known page's base level as host BC2 blocks (16 bytes, endian-converted). BeginPage prepares the current style's blocks; Block() captures source art and replaces targets in place
   void BeginPage(int page);
   void Block(int page, uint32_t bx, uint32_t by, uint8_t *block);
   void EndPage(int page);

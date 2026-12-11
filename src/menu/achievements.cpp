@@ -6,15 +6,17 @@
 #include "menu/port_text.h"
 #include "menu/scene_patches.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include "platform/guest_space.h"
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-#include <rex/system/achievement_manager.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/util/xdbf_utils.h>
-#include <rex/ui/image_decode.h>
+#include <rex/ppc/recompiled_code.h>
+#include <rex/filesystem/xdbf.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/xam/achievement_manager.h>
+
+#include "ui/overlay/image_decode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -28,12 +30,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include <fmt/format.h>
+#include <format>
 
-REXCVAR_DEFINE_BOOL(sst_achievements_ui, true, "SST", "Achievements in the game's own style: Options > ACHIEVEMENTS list and unlock popups (instead of the SDK's overlay and toasts)");
-REXCVAR_DEFINE_INT32(sst_achievement_popup_ms, 4000, "SST", "How long an achievement popup stays on screen (milliseconds)");
-REXCVAR_DEFINE_STRING(sst_achievement_popup_sound, "Start", "SST", "Sound the achievement popup plays: one of the menu sounds (Start, Select, Move, Back), a sound hash (#1234ABCD), or none");
-REXCVAR_DEFINE_BOOL(sst_achievement_popup_test, false, "SST", "Test: show the first achievement's popup once the game is up (nothing is unlocked)");
+SST_CVAR(bool, achievements_ui, true, "Achievements in the game's own style: Options > ACHIEVEMENTS list and unlock popups (instead of the SDK's overlay and toasts)");
+SST_CVAR(int32_t, achievement_popup_ms, 4000, "How long an achievement popup stays on screen (milliseconds)");
+SST_CVAR(std::string, achievement_popup_sound, "Start", "Sound the achievement popup plays: one of the menu sounds (Start, Select, Move, Back), a sound hash (#1234ABCD), or none");
+SST_CVAR(bool, achievement_popup_test, false, "Test: show the first achievement's popup once the game is up (nothing is unlocked)");
 
 // Scene natives (thin wrappers around the scene manager 0x82DB4370): r5 values, r6 types, r7 count, r3 result
 extern "C" void sub_82282830(PPCContext &__restrict, uint8_t *); // 4:2 enter page (page)
@@ -82,7 +84,7 @@ namespace sst::ach
     constexpr uint32_t kPoolSize = 0x10000, kPopupText = 0x100;
     constexpr int kVisibleRows = 5;
 
-    // Rows kept shown around the scroll position because if we show all 45 rows at once, it fills the game's 0x50000-byte UI vertex buffer, and anything more that frame runs past its end over the next heap block's header which causes tthe allocator (sub_821503D8) to crash on the next big allocation (starting another mode)
+    // Rows shown around the scroll position: all 45 at once overrun the game's 0x50000-byte UI vertex buffer into the next heap block's header, crashing the allocator (sub_821503D8) later
     constexpr int kWindowBefore = 2, kWindowAfter = kVisibleRows + 1;
 
     struct Entry
@@ -103,7 +105,12 @@ namespace sst::ach
     struct State
     {
       std::recursive_mutex mutex; // (scene natives called under it resolve texts through ResolveText)
-      rex::system::AchievementManager *manager = nullptr;
+      rex::kernel::TitleRuntime *title = nullptr;
+      rex::xam::IAchievementManager *manager = nullptr;
+
+      // Kept alive to avoid locking a destroyed achievement manager mutex at exit (macOS crash)
+      rex::ScopeGuard *unlock_callback = nullptr;
+
       bool loaded = false;
       std::vector<Entry> list;
       std::vector<uint8_t> page; // ARGB, kPageW x kPageH
@@ -238,7 +245,7 @@ namespace sst::ach
 
     bool Enabled()
     {
-      return REXCVAR_GET(sst_achievements_ui);
+      return sst::cvars::achievements_ui.Get();
     }
 
     // Next UTF-8 code point of s at i (advances i); malformed bytes -> 0xFFFD
@@ -286,7 +293,7 @@ namespace sst::ach
       }
     }
 
-    // The game's texts are UTF-8 and its fonts are keyed by code point (Latin-1 and more, as the language files need): Latin letters and common punctuation are kept, other characters become '?'; line breaks become spaces; trimmed
+    // The game's texts are UTF-8 and its fonts keyed by code point: Latin letters and common punctuation kept, others become '?'; line breaks become spaces; trimmed
     std::string Clean(const std::string &s)
     {
       std::string out;
@@ -315,7 +322,7 @@ namespace sst::ach
       if (g.pool)
         return true;
 
-      auto *memory = rex::system::kernel_memory();
+      auto *memory = sst::GuestSpace();
       const uint32_t block = memory ? memory->SystemHeapAlloc(kPoolSize + 64) : 0;
 
       if (!block)
@@ -359,12 +366,10 @@ namespace sst::ach
       if (g.loaded)
         return;
 
-      auto *ks = rex::system::kernel_state();
-
-      if (!ks)
+      if (!g.manager || !g.title)
         return;
 
-      auto infos = (g.manager ? *g.manager : ks->achievements()).ListAchievements();
+      auto infos = g.manager->ListAchievements();
 
       if (infos.empty())
         return;
@@ -376,21 +381,23 @@ namespace sst::ach
 
       g.page.assign(kPageBytes, 0);
       std::map<uint32_t, int> slots; // XDBF image id -> slot
-      const auto xdbf = ks->title_xdbf();
+      const auto xdbf_data = g.title->GetTitleXDBF();
+      const rex::filesystem::IXDBFTitleData *xdbf_ptr = xdbf_data.get();
+      const bool xdbf_valid = xdbf_ptr && xdbf_ptr->IsValid();
 
-      // The title data has the achievements in English, German, French, Spanish and Italian: the game's language (menu/language.cpp) when it has it, else the catalog's (English)
-      const auto language = rex::system::XLanguage(sst::lang::Current());
+      // The title data has the achievements in English, German, French, Spanish and Italian: the game's language (menu/language.cpp) when it has it, else English
+      const auto language = rex::kernel::XLanguage(sst::lang::Current());
       std::map<uint32_t, std::pair<std::string, std::string>> local; // id -> name, description
 
-      if (xdbf.is_valid() && language != rex::system::XLanguage::kEnglish)
+      if (xdbf_valid && language != rex::kernel::XLanguage::kEnglish)
       {
-        for (const auto &x : xdbf.GetAchievements())
+        for (const auto &x : xdbf_ptr->GetAchievements())
         {
-          const std::string name = xdbf.GetStringTableEntry(language, uint16_t(x.label_id));
-          std::string desc = xdbf.GetStringTableEntry(language, uint16_t(x.description_id));
+          const std::string name = xdbf_ptr->GetStringTableEntry(language, uint16_t(x.label_id));
+          std::string desc = xdbf_ptr->GetStringTableEntry(language, uint16_t(x.description_id));
 
           if (desc.empty())
-            desc = xdbf.GetStringTableEntry(language, uint16_t(x.unachieved_id));
+            desc = xdbf_ptr->GetStringTableEntry(language, uint16_t(x.unachieved_id));
 
           if (!name.empty() && !desc.empty())
             local[uint32_t(x.id)] = {name, desc};
@@ -412,7 +419,7 @@ namespace sst::ach
           e.desc = Clean(l->second.second);
         }
         e.gamerscore = a.gamerscore;
-        e.score = fmt::format("{}G", a.gamerscore);
+        e.score = std::format("{}G", a.gamerscore);
 
         // Descriptions in the records' font (about 12.3 px a character): at most 0.85, smaller when long
         const float est = float(e.desc.size()) * 12.3f;
@@ -420,9 +427,9 @@ namespace sst::ach
 
         auto it = slots.find(a.image_id);
 
-        if (it == slots.end() && slots.size() < kLockedOffset && xdbf.is_valid())
+        if (it == slots.end() && slots.size() < kLockedOffset && xdbf_valid)
         {
-          const auto block = xdbf.GetEntry(rex::system::util::XdbfSection::kImage, a.image_id);
+          const auto block = xdbf_ptr->GetEntry(rex::filesystem::XDBFSection::kImage, a.image_id);
           int w = 0, h = 0;
           std::vector<uint8_t> rgba = block ? rex::ui::DecodeImageRGBA(block.buffer, block.size, w, h) : std::vector<uint8_t>();
 
@@ -527,10 +534,10 @@ namespace sst::ach
 
     bool Unlocked(uint32_t id)
     {
-      return g.manager ? g.manager->IsUnlocked(id) : false;
+      return g.manager && g.manager->IsUnlocked(id);
     }
 
-    // Shows the rows near scroll position 'pos' and hides the others. Showing a row's group shows both its icons, so the right one is hidden again. Under g.mutex...
+    // Shows the rows near scroll position 'pos' and hides the others; showing a row's group shows both icons, so the wrong one is hidden again. Under g.mutex
     void ApplyWindow(PPCContext &ctx, uint8_t *base, int pos)
     {
       const int rows = int(g.list.size());
@@ -568,7 +575,7 @@ namespace sst::ach
 
     std::string UnlockDateText(uint32_t id)
     {
-      const uint64_t ft = g.manager ? g.manager->GetUnlockTime(id) : 0;
+      const uint64_t ft = g.manager ? g.manager->GetUnlockTime(id).value_or(0) : 0;
       constexpr uint64_t kUnixEpoch = 116444736000000000ull; // 1970-01-01 in FILETIME units (100 ns since 1601)
 
       if (ft <= kUnixEpoch)
@@ -586,7 +593,7 @@ namespace sst::ach
       return sst::text::DateTime(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
     }
 
-    // The MsgBox body font's advances (from the language file's FONT chunk: 0x20-byte fonts {hash, glyph count, 0, glyphs offset, ...}, 0x18-byte glyphs {texture, char, x, y, w, h, x offset, advance, ...}). Under g.mutex
+    // The MsgBox body font's advances (language file FONT chunk: 0x20-byte fonts {hash, glyph count, 0, glyphs offset, ...}, 0x18-byte glyphs {texture, char, x, y, w, h, x offset, advance, ...}). Under g.mutex
     void ReadAdvances(uint8_t *base)
     {
       if (!g.advances.empty() || !g.font_file)
@@ -657,7 +664,7 @@ namespace sst::ach
       return w;
     }
 
-    // Word wrap to `width` (font units), at most `max_lines` (the last one cut with "..." when the text goes on). Under g.mutex
+    // Word wrap to `width` (font units), at most `max_lines` (the last cut with "..." when the text goes on). Under g.mutex
     std::vector<std::string> Wrap(uint8_t *base, const std::string &text, float width, size_t max_lines)
     {
       ReadAdvances(base);
@@ -722,7 +729,7 @@ namespace sst::ach
     // sst_achievement_popup_sound -> sound hash (lookup2 of the name, or #hex), 0 for none
     uint32_t PopupSound()
     {
-      std::string name = REXCVAR_GET(sst_achievement_popup_sound);
+      std::string name = sst::cvars::achievement_popup_sound.Get();
 
       if (name.empty() || name == "none" || name == "off")
         return 0;
@@ -750,20 +757,22 @@ namespace sst::ach
     return Enabled();
   }
 
-  void Initialize(rex::system::AchievementManager &manager)
+  void Initialize(rex::kernel::TitleRuntime &title)
   {
     std::lock_guard<std::recursive_mutex> lock(g.mutex);
-    g.manager = &manager;
-    REXLOG_INFO("[sst-ach] game-styled achievements {}{}", Enabled() ? "on" : "off (SDK overlay and toasts)", REXCVAR_GET(sst_achievement_popup_test) ? ", popup test at the main menu" : "");
+    g.title = &title;
+    g.manager = &title.GetAchievementManager();
+    REXLOG_INFO("[sst-ach] game-styled achievements {}{}", Enabled() ? "on" : "off (SDK overlay and toasts)", sst::cvars::achievement_popup_test.Get() ? ", popup test at the main menu" : "");
 
-    manager.RegisterNotificationCallback([](const rex::system::AchievementEvent &event)
-                                         {
+    delete g.unlock_callback; // a previous title's registration, if any
+    g.unlock_callback = new rex::ScopeGuard(g.manager->RegisterNotificationCallback([](const rex::xam::AchievementEvent &event)
+                                                                                    {
       if (!Enabled())
         return;
 
       std::lock_guard<std::recursive_mutex> lock(g.mutex);
       g.queue.push_back(event.achievement.id);
-      REXLOG_INFO("[sst-ach] unlocked {} \"{}\"", event.achievement.id, event.achievement.label); });
+      REXLOG_INFO("[sst-ach] unlocked {} \"{}\"", event.achievement.id, event.achievement.label); }));
   }
 
   uint32_t ExtraRoom(const std::string &name)
@@ -914,7 +923,7 @@ namespace sst::ach
       {
         g.menu_up = true;
 
-        // ACHIEVEMENTS leaves the menu like the other items: after choosing an item the menu stays for actions 12 and 14 (the Xbox 360 overlays: downloads, achievements) and leaves for the rest; the "14" of that test becomes 999 in the running module, so action 14 leaves and starts "options_achievements" (see OverrideNative)
+        // ACHIEVEMENTS leaves the menu like other items: the menu stays only for actions 12 and 14 (Xbox overlays), and that "14" becomes 999 in the running module, so 14 starts "options_achievements" (OverrideNative)
         if (Enabled())
           if (const uint32_t node = FindScriptNode(base, front_end, kScriptMainMenu))
           {
@@ -963,7 +972,7 @@ namespace sst::ach
 
     if (want && !g.script)
     {
-      auto *memory = rex::system::kernel_memory();
+      auto *memory = sst::GuestSpace();
       g.script = memory ? memory->SystemHeapAlloc((uint32_t(sizeof(kAchievementsScript)) + 31) & ~31u) : 0;
 
       if (g.script)
@@ -985,7 +994,7 @@ namespace sst::ach
     }
   }
 
-  // The main menu's ACHIEVEMENTS item (action 14): with a signed-in profile (native 15:82 true) it opens the Xbox 360 system UI (10:226, a stub here) and starts no script; the action starts "options_achievements" only for a guest or no profile (15:42 || !15:82). The item's greying and the cursor also ask 15:82, so only that one call (found next to the action's 'options_achievements' string in the running module) answers false while the port's page is available
+  // The ACHIEVEMENTS item (action 14) opens the Xbox system UI when signed in (15:82 true); only the 15:82 call next to the 'options_achievements' push answers false, so the port's page opens (greying and cursor unaffected)
   bool OverrideNative(PPCContext &ctx, uint8_t *base, uint32_t id)
   {
     if (id != 0x0F52 || !Enabled())
@@ -1029,7 +1038,7 @@ namespace sst::ach
         }
       }
 
-      REXLOG_INFO("[sst-ach] main menu ACHIEVEMENTS check {}", g.menu_site ? fmt::format("at {:08X}", g.menu_site) : std::string("not found"));
+      REXLOG_INFO("[sst-ach] main menu ACHIEVEMENTS check {}", g.menu_site ? std::format("at {:08X}", g.menu_site) : std::string("not found"));
     }
 
     uint32_t pc = Load32(base, ctx.r4.u32 + 4);
@@ -1060,7 +1069,7 @@ namespace sst::ach
       uint32_t unlocked = 0, score = 0, total = 0;
       g.summary_alt = !g.summary_alt;
 
-      // Shown first: showing a group shows its children (every row and both icons of each); ApplyWindow then hides the rows out of view
+      // Shown first: showing a group shows its children (every row and both icons); ApplyWindow then hides the rows out of view
       Show(ctx, base, kList, true);
       Show(ctx, base, kSummary, true);
       g.row_unlocked.assign(g.list.size(), 0);
@@ -1090,7 +1099,7 @@ namespace sst::ach
       }
 
       const uint32_t text = kTextSummary + (g.summary_alt ? 1 : 0);
-      PutText(base, text, sst::text::Fit(base, fmt::format("{} / {} {}", unlocked, g.list.size(), sst::text::Tr("UNLOCKED")), "sstmainmenu"), 64);
+      PutText(base, text, sst::text::Fit(base, std::format("{} / {} {}", unlocked, g.list.size(), sst::text::Tr("UNLOCKED")), "sstmainmenu"), 64);
       SetText(ctx, base, kSummary, text);
       ApplyWindow(ctx, base, 0);
       const int steps = std::max(0, int(g.list.size()) - kVisibleRows);
@@ -1136,7 +1145,7 @@ namespace sst::ach
       REXLOG_INFO("[sst-ach] scene updates running (popups {})", g.popup_ready ? "ready" : "not ready yet");
     }
 
-    if (g.popup_ready && g.menu_up && REXCVAR_GET(sst_achievement_popup_test) && !g.tested)
+    if (g.popup_ready && g.menu_up && sst::cvars::achievement_popup_test.Get() && !g.tested)
     {
       Load();
       g.tested = true;
@@ -1206,7 +1215,7 @@ namespace sst::ach
     }
 
     case State::Popup::kShown:
-      if (ms() >= std::max(1000, int(REXCVAR_GET(sst_achievement_popup_ms))))
+      if (ms() >= std::max(1000, int(sst::cvars::achievement_popup_ms.Get())))
       {
         Native(ctx, base, sub_82282AA0, {{kPopupGroup, kHash}, {kPopupShow, kHash}, {kPopupHide, kHash}, {0, kInt}});
         g.popup = State::Popup::kLeaving;
@@ -1295,11 +1304,13 @@ extern "C" void __imp__sub_82594758(PPCContext &__restrict, uint8_t *);
 extern "C" REX_FUNC(sub_825947C8)
 {
   sst::ach::WritePage(base, ctx.r3.u32, ctx.r4.u32);
+  sst::text::OnGpuFile(sst::menu::GuestFileName(base, ctx.r3.u32), ctx.r4.u32); // (the overlay's font page: menu/port_text)
   __imp__sub_825947C8(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_82594758)
 {
   sst::ach::WritePage(base, ctx.r3.u32, ctx.r4.u32);
+  sst::text::OnGpuFile(sst::menu::GuestFileName(base, ctx.r3.u32), ctx.r4.u32); // (the overlay's font page: menu/port_text)
   __imp__sub_82594758(ctx, base);
 }

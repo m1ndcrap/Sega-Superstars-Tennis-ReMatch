@@ -1,11 +1,11 @@
-// A player keeps a history of 132-byte entries (player + 6124, newest at index player + 10216; type byte at entry + 44). This script prevents it from being null to prevent crashes.
+// A player's hit history including 132-byte entries at player + 6124, newest index at player + 10216, type byte at entry + 44. Callers that don't check for an entry without shot data are guarded here.
 
 #include "menu/guest.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include <algorithm>
 #include <atomic>
@@ -13,9 +13,9 @@
 #include <cstring>
 #include <string>
 
-#include <fmt/format.h>
+#include <format>
 
-REXCVAR_DEFINE_BOOL(sst_hit_history_guard, true, "SST", "Match: when a player's latest hit entry has no shot data (a game bug that crashed a tournament match), callers that don't check for that get the previous shot's data instead of reading through a null pointer");
+SST_CVAR(bool, hit_history_guard, true, "Match: when a player's latest hit entry has no shot data (a game bug that crashed a tournament match), callers that don't check for that get the previous shot's data instead of reading through a null pointer");
 
 extern "C" void __imp__sub_82140CD8(PPCContext &__restrict, uint8_t *);
 
@@ -56,7 +56,7 @@ extern "C" REX_FUNC(sub_82140CD8)
   __imp__sub_82140CD8(ctx, base);
   const uint32_t entry = ctx.r3.u32;
 
-  if (!REXCVAR_GET(sst_hit_history_guard) || !entry || Load32(base, entry + kData) || ChecksData(lr))
+  if (!sst::cvars::hit_history_guard.Get() || !entry || Load32(base, entry + kData) || ChecksData(lr))
     return;
 
   const uint32_t block = Block();
@@ -66,7 +66,7 @@ extern "C" REX_FUNC(sub_82140CD8)
 
   const uint32_t dummy = block + kSlots * kEntrySize;
 
-  // The previous type-2 entry with data, searching back from the one found (as the game's loop: index newest .. 0)
+  // The previous type-2 entry with data, searching back from the one found (as the game's loop: newest .. 0)
   uint32_t data = 0;
   const uint32_t newest = Load32(base, player + kNewest);
 
@@ -90,5 +90,5 @@ extern "C" REX_FUNC(sub_82140CD8)
   ctx.r3.u64 = copy;
 
   if (g_logged.fetch_add(1) < 8)
-    REXLOG_WARN("[sst-match] player {:08X}: latest hit entry {:08X} has no shot data (caller {:08X}); using {}", player, entry, lr, data == dummy ? std::string("an empty stand-in") : fmt::format("{:08X} from an earlier hit", data));
+    REXLOG_WARN("[sst-match] player {:08X}: latest hit entry {:08X} has no shot data (caller {:08X}); using {}", player, entry, lr, data == dummy ? std::string("an empty stand-in") : std::format("{:08X} from an earlier hit", data));
 }

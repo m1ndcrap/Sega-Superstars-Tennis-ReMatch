@@ -1,15 +1,16 @@
-// Ultrawide layouts for SumoTool scenes: menus, loading screens and backgrounds made for 16:9 get layouts that fill a wider screen (bars widened, pictures continued with mirrored strips, backgrounds cropped, the main menu's swoosh stretched, more stars)
+// Ultrawide layouts for SumoTool scenes made for 16:9: bars widened, pictures continued with mirrored strips, backgrounds cropped, the main menu's swoosh stretched, more stars
 
 #include "menu/scene_format.h"
 #include "menu/scene_patches.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <tuple>
 
-#include <fmt/format.h>
+#include <format>
 
 namespace sst::menu::scenes
 {
@@ -17,7 +18,7 @@ namespace sst::menu::scenes
 
   namespace
   {
-    // The renderer treats a single quad spanning the 16:9 frame as a full-screen layer (stretched) and one touching exactly one side as an edge layer (that side stretched to the screen's edge), within 0.02 of clip space = 0.01 of the layout width. Pictures that get mirrored strips are pulled in by kInset so neither rule applies to them or their strips
+    // The renderer stretches a single quad spanning the 16:9 frame (full-screen layer) or touching one side (edge layer), within 0.01 of the layout width: mirrored pictures are pulled in by kInset so neither rule applies
     constexpr float kInset = 0.0125f;
     constexpr float kTouchWindow = 0.012f; // keep generated edges this far from 0 / 1
     constexpr float kEdge = 0.003f;        // "touches a side": within this of 0 / 1
@@ -28,6 +29,8 @@ namespace sst::menu::scenes
     constexpr float kSwooshFlat = 3.0f / 713.0f;    // last columns: the flat band
     constexpr int kSwooshSlices = 16;               // the tail, progressively stretched
     constexpr float kSwooshGrow = 1.0f;             // tail at most (1 + grow) x as long
+    // The last piece (the flat band stretched to the screen's edge) keeps only the band at the bottom: the texture's last columns are black above it and would cover the menu movie's right end
+    constexpr float kSwooshBandTop = 0.86f;
 
     // The x an object rests at: its most frequent keyframe x (ties: nearest 0)
     float RestX(const Track &t)
@@ -192,7 +195,7 @@ namespace sst::menu::scenes
       return out;
     }
 
-    // Scenes whose solid rectangles never reach a side: a centered panel drawn over the match, with cursors and highlights laid out at the layout's origin (x, 0) that the script places at run time.
+    // Scenes whose solid rectangles never reach a side: a centred panel over the match, with cursors and highlights at the layout origin (x, 0) placed by the script at run time
     bool NoEdgeBars(const std::string &name)
     {
       return name == "nameentry.dat";
@@ -217,6 +220,8 @@ namespace sst::menu::scenes
 
       return n;
     }
+
+    uint32_t SubRect(Scene &s, uint32_t tex, float a, float b, float c, float d);
 
     // The main menu swoosh: its tail lengthened up to the screen's right edge
     bool Swoosh(Scene &s, const Edge &e, float shift, std::map<std::tuple<uint32_t, int64_t, int64_t>, uint32_t> &cache)
@@ -267,7 +272,16 @@ namespace sst::menu::scenes
         Track t = base;
         t.w = (dst[i + 1] - dst[i]) / e.sx;
         ShiftKeysX(t, dst[i]);
-        const uint32_t sub = SubTexture(s, tex, src[i] / e.w, src[i + 1] / e.w, cache);
+        const bool band = i + 2 == src.size(); // (the flat band, beyond the 16:9 frame)
+        const uint32_t sub = band ? SubRect(s, tex, src[i] / e.w, src[i + 1] / e.w, kSwooshBandTop, 1.0f) : SubTexture(s, tex, src[i] / e.w, src[i + 1] / e.w, cache);
+
+        if (band)
+        {
+          for (int k = 0; k < t.count; ++k)
+            WrF(t.Key(k) + 0x10, RdF(t.Key(k) + 0x10) + base.h * RdF(t.Key(k) + 0x18) * kSwooshBandTop);
+
+          t.h = base.h * (1.0f - kSwooshBandTop);
+        }
 
         if (i == 0)
         {
@@ -307,7 +321,7 @@ namespace sst::menu::scenes
       return h;
     }
 
-    // A court loading background: as wide as the screen, scaled evenly, the top and bottom cropped. (The quad reaches past the 16:9 frame on both sides, so the renderer fits it like the rest of the layout: exactly the screen.)
+    // A court loading background: as wide as the screen, scaled evenly, top and bottom cropped (the quad reaches past the 16:9 frame on both sides, so the renderer fits it exactly)
     void CropToWidth(Scene &s, const Edge &e, float shift)
     {
       Object &o = s.objects[e.h];
@@ -342,7 +356,7 @@ namespace sst::menu::scenes
           ++stats.cropped;
 
           if (log)
-            log->push_back(fmt::format("background {:08X}: cropped to the screen's width", e.h));
+            log->push_back(std::format("background {:08X}: cropped to the screen's width", e.h));
 
           continue;
         }
@@ -354,7 +368,7 @@ namespace sst::menu::scenes
             ++stats.swoosh;
 
             if (log)
-              log->push_back(fmt::format("swoosh {:08X}: tail to the screen edge", e.h));
+              log->push_back(std::format("swoosh {:08X}: tail to the screen edge", e.h));
           }
 
           continue;
@@ -472,7 +486,7 @@ namespace sst::menu::scenes
 
         for (auto &[key, cols] : rows)
         {
-          // Full rows (6+ columns, the scrolling field) grow on both sides. Short rows (3-5: the main menu's field, which fades out towards the swoosh) grow only on a side where they reach the frame's edge
+          // Full rows (6+ columns, the scrolling field) grow on both sides; short rows (3-5: the main menu's field fading towards the swoosh) only on a side where they reach the frame's edge
           if (cols.size() < 3)
             continue;
 
@@ -498,11 +512,11 @@ namespace sst::menu::scenes
           if (even * 4 < gaps.size() * 3)
             continue; // not a regular row
 
-          // Full rows also get spare columns beyond the screen: the field pans with its group, and during menu transitions it shows further along than its keyframes reach (a gap at the right edge, even at 16:9)
+          // Full rows also get spare columns beyond the screen: the field pans with its group and shows further along than its keyframes during transitions
           const int more = int(std::ceil((shift + (full_row ? kPanSpare : 0.0f)) / d)) + 1;
 
           if (log)
-            log->push_back(fmt::format("stars: group {:08X} row y {:.3f}: {} columns {:.3f}..{:.3f} (spacing {:.4f}), +{} per side", g, double(std::get<1>(key)) / 1000.0, cols.size(), cols.front().first, cols.back().first, d, more));
+            log->push_back(std::format("stars: group {:08X} row y {:.3f}: {} columns {:.3f}..{:.3f} (spacing {:.4f}), +{} per side", g, double(std::get<1>(key)) / 1000.0, cols.size(), cols.front().first, cols.back().first, d, more));
 
           const float gx = layout_x(g), w = float(std::get<2>(key)) / 10000.0f;
 

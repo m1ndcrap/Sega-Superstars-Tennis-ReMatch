@@ -2,11 +2,11 @@
 
 #include "menu/language.h"
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include "platform/paths.h"
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include <algorithm>
 #include <cctype>
@@ -25,9 +25,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <SDL3/SDL_locale.h>
+#include <SDL3/SDL_stdinc.h>
 #endif
 
-REXCVAR_DEFINE_STRING(sst_language, "", "SST", "Game language: auto (Windows display language), english, french, german, spanish, italian. Empty: the \"language\" line of sst_settings.ini, else auto. Needs a restart");
+SST_CVAR(std::string, language, "", "Game language: auto (Windows display language), english, french, german, spanish, italian. Empty: the \"language\" line of sst_settings.ini, else auto. Needs a restart");
 
 namespace sst::lang
 {
@@ -68,7 +71,7 @@ namespace sst::lang
     // "language = x" in sst_settings.ini (the VIDEO page keeps lines it does not own)
     std::string FromSettingsFile()
     {
-      std::ifstream f(rex::filesystem::GetExecutableFolder() / "sst_settings.ini");
+      std::ifstream f(sst::paths::DataDir() / "sst_settings.ini");
       std::string line;
 
       while (f && std::getline(f, line))
@@ -141,6 +144,29 @@ namespace sst::lang
         return 0;
       }
 
+#if defined(__APPLE__)
+      // An app started from Finder or the Dock gets no LANG: the macOS preferred languages ("fr-CA", "de", ...)
+      int count = 0;
+
+      if (SDL_Locale **locales = SDL_GetPreferredLocales(&count))
+      {
+        uint32_t found = 0;
+
+        for (int i = 0; i < count && locales[i] && !found; ++i)
+        {
+          const std::string code = Lower(locales[i]->language ? locales[i]->language : "");
+          found = code == "en" ? kEnglish : code == "fr" ? kFrench
+                                        : code == "de"   ? kGerman
+                                        : code == "es"   ? kSpanish
+                                        : code == "it"   ? kItalian
+                                                         : 0;
+        }
+
+        SDL_free(locales);
+        return found;
+      }
+#endif
+
       return 0;
 #endif
     }
@@ -150,7 +176,7 @@ namespace sst::lang
 
     void Resolve()
     {
-      std::string choice = Lower(REXCVAR_GET(sst_language));
+      std::string choice = Lower(sst::cvars::language.Get());
       const char *from = "--sst_language";
 
       if (choice.empty())
@@ -222,7 +248,7 @@ namespace sst::lang
 
   int Choice()
   {
-    std::string choice = Lower(REXCVAR_GET(sst_language));
+    std::string choice = Lower(sst::cvars::language.Get());
 
     if (choice.empty())
       choice = FromSettingsFile();
@@ -255,7 +281,7 @@ namespace sst::lang
   bool SaveChoice(int choice)
   {
     choice = std::clamp(choice, 0, kChoices - 1);
-    const auto path = rex::filesystem::GetExecutableFolder() / "sst_settings.ini";
+    const auto path = sst::paths::DataDir() / "sst_settings.ini";
     std::vector<std::string> lines;
 
     bool replaced = false;
@@ -297,7 +323,7 @@ namespace sst::lang
       return false;
     }
 
-    const bool overridden = !Lower(REXCVAR_GET(sst_language)).empty();
+    const bool overridden = !Lower(sst::cvars::language.Get()).empty();
     REXLOG_INFO("[sst-lang] language set to {} (next start){}", kChoiceNames[choice], overridden ? "; --sst_language overrides it" : "");
     return !overridden;
   }

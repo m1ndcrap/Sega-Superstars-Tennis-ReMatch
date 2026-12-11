@@ -1,4 +1,4 @@
-// The D3D12 / DXGI plain-data types and constants the renderer describes resources and state with, for platforms without d3d12.h
+// The D3D12 / DXGI plain-data types and constants the renderer uses, for platforms without d3d12.h
 
 #pragma once
 

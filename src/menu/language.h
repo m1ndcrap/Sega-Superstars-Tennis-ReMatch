@@ -1,7 +1,6 @@
-// The game is fully localized: every SumoTool scene has per-language text/font files (<stem>_EN / _US / _FR / _GE / _SP / _IT, plus unused _JP) in RESOURCE.PAC, the umpire speaks English, French, German, Italian and Spanish (male and female), and the title data (XDBF) has the achievements in
-// English, German, French, Spanish and Italian. On the Xbox 360, the console's language picks them: sub_822F4640 (read by the game's setup sub_822C9000) returns the XLanguage, which becomes the index at 0x82643914 into the suffix table at 0x82615C28 {_EN, _EN, _US, _FR, _GE, _SP, _IT, _EN}
-// (English: _US instead of _EN when the game region says so). The SDK always answers English; this module answers the player's choice instead. Choice: --sst_language, else "language = ..." in sst_settings.ini, else "auto" (the Windows display language when it is one of the game's, otherwise
-// English). Names: auto, english, french, german, spanish, italian (or en / fr / de / es / it). The language is read once at boot: changing it needs a restart.
+// The game is fully localized (scene text / font files <stem>_EN / _US / _FR / _GE / _SP / _IT in RESOURCE.PAC, umpire voices, XDBF achievements); the console's language picks them, and the SDK always answers English.
+// sub_822F4640 (read by setup sub_822C9000) returns the XLanguage, which becomes the index at 0x82643914 into the suffix table at 0x82615C28 {_EN, _EN, _US, _FR, _GE, _SP, _IT, _EN}.
+// This module answers the player's choice: --sst_language, else "language = ..." in sst_settings.ini, else "auto" (the system language if the game has it, else English). Read once at boot.
 
 #pragma once
 

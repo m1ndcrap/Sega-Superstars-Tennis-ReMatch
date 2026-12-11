@@ -1,4 +1,4 @@
-// The game's script modules. A module starts with a header of offsets: +0 code (0x20), +4 function table, +8 globals, +12 a third table, +28 debug strings (a table of string offsets; the strings end the module). Code addresses are module offsets.
+// The game's script modules: a header of offsets (+0 code (0x20), +4 function table, +8 globals, +12 a third table, +28 debug strings, which end the module). Code addresses are module offsets
 
 #pragma once
 
@@ -11,7 +11,7 @@
 
 namespace sst::menu::script
 {
-  // The module's size, from its header (the end of the debug strings); 0 if the header does not look like a module
+  // The module's size from its header (the end of the debug strings); 0 if the header doesn't look like a module
   size_t ModuleSize(const uint8_t *module, size_t max_size);
 
   // Builds code to be placed at module offset `base`. Jumps and calls to labels are resolved by finish()
@@ -32,6 +32,8 @@ namespace sst::menu::script
     void pushg(uint16_t g) { u8(0x09), u16(g); }          // push global g
     void op(uint8_t o) { u8(0x0D), u8(o); }               // operator o on the stack top
     void native(uint8_t group, uint8_t index, uint8_t argc) { u8(0x12), u8(argc), u16(uint16_t(group << 8 | index)); }
+    void dup(uint8_t n) { u8(0x07), u8(n); }               // push a copy of the value n down (1: the top)
+    void array(uint32_t n) { u8(0x22), u32(n); }           // the top n values as an array
     void push0() { u8(0x17); }
     void pop() { u8(0x18); }
     void ret() { u8(0x1B); }

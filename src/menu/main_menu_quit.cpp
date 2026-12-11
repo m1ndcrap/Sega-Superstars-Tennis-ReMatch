@@ -7,7 +7,7 @@
 #include <cstring>
 #include <utility>
 
-#include <fmt/format.h>
+#include <format>
 
 namespace sst::menu::quit
 {
@@ -27,13 +27,17 @@ namespace sst::menu::quit
     constexpr uint32_t kMsgId = 0x1473B103, kMsgChoice = 0x65AEA351;
     constexpr std::pair<uint32_t, int32_t> kMsgFlags[] = {{0x94557658, 1}, {0xDD766DAB, 1}, {0xD0CA61AA, 1}, {0x100F3079, -1}};
 
-    // The category list's "select" code for a row without sub-items: push0, pushg 7, pushabs 13, index, pushi 0, index, call 1 -> action(), pop, pushi 0, stabs 15, pushi 1, stabs 25
-    // (bytes 16-23 of the call: argc, i32 target, debug line)
+    // The category list's "select" code for a row without sub-items: push0, pushg 7, pushabs 13, index, pushi 0, index, call 1 -> action(), pop, pushi 0, stabs 15, pushi 1, stabs 25 (call bytes 16-23: argc, i32 target, debug line)
     constexpr uint8_t kSelectSig[] = {0x17, 0x09, 0x00, 0x07, 0x29, 0x00, 0x0D, 0x23, 0x01, 0x00, 0x00, 0x00, 0x00, 0x23, 0x34, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x01, 0x00, 0x00, 0x00, 0x00, 0x27, 0x00, 0x0F, 0x01, 0x00, 0x00, 0x00, 0x01, 0x27, 0x00, 0x19};
     constexpr size_t kSelectWild0 = 16, kSelectWild1 = 24; // call target + debug line
   }
 
   std::optional<Bytes> PatchScript(const uint8_t *m, size_t size, std::string &error)
+  {
+    return PatchScript(m, size, error, false);
+  }
+
+  std::optional<Bytes> PatchScript(const uint8_t *m, size_t size, std::string &error, bool after_match)
   {
     const size_t msize = ModuleSize(m, size);
 
@@ -99,7 +103,7 @@ namespace sst::menu::quit
       Arr a;
 
       if (!arr(c.global, a) || a.count != c.expect_count)
-        return error = fmt::format("table {} (count {})", c.global, a.count), std::nullopt;
+        return error = std::format("table {} (count {})", c.global, a.count), std::nullopt;
 
       arrays.push_back(a);
     }
@@ -124,7 +128,7 @@ namespace sst::menu::quit
     }
 
     if (found != 1)
-      return error = fmt::format("select code found {} times", found), std::nullopt;
+      return error = std::format("select code found {} times", found), std::nullopt;
 
     {
       const uint32_t call_at = site + 14; // 0x34 argc i32 debug(2x i16): next instruction at +10
@@ -147,7 +151,7 @@ namespace sst::menu::quit
       }
 
       if (starts != 1)
-        return error = fmt::format("main loop found {} times", starts), std::nullopt;
+        return error = std::format("main loop found {} times", starts), std::nullopt;
 
       int ends = 0;
 
@@ -160,21 +164,24 @@ namespace sst::menu::quit
       }
 
       if (ends != 1)
-        return error = fmt::format("main loop end found {} times", ends), std::nullopt;
+        return error = std::format("main loop end found {} times", ends), std::nullopt;
     }
 
-    // Code added after the game's code:
-    // ask: the YES / NO message; YES quits
-    // select: replaces the select code: the new row asks, any other row runs the original code
-    // frame: called at the end of every main loop frame: Esc on the category list (abs 12 = 1) asks too; then the frame's yield
+    // Code added after the game's: ask the YES / NO message where YES quits; select replaces the select code, the new row asks, others run the original
+    // frame is called at the end of every main loop frame: Esc on the category list (abs 12 = 1) asks too; then the frame's yield
     Asm a(functab);
-    const int ask = a.label(), wait = a.label(), closed = a.label(), no = a.label(), other = a.label(), frame = a.label(), no_esc = a.label();
+    const int ask = a.label(), wait = a.label(), closed = a.label(), no = a.label(), other = a.label(), frame = a.label(), no_esc = a.label(), quit_row = a.label();
 
     // select
     a.pushabs(kSlotCursor);
     a.pushi(kRowIndex);
     a.op(20); // eq
     a.jump(0x14, other);
+    a.native(0x53, uint8_t(kNativeQuickPlay), 0); // (phones: QUICK PLAY, done)
+    a.jump(0x14, quit_row);
+    a.push0();
+    a.ret();
+    a.here(quit_row);
     a.push0();
     a.call_label(0, ask);
     a.pop();
@@ -352,6 +359,38 @@ namespace sst::menu::quit
 
       code.resize(sizeof(kSelectSig), 0x11); // nop
       std::copy(code.begin(), code.end(), out.begin() + site);
+    }
+
+    // The new row between MATCH and TOURNAMENT (phones): up / down step through kVisualOrder. The game's pushabs 13; pushi 1; op sub|add; stabs 13 (02 6af / 02 73b) becomes native 0x53:31|32; its wrap and Xbox LIVE skip are kept
+    if (after_match)
+    {
+      for (auto [sub, native] : {std::pair{uint8_t(13), kNativeStepUp}, std::pair{uint8_t(12), kNativeStepDown}})
+      {
+        const uint8_t sig[] = {0x29, 0x00, 0x0D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0D, sub, 0x27, 0x00, 0x0D, 0x01, 0x00, 0x00, 0x00, 0x00, 0x27, 0x00, 0x0F};
+        int hits = 0;
+        uint32_t at = 0;
+
+        for (uint32_t p = 0x20; p + sizeof(sig) <= functab; ++p)
+        {
+          if (std::memcmp(m + p, sig, sizeof(sig)) == 0)
+            at = p, ++hits;
+        }
+
+        if (hits != 1)
+          return error = std::format("category {} found {} times", sub == 13 ? "up" : "down", hits), std::nullopt;
+
+        Asm st(at);
+        st.pushabs(kSlotCursor);
+        st.native(0x53, uint8_t(native), 1);
+        st.stabs(kSlotCursor);
+        Bytes code;
+
+        if (!st.finish(code) || code.size() > 13)
+          return error = "category step patch", std::nullopt;
+
+        code.resize(13, 0x11); // nop
+        std::copy(code.begin(), code.end(), out.begin() + at);
+      }
     }
 
     // Header and debug info pointers

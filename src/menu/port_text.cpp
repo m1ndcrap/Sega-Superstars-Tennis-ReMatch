@@ -1,15 +1,18 @@
-// The port's own texts in the game's language
+// Localized port text
 
 #include "menu/port_text.h"
 
 #include "menu/guest.h"
 #include "menu/language.h"
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
-#include <fmt/format.h>
+#include <format>
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <set>
@@ -21,19 +24,66 @@ namespace sst::text
   {
     using sst::menu::Load32;
 
-    // English -> French, German, Spanish, Italian. Menu labels and values: plain A-Z, short (the label column is about 14 letters wide)
+    // English to French, German, Spanish and Italian; short A-Z menu text (~14 letters per label).
     struct Entry
     {
       const char *en, *fr, *de, *es, *it;
     };
 
     constexpr Entry kTexts[] = {
-        // Settings > VIDEO (and the pause menu's VIDEO page)
+        // VIDEO settings (including pause menu)
+        // Touch controls, EXTRAS and results buttons
+        {"THERMAL MODE", "MODE THERMIQUE", "HITZEMODUS", "MODO TERMICO", "MODALITA TERMICA"},
+        {"30 FPS", "30 IPS", "30 FPS", "30 FPS", "30 FPS"},
+        {"BACK", "RETOUR", "ZURUECK", "ATRAS", "INDIETRO"},
+        {"CONFIRM", "CONFIRMER", "BESTAETIGEN", "CONFIRMAR", "CONFERMA"},
+        {"EXTRAS", "BONUS", "EXTRAS", "EXTRAS", "EXTRA"},
+        {"TOUCH CONTROLS", "COMMANDES TACTILES", "TOUCH-STEUERUNG", "CONTROLES TACTILES", "COMANDI TOUCH"},
+        {"TOUCH SCREEN", "ECRAN TACTILE", "TOUCHSCREEN", "PANTALLA TACTIL", "TOUCH SCREEN"},
+        {"MODIFY TOUCH LAYOUT", "MODIFIER DISPOSITION", "LAYOUT ANPASSEN", "EDITAR DISENO", "MODIFICA LAYOUT"},
+        {"RESET TOUCH LAYOUT", "REINIT. DISPOSITION", "LAYOUT ZURUECKSETZEN", "RESTABLECER DISENO", "RIPRISTINA LAYOUT"},
+        {"JOYSTICK", "JOYSTICK", "STICK", "JOYSTICK", "JOYSTICK"},
+        {"DYNAMIC", "DYNAMIQUE", "DYNAMISCH", "DINAMICO", "DINAMICO"},
+        {"FIXED", "FIXE", "FEST", "FIJO", "FISSO"},
+        {"VIBRATION", "VIBRATION", "VIBRATION", "VIBRACION", "VIBRAZIONE"},
+        {"GREEN BUTTON", "BOUTON VERT", "GRUENE TASTE", "BOTON VERDE", "TASTO VERDE"},
+        {"RED BUTTON", "BOUTON ROUGE", "ROTE TASTE", "BOTON ROJO", "TASTO ROSSO"},
+        {"STAR BUTTON", "BOUTON ETOILE", "STERNTASTE", "BOTON ESTRELLA", "TASTO STELLA"},
+        {"FIGURE BUTTON", "BOUTON PERSO", "FIGURTASTE", "BOTON FIGURA", "TASTO FIGURA"},
+        {"CAMERA BUTTON", "BOUTON CAMERA", "KAMERATASTE", "BOTON CAMARA", "TASTO CAMERA"},
+        {"PAUSE BUTTON", "BOUTON PAUSE", "PAUSETASTE", "BOTON PAUSA", "TASTO PAUSA"},
+        {"LEFT THUMB", "POUCE GAUCHE", "LINKER DAUMEN", "PULGAR IZQ.", "POLLICE SIN."},
+        {"TOPSPIN SHOT", "COUP LIFTE", "TOPSPIN", "GOLPE LIFTADO", "TOPSPIN"},
+        {"SLICE SHOT", "COUP COUPE", "SLICE", "GOLPE CORTADO", "COLPO TAGLIATO"},
+        {"SUPERSTAR", "SUPERSTAR", "SUPERSTAR", "SUPERSTAR", "SUPERSTAR"},
+        {"MOVE PARTNER", "BOUGER PARTENAIRE", "PARTNER BEWEGEN", "MOVER COMPANERO", "MUOVI COMPAGNO"},
+        {"MOVE PLAYER", "BOUGER JOUEUR", "SPIELER BEWEGEN", "MOVER JUGADOR", "MUOVI GIOCATORE"},
+        {"CHANGE VIEW", "CHANGER VUE", "ANSICHT WECHSELN", "CAMBIAR VISTA", "CAMBIA VISUALE"},
+        {"PAUSE GAME", "PAUSE", "PAUSE", "PAUSAR JUEGO", "PAUSA"},
+        {"PAUSE", "PAUSE", "PAUSE", "PAUSA", "PAUSA"},
+        {"REACTIVE RING MONITORS", "ECRANS REACTIFS", "REAKTIVE MONITORE", "MONITORES REACTIVOS", "MONITOR REATTIVI"},
+        {"WII/PS2 RING MONITORS", "ECRANS WII/PS2", "WII/PS2-MONITORE", "MONITORES WII/PS2", "MONITOR WII/PS2"},
+        {"CONTINUE", "CONTINUER", "WEITER", "CONTINUAR", "CONTINUA"},
+        {"RETRY", "REESSAYER", "NOCHMAL", "REINTENTAR", "RIPROVA"},
+        {"RETURN", "RETOUR", "ZURUECK", "VOLVER", "INDIETRO"},
+        {"RETURN TO MAIN MENU", "MENU PRINCIPAL", "HAUPTMENUE", "MENU PRINCIPAL", "MENU PRINCIPALE"},
+        {"RETURN TO MISSION SELECT", "CHOIX DE MISSION", "MISSIONSAUSWAHL", "ELEGIR MISION", "SCELTA MISSIONE"},
+        {"TOUCH SCREEN TO CONTINUE", "TOUCHEZ L'ECRAN POUR CONTINUER", "BILDSCHIRM BERUEHREN, UM FORTZUFAHREN", "TOCA LA PANTALLA PARA CONTINUAR", "TOCCA LO SCHERMO PER CONTINUARE"},
+        {"This game saves your progress automatically. Do not close the app or turn off your device while the game is saving.",
+         "Ce jeu sauvegarde automatiquement votre progression. Ne fermez pas l'application et n'\u00e9teignez pas votre appareil pendant la sauvegarde.",
+         "Dieses Spiel speichert deinen Fortschritt automatisch. Schlie\u00dfe die App nicht und schalte dein Ger\u00e4t nicht aus, w\u00e4hrend gespeichert wird.",
+         "Este juego guarda tu progreso autom\u00e1ticamente. No cierres la aplicaci\u00f3n ni apagues el dispositivo mientras se guarda.",
+         "Questo gioco salva i tuoi progressi automaticamente. Non chiudere l'app e non spegnere il dispositivo durante il salvataggio."},
         {"QUALITY PRESET", "QUALITE", "QUALITAET", "CALIDAD", "QUALITA"},
         {"PRESET", "QUALITE", "QUALITAET", "CALIDAD", "QUALITA"},
         {"FULLSCREEN", "PLEIN ECRAN", "VOLLBILD", "PANT. COMPLETA", "SCHERMO INTERO"},
         {"SHADOWS", "OMBRES", "SCHATTEN", "SOMBRAS", "OMBRE"},
+        {"SHADOW RES", "RES. OMBRES", "SCHATTENAUFL.", "RES. SOMBRAS", "RIS. OMBRE"},
+        {"CHAR SHADOWS", "OMBRES PERSOS", "FIGURSCHATTEN", "SOMBRAS FIGURA", "OMBRE FIGURE"},
+        {"COURT SHADOWS", "OMBRES COURT", "FELDSCHATTEN", "SOMBRAS PISTA", "OMBRE CAMPO"},
         {"BLOOM", "BLOOM", "BLOOM", "RESPLANDOR", "BAGLIORE"},
+        {"COURT DETAIL", "DETAILS COURT", "FELDDETAILS", "DETALLE PISTA", "DETTAGLI CAMPO"},
+        {"MODEL DETAIL", "DETAILS MODELES", "MODELLDETAILS", "DETALLE MODELOS", "DETTAGLI MODELLI"},
         {"SHADER QUALITY", "SHADERS", "SHADER", "SHADERS", "SHADER"},
         {"RESOLUTION", "RESOLUTION", "AUFLOESUNG", "RESOLUCION", "RISOLUZIONE"},
         {"ASPECT RATIO", "FORMAT", "BILDFORMAT", "FORMATO", "FORMATO"},
@@ -46,6 +96,7 @@ namespace sst::text
         {"BRIGHTNESS", "LUMINOSITE", "HELLIGKEIT", "BRILLO", "LUMINOSITA"},
         {"LOW", "BASSE", "NIEDRIG", "BAJA", "BASSA"},
         {"MEDIUM", "MOYENNE", "MITTEL", "MEDIA", "MEDIA"},
+        {"VERY LOW", "TRES BASSE", "SEHR NIEDRIG", "MUY BAJA", "MOLTO BASSA"},
         {"HIGH", "HAUTE", "HOCH", "ALTA", "ALTA"},
         {"CUSTOM", "PERSO", "EIGENE", "PERSONAL.", "PERSONAL."},
         {"ON", "OUI", "AN", "SI", "SI"},
@@ -90,12 +141,10 @@ namespace sst::text
         {"CONTROLS", "COMMANDES", "STEUERUNG", "CONTROLES", "COMANDI"},
         {"ONLINE PLAY", "JEU EN LIGNE", "ONLINE-SPIEL", "JUEGO ONLINE", "GIOCO ONLINE"},
         {"QUIT", "QUITTER", "BEENDEN", "SALIR", "ESCI"},
-        {"Close the game and return to the desktop.", "Fermer le jeu et revenir au bureau.",
-         "Das Spiel beenden und zum Desktop zurückkehren.", "Cerrar el juego y volver al escritorio.",
-         "Chiudi il gioco e torna al desktop."},
-        {"Are you sure you want to quit to the desktop?", "Voulez-vous vraiment quitter et revenir au bureau ?",
-         "Möchtest du das Spiel wirklich beenden?", "¿Seguro que quieres salir al escritorio?",
-         "Vuoi davvero uscire e tornare al desktop?"},
+        {"QUICK PLAY", "PARTIE RAPIDE", "SCHNELLES SPIEL", "PARTIDA RAPIDA", "PARTITA RAPIDA"},
+        {"Jump straight into a match.", "Lancez directement un match.", "Direkt in ein Match einsteigen.", "Entra directamente en un partido.", "Entra subito in una partita."},
+        {"Close the game and return to the desktop.", "Fermer le jeu et revenir au bureau.", "Das Spiel beenden und zum Desktop zurückkehren.", "Cerrar el juego y volver al escritorio.", "Chiudi il gioco e torna al desktop."},
+        {"Are you sure you want to quit to the desktop?", "Voulez-vous vraiment quitter et revenir au bureau ?", "Möchtest du das Spiel wirklich beenden?", "¿Seguro que quieres salir al escritorio?", "Vuoi davvero uscire e tornare al desktop?"},
 
         // Restart dialog
         {"RESTART REQUIRED", "REDÉMARRAGE REQUIS", "NEUSTART ERFORDERLICH", "REINICIO NECESARIO", "RIAVVIO NECESSARIO"},
@@ -104,6 +153,11 @@ namespace sst::text
          "Das Spiel muss neu gestartet werden, um die neuen Einstellungen zu \u00fcbernehmen. Jetzt neu starten?",
          "El juego debe reiniciarse para aplicar los nuevos ajustes. \u00bfReiniciar ahora?",
          "Il gioco deve essere riavviato per applicare le nuove impostazioni. Riavviare ora?"},
+        {"The game needs to restart to apply the new settings. The app will now close and you will need to reopen. Close now?",
+         "Le jeu doit red\u00e9marrer pour appliquer les nouveaux param\u00e8tres. L'application va se fermer et vous devrez la rouvrir. Fermer maintenant ?",
+         "Das Spiel muss neu gestartet werden, um die neuen Einstellungen zu \u00fcbernehmen. Die App wird jetzt geschlossen und muss erneut ge\u00f6ffnet werden. Jetzt schlie\u00dfen?",
+         "El juego debe reiniciarse para aplicar los nuevos ajustes. La aplicaci\u00f3n se cerrar\u00e1 y tendr\u00e1s que volver a abrirla. \u00bfCerrar ahora?",
+         "Il gioco deve essere riavviato per applicare le nuove impostazioni. L'app verr\u00e0 chiusa e dovrai riaprirla. Chiudere ora?"},
         {"The game will now restart to apply the new settings.", "Le jeu va redémarrer pour appliquer les nouveaux paramètres.",
          "Das Spiel wird neu gestartet, um die neuen Einstellungen zu übernehmen.",
          "El juego se reiniciará para aplicar los nuevos ajustes.",
@@ -114,7 +168,7 @@ namespace sst::text
         {"UNLOCKED", "DÉBLOQUÉ", "FREIGESCHALTET", "DESBLOQUEADO", "SBLOCCATO"},
     };
 
-    // The translation column for the game's language (-1: English)
+    // Language column (-1: English)
     int Column()
     {
       switch (sst::lang::Current())
@@ -152,21 +206,23 @@ namespace sst::text
 
     uint8_t *GuestBase()
     {
-      auto *memory = rex::system::kernel_memory();
-      return memory ? memory->virtual_membase() : nullptr;
+      auto *memory = sst::GuestSpace();
+      return memory ? memory->GetVirtualMembase() : nullptr;
     }
 
-    // Language files and their fonts' characters
+    // Language files and font glyphs
     struct Fonts
     {
       std::mutex mutex;
-      std::map<std::string, uint32_t, std::less<>> files;                                // stem -> buffer (the last read)
-      std::map<std::string, std::map<uint32_t, std::set<uint32_t>>, std::less<>> glyphs; // stem -> font (0: all) -> characters
+      std::map<std::string, uint32_t, std::less<>> files;                                // Stem -> latest buffer
+      std::map<std::string, std::string, std::less<>> file_names;                        // Stem -> filename without .dat (e.g. "global_en")
+      std::map<std::string, uint32_t, std::less<>> gpu_files;                            // GPU filename without .gpu -> buffer
+      std::map<std::string, std::map<uint32_t, std::set<uint32_t>>, std::less<>> glyphs; // Stem -> font (0: all) -> characters
     } g_fonts;
 
     constexpr uint32_t kChunkMagic = 0x44332211, kFontTag = 0x464F4E54; // "FONT"
 
-    // The fonts of the language file at `buffer` -> characters per font (and all under 0); false when it doesn't look like one (not read yet, freed)
+    // Read characters per font (0: all); false if file unavailable or invalid.
     bool ReadFonts(uint8_t *base, uint32_t buffer, std::map<uint32_t, std::set<uint32_t>> &out)
     {
       uint32_t at = buffer;
@@ -190,7 +246,7 @@ namespace sst::text
             const uint32_t e = d + 12 + 0x20 * f;
             const uint32_t hash = Load32(base, e), glyphs = Load32(base, e + 4) >> 16, go = Load32(base, e + 8);
 
-            // (the glyph offset is chunk-relative in the file; the loader may have made it an address)
+            // Chunk-relative glyph offset or relocated address
             const uint32_t glyph_base = go >= buffer ? go : d + go;
 
             if (glyphs > 0x800 || (go < buffer && go + 0x18 * glyphs > data))
@@ -213,7 +269,129 @@ namespace sst::text
       return false;
     }
 
-    // Scene `stem`'s characters (font, or 0: all); null when unknown. Under g_fonts.mutex
+    // Atlas: PTEX entries (hash, 8 UV floats, page), 52-byte page headers (fetch +0x1C); FONT glyphs (0x18 bytes: PTEX hash, char:x, y:w, h:xoff, advance:ascent, flags; packed 16-bit pairs).
+    std::string g_atlas_failure; // Last ReadAtlas error; g_fonts.mutex
+
+    bool ReadAtlas(uint8_t *base, uint32_t buffer, uint32_t gpu, uint32_t font, sst::text::FontAtlas &out)
+    {
+      auto fail = [](std::string why)
+      {
+        g_atlas_failure = std::move(why);
+        return false;
+      };
+
+      uint32_t at = buffer, ptex = 0, ptex_end = 0, fonts = 0;
+
+      for (int n = 0; n < 64 && (!ptex || !fonts); ++n)
+      {
+        const uint32_t tag = Load32(base, at), size = Load32(base, at + 4);
+
+        if (!tag || size < 16 || size > 0x400000 || Load32(base, at + 12) != kChunkMagic)
+          break;
+
+        if (tag == 0x50544558u) // "PTEX"
+          ptex = at + 16, ptex_end = at + size;
+        else if (tag == kFontTag)
+          fonts = at + 16;
+
+        at += size;
+      }
+
+      if (!ptex || !fonts)
+        return fail("no PTEX / FONT chunk");
+
+      auto in_chunk = [&](uint32_t v, uint32_t chunk)
+      { return v >= buffer ? v : chunk + v; }; // Relative offset or relocated address
+
+      // Font glyphs
+      const uint32_t count = Load32(base, fonts + 8);
+      uint32_t glyphs = 0, glyph_count = 0;
+
+      for (uint32_t f = 0; f < count && f < 64; ++f)
+      {
+        const uint32_t e = fonts + 12 + 0x20 * f;
+
+        if (Load32(base, e) == font)
+          glyph_count = Load32(base, e + 4) >> 16, glyphs = in_chunk(Load32(base, e + 8), fonts);
+      }
+
+      if (!glyphs || !glyph_count || glyph_count > 0x800)
+        return fail("font not in the file");
+
+      // Glyph PTEX page
+      const uint32_t ptex_hash = Load32(base, glyphs), n = Load32(base, ptex), pages = Load32(base, ptex + 4), table = Load32(base, ptex + 8);
+
+      // Page table offset may be relocated
+      const uint32_t page_table = in_chunk(table, ptex);
+
+      if (n > 4096 || pages == 0 || pages > 64 || page_table < ptex || page_table + 8 * pages > ptex_end)
+        return fail("PTEX page table");
+
+      float u0 = -1, v0 = -1;
+      uint32_t page = 0;
+
+      for (uint32_t i = 0; i < n; ++i)
+      {
+        const uint32_t e = ptex + 12 + 40 * i;
+
+        if (Load32(base, e) == ptex_hash)
+        {
+          u0 = std::bit_cast<float>(Load32(base, e + 4));
+          v0 = std::bit_cast<float>(Load32(base, e + 8));
+          page = Load32(base, e + 36);
+        }
+      }
+
+      if (u0 < 0 || page >= pages)
+        return fail("glyphs' PTEX entry");
+
+      const uint32_t header = in_chunk(Load32(base, page_table + 8 * page), ptex);
+
+      for (int k = 0; k < 6; ++k)
+        out.fetch[k] = Load32(base, header + 0x1C + 4 * k);
+
+      out.page_w = (out.fetch[2] & 0x1FFF) + 1;
+      out.page_h = ((out.fetch[2] >> 13) & 0x1FFF) + 1;
+
+      if ((out.fetch[0] & 3) != 2 || out.page_w > 4096 || out.page_h > 4096)
+        return fail(std::format("page header {:08X}: not a fetch constant ({:08X} {:08X} {:08X})", header, out.fetch[0], out.fetch[1], out.fetch[2]));
+
+      // If missing, use the .gpu page offset (table word 2) to set the physical fetch address.
+      if (!(out.fetch[1] & ~0xFFFu) && gpu)
+        out.fetch[1] = (out.fetch[1] & 0xFFFu) | ((gpu + Load32(base, page_table + 8 * page + 4)) & 0x1FFFF000u);
+
+      if (!(out.fetch[1] & ~0xFFFu))
+        return fail(std::format("page header {:08X}: no data address yet ({:08X} {:08X} {:08X})", header, out.fetch[0], out.fetch[1], out.fetch[2]));
+
+      const uint32_t ox = uint32_t(std::lround(u0 * float(out.page_w))), oy = uint32_t(std::lround(v0 * float(out.page_h)));
+      out.cell = out.ascent = 0;
+
+      for (uint32_t i = 0; i < glyph_count; ++i)
+      {
+        const uint32_t g = glyphs + 0x18 * i;
+        const uint32_t w1 = Load32(base, g + 4), w2 = Load32(base, g + 8), w3 = Load32(base, g + 12), w4 = Load32(base, g + 16);
+        const uint32_t ch = w1 >> 16;
+
+        if (ch < 0x20 || ch >= 0x80)
+          continue;
+
+        sst::text::FontGlyph &fg = out.glyphs[ch - 0x20];
+        fg.x = uint16_t(ox + (w1 & 0xFFFF));
+        fg.y = uint16_t(oy + (w2 >> 16));
+        fg.w = uint16_t(w2 & 0xFFFF);
+        fg.h = uint16_t(w3 >> 16);
+        fg.xoff = int16_t(w3 & 0xFFFF);
+        fg.advance = uint16_t(w4 >> 16);
+        fg.ascent = int16_t(w4 & 0xFFFF); // Signed ascent ('_' is -2)
+        out.has[ch - 0x20] = true;
+        out.cell = std::max<uint32_t>(out.cell, fg.h);
+        out.ascent = std::max<uint32_t>(out.ascent, uint32_t(std::max<int>(fg.ascent, 0)));
+      }
+
+      return out.cell > 0 || fail("no glyphs");
+    }
+
+    // Cached scene characters (font 0: all); null if unknown. Requires g_fonts.mutex.
     const std::set<uint32_t> *Glyphs(uint8_t *base, std::string_view stem, uint32_t font)
     {
       auto known = g_fonts.glyphs.find(stem);
@@ -284,13 +462,13 @@ namespace sst::text
       }
     }
 
-    // Latin-1 letter -> its plain letter(s) ("e" for é, "ss" for ß); empty if none
+    // Latin-1 to plain letters (e.g. é -> e, ß -> ss); empty if unavailable.
     std::string Plain(uint32_t cp)
     {
       static const char *const kUpper = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPs"; // U+00C0..U+00DF
       static const char *const kLower = "aaaaaaaceeeeiiiidnooooo/ouuuuypy"; // U+00E0..U+00FF
 
-      // (German umlauts: the usual AE / OE / UE)
+      // German umlauts: AE / OE / UE
       if (cp == 0xC4 || cp == 0xC6)
         return "AE";
 
@@ -355,11 +533,18 @@ namespace sst::text
     if (column < 0)
       return std::string(english);
 
-    // "<text> (RESTART)": both parts
+    // Translate both parts of "<text> (RESTART)"
     constexpr std::string_view kRestart = " (RESTART)";
 
     if (english.size() > kRestart.size() && english.ends_with(kRestart))
       return Tr(english.substr(0, english.size() - kRestart.size())) + " (" + Tr("RESTART") + ")";
+
+    // Translate touch legends ("= <text>") and toggles ("<label>: <value>")
+    if (english.starts_with("= "))
+      return "= " + Tr(english.substr(2));
+
+    if (const size_t colon = english.find(": "); colon != std::string_view::npos && colon > 0 && english.size() < 40)
+      return Tr(english.substr(0, colon)) + ": " + Tr(english.substr(colon + 2));
 
     const auto &index = Index();
     const auto it = index.find(english);
@@ -383,6 +568,17 @@ namespace sst::text
 
     if (!g_fonts.glyphs.count(stem))
       g_fonts.files[stem] = buffer;
+
+    g_fonts.file_names[stem] = name.substr(0, name.size() - 4);
+  }
+
+  void OnGpuFile(const std::string &name, uint32_t buffer)
+  {
+    if (!buffer || name.size() < 5 || !name.ends_with(".gpu"))
+      return;
+
+    std::lock_guard lock(g_fonts.mutex);
+    g_fonts.gpu_files[name.substr(0, name.size() - 4)] = buffer;
   }
 
   bool FontKnown(uint8_t *base, std::string_view stem, uint32_t font)
@@ -442,7 +638,7 @@ namespace sst::text
         continue;
       }
 
-      // An accented letter the font lacks: its plain letter(s), as they are or in upper case
+      // Replace missing accented glyphs with plain or uppercase letters
       const std::string plain = Plain(cp);
       bool ok = !plain.empty();
 
@@ -456,7 +652,7 @@ namespace sst::text
       }
     }
 
-    // No doubled or edge spaces from dropped characters
+    // Trim and collapse spaces left by dropped characters
     std::string clean;
 
     for (char c : out)
@@ -473,24 +669,55 @@ namespace sst::text
     return clean.empty() ? text : clean;
   }
 
+  bool ReadFontAtlas(uint8_t *base, std::string_view stem, uint32_t font, FontAtlas &out, std::string *why)
+  {
+    if (!base)
+      base = GuestBase();
+
+    std::lock_guard lock(g_fonts.mutex);
+    const auto file = g_fonts.files.find(stem);
+
+    if (file == g_fonts.files.end())
+    {
+      if (why)
+        *why = "language file not loaded";
+
+      return false;
+    }
+
+    uint32_t gpu = 0;
+
+    if (const auto n = g_fonts.file_names.find(stem); n != g_fonts.file_names.end())
+      if (const auto g = g_fonts.gpu_files.find(n->second); g != g_fonts.gpu_files.end())
+        gpu = g->second;
+
+    if (ReadAtlas(base, file->second, gpu, font, out))
+      return true;
+
+    if (why)
+      *why = std::format("{} (file at {:08X}, .gpu at {:08X})", g_atlas_failure, file->second, gpu);
+
+    return false;
+  }
+
   std::string DateTime(int year, int month, int day, int hour, int minute)
   {
     switch (sst::lang::Current())
     {
     case sst::lang::kGerman:
-      return fmt::format("{:02}.{:02}.{}  {:02}:{:02}", day, month, year, hour, minute);
+      return std::format("{:02}.{:02}.{}  {:02}:{:02}", day, month, year, hour, minute);
 
     case sst::lang::kFrench:
 
     case sst::lang::kSpanish:
 
     case sst::lang::kItalian:
-      return fmt::format("{:02}/{:02}/{}  {:02}:{:02}", day, month, year, hour, minute);
+      return std::format("{:02}/{:02}/{}  {:02}:{:02}", day, month, year, hour, minute);
 
     default:
     {
       const int h12 = hour % 12 == 0 ? 12 : hour % 12;
-      return fmt::format("{:02}/{:02}/{}  {}:{:02} {}", month, day, year, h12, minute, hour < 12 ? "AM" : "PM");
+      return std::format("{:02}/{:02}/{}  {}:{:02} {}", month, day, year, h12, minute, hour < 12 ? "AM" : "PM");
     }
     }
   }

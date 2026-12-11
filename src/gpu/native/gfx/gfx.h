@@ -1,4 +1,4 @@
-// The renderer describes resources, views and state with D3D12 / DXGI plain-data types and records its work through gfx::Device and gfx::CommandList, which a backend implements (D3D12 or Vulkan)
+// The renderer describes resources and state with D3D12 / DXGI plain-data types and records through gfx::Device / gfx::CommandList, implemented by a backend (D3D12, Vulkan, Metal)
 
 #pragma once
 
@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -18,7 +19,8 @@ namespace sst::gfx
   enum class Backend : uint8_t
   {
     kD3D12,
-    kVulkan
+    kVulkan,
+    kMetal
   };
 
   enum class ShaderFormat : uint8_t
@@ -30,8 +32,18 @@ namespace sst::gfx
   enum class HeapType : uint8_t
   {
     kDefault,
-    kUpload,   // CPU-written, persistently mapped (Buffer::cpu)
-    kReadback, // GPU-written, read with Buffer::Map
+    kUpload,    // CPU-written, persistently mapped (Buffer::cpu)
+    kReadback,  // GPU-written, read with Buffer::Map
+    kGpuOutput, // written by compute (Dispatch) and read by the CPU (Buffer::Map, coherent: mapped for good) and the GPU (vertices, later dispatches)
+  };
+
+  // The language of compute kernels (ComputeKernel's source)
+  enum class KernelLanguage : uint8_t
+  {
+    kNone, // no compute
+    kMsl,
+    kHlslSpirv, // HLSL for Vulkan: buffers by device address (push constants)
+    kHlslDxil,  // HLSL for D3D12: root views and descriptor tables (ShaderAddress)
   };
 
   class Resource
@@ -54,7 +66,7 @@ namespace sst::gfx
     GpuAddress gpu = 0;     // device address (vertex / index / constant reads)
     uint8_t *cpu = nullptr; // upload heap: mapped for the buffer's lifetime
 
-    // Readback heap: maps [begin, end) for reading (the whole buffer is returned; read inside the range). Null on failure
+    // Readback heap: maps [begin, end) for reading (returns the whole buffer). Null on failure
     virtual const uint8_t *Map(size_t begin, size_t end) = 0;
     virtual void Unmap() = 0;
   };
@@ -69,7 +81,7 @@ namespace sst::gfx
   using BufferRef = std::shared_ptr<Buffer>;
   using PipelineRef = std::shared_ptr<Pipeline>;
 
-  // Shader bytecode (DXIL or SPIR-V, the device's ShaderFormat) and, for SPIR-V, the value of specialization constant 0
+  // Shader bytecode (DXIL or SPIR-V, per ShaderFormat) and, for SPIR-V, specialization constant 0
   struct ShaderCode
   {
     const uint8_t *data = nullptr;
@@ -79,7 +91,7 @@ namespace sst::gfx
     explicit operator bool() const { return data && size; }
   };
 
-  // A vertex input: D3D12's description plus the shader input location it feeds (Vulkan: the element's index in the vertex shader's input list, see sst_translate GetVertexInputs)
+  // A vertex input: D3D12's description plus the shader input location it feeds (Vulkan)
   struct InputElement
   {
     D3D12_INPUT_ELEMENT_DESC d3d = {};
@@ -117,7 +129,7 @@ namespace sst::gfx
     // A pipeline stored under 'name' in an earlier run (null if absent or the driver can't use it)
     virtual PipelineRef Load(const std::wstring &name, const PipelineDesc &desc) = 0;
 
-    // Creates the pipeline and stores it under 'name'. 'error': the backend's failure code (D3D12 HRESULT / VkResult)
+    // Creates the pipeline and stores it under 'name'. 'error': the backend's failure code (HRESULT / VkResult)
     virtual PipelineRef Create(const std::wstring &name, const PipelineDesc &desc, int32_t *error) = 0;
 
     // Writes the cache file if it gained pipelines; returns the bytes written (0: nothing written)
@@ -146,7 +158,7 @@ namespace sst::gfx
   public:
     virtual ~CommandList() = default;
 
-    // Starts recording into frame slot 'slot' (its memory must no longer be in use by the GPU) / finishes recording
+    // Starts recording into frame slot 'slot' (the GPU must be done with it) / finishes recording
     virtual void Begin(uint32_t slot, std::string_view name) = 0;
     virtual void End() = 0;
 
@@ -157,6 +169,10 @@ namespace sst::gfx
     // Clears (rects in the target's pixels; none = all of it)
     virtual void ClearRtv(uint32_t rtv, const float color[4], const D3D12_RECT *rects = nullptr, uint32_t rect_count = 0) = 0;
     virtual void ClearDsv(uint32_t dsv, D3D12_CLEAR_FLAGS flags, float depth, uint8_t stencil, const D3D12_RECT *rects = nullptr, uint32_t rect_count = 0) = 0;
+
+    // The next pass on this colour target overwrites 'covered' opaquely: if that's the whole target, its contents needn't be loaded. Call right before setting targets and drawing
+    virtual void DiscardNext(uint32_t /*rtv*/, const D3D12_RECT & /*covered*/) {}
+    virtual uint64_t DiscardedLoads() const { return 0; }
 
     // Output targets (view table slots; kNoView = none)
     static constexpr uint32_t kNoView = UINT32_MAX;
@@ -186,10 +202,36 @@ namespace sst::gfx
 
     // Timestamps
     virtual void WriteTimestamp(TimestampPool &pool, uint32_t index) = 0;
+
+    // What the passes from here on are (id < 16; name: a static string), for the GPU-by-encoder breakdown
+    virtual void PassLabel(uint8_t /*id*/, const char * /*name*/) {}
+
+    // The next draw's vertex shader samples textures earlier passes wrote: wait for them before its vertex stage (Metal waits before fragment only)
+    virtual void VertexReadsTextures() {}
+
+    // Diagnostics: end the open render pass here, so what follows is timed apart (Metal; nothing elsewhere)
+    virtual void SplitPass() {}
+
+    // Diagnostics: time a frame-sized pass in a few render-target formats (Metal; logged in EncoderStats)
+    virtual void FormatProbe(uint32_t /*width*/, uint32_t /*height*/, bool /*frame_end*/) {}
     virtual void ResolveTimestamps(TimestampPool &pool, uint32_t first, uint32_t count, Buffer &dst, uint64_t dst_offset) = 0;
 
     // Debug marker (RenderDoc / PIX)
     virtual void Marker(std::string_view text) = 0;
+
+    // Compute: runs `kernel` with `threads` threads, buffers 0..count-1 at these GPU addresses, ordered like a copy; `barrier` waits for earlier dispatches. No-op without compute
+    virtual void Dispatch(void * /*kernel*/, const GpuAddress * /*buffers*/, uint32_t /*count*/, uint32_t /*threads*/, bool /*barrier*/ = false) {}
+  };
+
+  // A standalone compute job (memexport_gpu.h's check): MSL `source`, kernel `entry`, `threads` threads; buffers 0 params, 1 input, 2 output (read back), 3 counters. `done` runs on a GPU completion thread
+  struct ComputeRun
+  {
+    const std::string *source = nullptr; // (kept alive by the caller for good: a static)
+    std::string entry;
+    std::vector<uint32_t> params;
+    std::vector<uint8_t> input, output;
+    uint32_t threads = 0, counters = 16;
+    std::function<void(bool ok, const uint8_t *output, const uint32_t *counters, double gpu_ms, const std::string &error)> done;
   };
 
   class Device
@@ -199,6 +241,10 @@ namespace sst::gfx
 
     virtual Backend backend() const = 0;
     virtual ShaderFormat shader_format() const = 0;
+    virtual KernelLanguage kernel_language() const { return KernelLanguage::kNone; }
+
+    // A buffer address as a kernel reads it from its parameters (D3D12: descriptor slot and offset; elsewhere the address). 0 when the kernel can't read it
+    virtual GpuAddress ShaderAddress(GpuAddress address) { return address; }
 
     // Resources. Buffers: 'desc' is ignored, the size is 'size'
     virtual TextureRef CreateTexture(const D3D12_RESOURCE_DESC &desc, D3D12_RESOURCE_STATES initial, const D3D12_CLEAR_VALUE *clear = nullptr) = 0;
@@ -213,8 +259,14 @@ namespace sst::gfx
     // MSAA support for a render-target / depth format
     virtual bool SupportsSamples(DXGI_FORMAT format, uint32_t samples) = 0;
 
-    // View tables
-    virtual bool CreateTables(const TableSizes &sizes) = 0;
+    // Can a texture of this format be created and sampled? (iPhone GPUs under MoltenVK have no BC formats)
+    virtual bool SupportsSampling(DXGI_FORMAT /*format*/) { return true; }
+
+    // Largest width / height / depth of a 3D texture when the renderer must stay under it (Metal: 2048); 0 = no limit to plan for
+    virtual uint32_t MaxVolumeSize() const { return 0; }
+
+    // View tables; a backend may lower sizes.srv / sizes.sampler to the GPU's limits - use the sizes returned
+    virtual bool CreateTables(TableSizes &sizes) = 0;
     virtual void WriteSrv(uint32_t slot, Texture &texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &desc) = 0;
     virtual void WriteSampler(uint32_t slot, const D3D12_SAMPLER_DESC &desc) = 0;
     virtual void WriteRtv(uint32_t slot, Texture &texture, const D3D12_RENDER_TARGET_VIEW_DESC *desc) = 0;
@@ -234,10 +286,37 @@ namespace sst::gfx
     // Command lists: 'slots' frames of recording memory
     virtual std::unique_ptr<CommandList> CreateCommandList(uint32_t slots) = 0;
 
-    // Runs a recorded (ended) list; returns the fence value that completes with it
-    virtual uint64_t Submit(CommandList &list) = 0;
+    // Runs a recorded list, after 'first' if given (one submission: uploads ahead of draws); returns its fence value
+    virtual uint64_t Submit(CommandList &list, CommandList *first = nullptr) = 0;
     virtual uint64_t CompletedFence() = 0;
     virtual void WaitFence(uint64_t value) = 0;
     virtual uint64_t LastSubmitted() const = 0;
+
+    // Frees released objects now (backends keep them until the GPU is past them). Only between frames with the GPU idle
+    virtual void FreeReleased() {}
+
+    // Memory figures for the log ("" when the backend has none)
+    virtual std::string MemoryStats() { return {}; }
+
+    // GPU memory the driver has given this app (Metal's currentAllocatedSize; 0 = unknown)
+    virtual uint64_t GpuMemoryUsed() { return 0; }
+
+    // Where shader / pipeline compile time went since the last call ("" when not measured)
+    virtual std::string CompileStats() { return {}; }
+
+    // Called on each background pipeline-compile thread as it starts (Metal: compiles share sst_metal_compile_jobs slots)
+    virtual void CompileWorkerThread() {}
+
+    // Where the driver's submit time went since the last call; empty if unknown
+    virtual std::string SubmitStats() { return {}; }
+
+    // GPU time by encoder / render pass since the last call; empty where not measured
+    virtual std::string EncoderStats() { return {}; }
+
+    // Starts `run` (ComputeRun); false when it can't now (no compute, kernel compiling or failed, app in the background) - `done` is then never called
+    virtual bool RunCompute(std::shared_ptr<ComputeRun> /*run*/) { return false; }
+
+    // A compute kernel for Dispatch from `source` in kernel_language() (kept alive by the caller); null while compiling (on its own thread), on failure, or without compute
+    virtual void *ComputeKernel(const std::string * /*source*/, std::string_view /*entry*/) { return nullptr; }
   };
 }

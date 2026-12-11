@@ -1,4 +1,4 @@
-// Rows and arrows the port adds to the game's scenes: the main menu's QUIT category, the Settings list's up / down arrows, and a texture entry cut from part of another (the pause menu's scroll thumb)
+// Scene patches: menu rows, list arrows, layout transforms and scroll thumb texture
 
 #include "menu/scene_format.h"
 #include "menu/scene_patches.h"
@@ -7,21 +7,22 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <set>
 
-#include <fmt/format.h>
+#include <format>
 
 namespace sst::menu::scenes
 {
   using namespace scene;
 
-  // Main menu (SSTMainMenu.DAT, scene 83D07B85): a seventh category row, QUIT, below OPTIONS (see scene_patches.h)
+  // Add QUIT below OPTIONS (SSTMainMenu.DAT, scene 83D07B85; see scene_patches.h)
   bool AddMainMenuRow(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const MainMenuRow &row, Bytes &out_dat, Bytes &out_rel, std::string &error)
   {
-    // The Xbox LIVE row (a category without sub-items): parent group (position) -> row group (accordion keys) + highlight group
+    // Xbox LIVE template: parent group -> animated row and highlight groups
     constexpr uint32_t kLiveParent = 0x244E79C8, kLiveRow = 0xDE3CBB75, kLiveHighlight = 0x028A51FF;
-    constexpr uint32_t kOptionsParent = 0xADD85F3F; // OPTIONS, the last row
-    constexpr uint32_t kCursorBar = 0x67B9D635;     // one key per category (labels: the script's table)
-    constexpr uint32_t kDescription = 0xC2B6DFEA;   // description panel below the rows
+    constexpr uint32_t kOptionsParent = 0xADD85F3F; // Last category: OPTIONS
+    constexpr uint32_t kCursorBar = 0x67B9D635;     // One key per category (script table labels)
+    constexpr uint32_t kDescription = 0xC2B6DFEA;   // Description panel
     constexpr uint32_t kOptionsBarLabel = 0xD90AE79C;
     constexpr uint32_t kScene = 0x83D07B85;
     Scene s;
@@ -30,8 +31,10 @@ namespace sst::menu::scenes
       return false;
 
     for (uint32_t h : {kLiveParent, kLiveRow, kLiveHighlight, kOptionsParent, kCursorBar, kDescription})
+    {
       if (!s.objects.count(h) || !s.tracks.count(h))
-        return error = fmt::format("object {:08X} missing", h), false;
+        return error = std::format("object {:08X} missing", h), false;
+    }
 
     if (s.objects.count(row.parent))
       return error = "already added", false;
@@ -39,13 +42,13 @@ namespace sst::menu::scenes
     auto key_y = [&](uint32_t h, int k = 0)
     { return RdF(s.tracks[h].Key(k) + 0x10); };
 
-    // Row spacing: OPTIONS' position minus Xbox LIVE's (both parents have one key)
+    // Row spacing: OPTIONS y minus Xbox LIVE y
     const float dy = key_y(kOptionsParent) - key_y(kLiveParent);
 
     if (!(dy > 0.05f && dy < 0.1f))
-      return error = fmt::format("row spacing {:.3f}", dy), false;
+      return error = std::format("row spacing {:.3f}", dy), false;
 
-    // The cursor bar's OPTIONS key; the new key goes one row below it
+    // Find the OPTIONS cursor key; append a key below it
     Track &bar = s.tracks[kCursorBar];
     int bar_options = -1;
 
@@ -58,7 +61,7 @@ namespace sst::menu::scenes
     if (bar_options < 0 || bar.kind != 0)
       return error = "cursor bar keys", false;
 
-    // Clone the Xbox LIVE subtree with the row's hashes
+    // Clone the Xbox LIVE subtree with new hashes
     std::vector<uint32_t> new_hashes = {row.parent, row.row, row.highlight};
 
     for (uint32_t i = 0; i < 8; ++i)
@@ -67,7 +70,7 @@ namespace sst::menu::scenes
     for (uint32_t h : new_hashes)
     {
       if (s.used.count(h))
-        return error = fmt::format("hash {:08X} in use", h), false;
+        return error = std::format("hash {:08X} in use", h), false;
     }
 
     uint32_t next_child = row.first_child;
@@ -124,16 +127,118 @@ namespace sst::menu::scenes
     if (!clone(kLiveParent, row.parent))
       return error = "clone", false;
 
-    // One row below OPTIONS
+    // Category cursor bar and arrow keys (script table 5, SUPERSTARS .. OPTIONS)
+    constexpr uint32_t kCatBar[6] = {0xCA9E6A3Du, 0x20AAC806u, 0x371AE929u, 0xABBB57EDu, 0xCA79BD03u, 0xD90AE79Cu};
+    constexpr uint32_t kArrow = 0xE516A484;
+    constexpr uint32_t kParents[6] = {0xB8D5494Fu, 0x64A6FB1Bu, 0x4158933Fu, 0x512FBE5Bu, kLiveParent, kOptionsParent};
+
+    auto bar_key = [&](uint32_t object, uint32_t label) -> int
     {
+      Track &t = s.tracks[object];
+
+      for (int k = 0; k < t.count; ++k)
+      {
+        if (Rd32(t.Key(k)) == label)
+          return k;
+      }
+
+      return -1;
+    };
+
+    if (row.after_match)
+    {
+      // Insert after MATCH; shift TOURNAMENT through OPTIONS and their cursor keys down one row
+      if (!s.objects.count(kArrow) || !s.tracks.count(kArrow) || s.tracks[kArrow].kind != 0)
+        return error = "arrow keys", false;
+
+      for (uint32_t h : kParents)
+      {
+        if (!s.tracks.count(h))
+          return error = std::format("row {:08X} missing", h), false;
+      }
+
+      int bk[6], ak = bar_key(kArrow, kCatBar[2]);
+
+      for (int c = 0; c < 6; ++c)
+      {
+        bk[c] = bar_key(kCursorBar, kCatBar[c]);
+
+        if (bk[c] < 0)
+          return error = "cursor bar labels", false;
+      }
+
+      if (ak < 0)
+        return error = "arrow labels", false;
+
+      const float row_dy = key_y(kCursorBar, bk[2]) - key_y(kCursorBar, bk[1]);
+      const float bar_y = key_y(kCursorBar, bk[2]), arrow_y = key_y(kArrow, ak);
+
+      // TOURNAMENT and Xbox LIVE row bars
+      constexpr uint32_t kTournBar = 0xABB3CE04, kLiveBar = 0x78E76AFD;
+      float parent_y = key_y(kLiveParent) + (key_y(kCursorBar, bk[2]) - key_y(kCursorBar, bk[4]));
+
+      if (s.tracks.count(kTournBar) && s.tracks.count(kLiveBar))
+        parent_y = key_y(kParents[2]) + key_y(kTournBar) - key_y(kLiveBar);
+
+      if (!(row_dy > 0.05f && row_dy < 0.1f))
+        return error = std::format("bar spacing {:.3f}", row_dy), false;
+
+      {
+        Track &t = s.tracks[row.parent];
+
+        for (int k = 0; k < t.count; ++k)
+          WrF(t.Key(k) + 0x10, parent_y);
+      }
+
+      for (int c = 2; c < 6; ++c)
+      {
+        Track &t = s.tracks[kParents[c]];
+
+        for (int k = 0; k < t.count; ++k)
+          WrF(t.Key(k) + 0x10, RdF(t.Key(k) + 0x10) + row_dy);
+
+        WrF(bar.Key(bk[c]) + 0x10, RdF(bar.Key(bk[c]) + 0x10) + row_dy);
+      }
+
+      Track &arrow = s.tracks[kArrow];
+      uint32_t arrow_last = 0;
+
+      for (int k = 0; k < arrow.count; ++k)
+      {
+        arrow_last = std::max(arrow_last, Rd32(arrow.Key(k) + 4));
+
+        if (k >= ak)
+          WrF(arrow.Key(k) + 0x10, RdF(arrow.Key(k) + 0x10) + row_dy);
+      }
+
+      // Copy cursor bar and arrow keys at the original TOURNAMENT position
+      for (auto [t, from, y] : {std::tuple{&bar, bk[2], bar_y}, std::tuple{&arrow, ak, arrow_y}})
+      {
+        Bytes key(t->Key(from), t->Key(from) + t->KeySize());
+        uint32_t last_frame = 0;
+
+        for (int k = 0; k < t->count; ++k)
+          last_frame = std::max(last_frame, Rd32(t->Key(k) + 4));
+
+        Wr32(key.data(), row.bar_label);
+        Wr32(key.data() + 4, last_frame + 1);
+        WrF(key.data() + 0x10, y);
+        t->keys.insert(t->keys.end(), key.begin(), key.end());
+        ++t->count;
+      }
+    }
+    else
+    {
+      // One row below OPTIONS
       Track &t = s.tracks[row.parent];
 
       for (int k = 0; k < t.count; ++k)
         WrF(t.Key(k) + 0x10, key_y(kOptionsParent) + dy);
     }
 
-    // How far OPTIONS' sub-items push what is below: the description panel's OPTIONS keys (closed 1F47BC9D -> open 6893313A)
+    // OPTIONS push distance from description keys: closed 1F47BC9D, open 6893313A
     float options_shift = row.options_shift;
+
     {
       Track &t = s.tracks[kDescription];
       float closed = -1, open = -1;
@@ -150,7 +255,7 @@ namespace sst::menu::scenes
       if (closed >= 0 && open > closed + 0.05f && open < closed + 0.4f)
         options_shift = open - closed;
 
-      // The game pushes the panel further for OPTIONS (3 sub-items) than the rows below a category need: with a row below OPTIONS that leaves a gap and puts the panel under the button bar. A two-item category pushes by ebd48b4c's distance; one more sub-item (0.041 apart) makes the natural distance, used for the new row and the panel alike
+      // Avoid a gap: use the two-item push (EBD48B4C) plus 0.041 for both row and panel
       float two = -1;
 
       for (int k = 0; k < t.count; ++k)
@@ -171,7 +276,7 @@ namespace sst::menu::scenes
       }
     }
 
-    // Pushed down by OPTIONS' sub-items: keys from_label (y 0) and to_label (y shift) at frames past the row's own animations
+    // Append OPTIONS push keys: from y 0 to y shift, after existing animations
     {
       Track &t = s.tracks[row.row];
 
@@ -196,7 +301,8 @@ namespace sst::menu::scenes
       }
     }
 
-    // Cursor bar: a key for the new row
+    // Append cursor key below OPTIONS (after-MATCH key already added)
+    if (!row.after_match)
     {
       Bytes key(bar.Key(bar_options), bar.Key(bar_options) + bar.KeySize());
       uint32_t last_frame = 0;
@@ -212,7 +318,7 @@ namespace sst::menu::scenes
       ++bar.count;
     }
 
-    // The description panel moves down one row (all its keys)
+    // Move all description keys down one row
     {
       Track &t = s.tracks[kDescription];
 
@@ -220,7 +326,7 @@ namespace sst::menu::scenes
         WrF(t.Key(k) + 0x10, RdF(t.Key(k) + 0x10) + dy);
     }
 
-    // The new row is a top-level object of the main menu scene
+    // Register the new row as a top-level scene object
     bool listed = false;
 
     for (SceneEntry &se : s.scenes)
@@ -247,23 +353,19 @@ namespace sst::menu::scenes
       return false;
 
     if (!s.ptex.count(from))
-      return error = fmt::format("texture {:08X} missing", from), false;
+      return error = std::format("texture {:08X} missing", from), false;
 
     if (s.ptex.count(to) || s.used.count(to))
       return error = "already added", false;
 
     const Ptex &t = s.ptex.at(from);
-    const float tu0 = t.uv[0], tu1 = t.uv[2], tv0 = t.uv[1], tv1 = t.uv[5]; // top left, top right, bottom right
+    const float tu0 = t.uv[0], tu1 = t.uv[2], tv0 = t.uv[1], tv1 = t.uv[5]; // UV corners: TL, TR, BR
 
     auto u = [&](float f)
-    {
-      return tu0 + (tu1 - tu0) * f;
-    };
+    { return tu0 + (tu1 - tu0) * f; };
 
     auto v = [&](float f)
-    {
-      return tv0 + (tv1 - tv0) * f;
-    };
+    { return tv0 + (tv1 - tv0) * f; };
 
     Ptex n = t;
     n.uv[0] = n.uv[6] = u(u0);
@@ -275,9 +377,477 @@ namespace sst::menu::scenes
     return Finish(s, rel, rel_size, out_dat, out_rel, error);
   }
 
+  bool SpacePage(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, uint32_t page, float factor, float pivot, Bytes &out_dat, Bytes &out_rel, std::string &error)
+  {
+    Scene s;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    const SceneEntry *entry = nullptr;
+
+    for (const SceneEntry &se : s.scenes)
+    {
+      if (se.hash == page)
+        entry = &se;
+    }
+
+    if (!entry)
+      return error = std::format("page {:08X} missing", page), false;
+
+    std::set<uint32_t> done;
+
+    std::function<void(uint32_t, int)> walk = [&](uint32_t h, int depth)
+    {
+      if (depth > 16 || !done.insert(h).second)
+        return;
+
+      if (auto t = s.tracks.find(h); t != s.tracks.end() && t->second.kind != 1)
+      {
+        for (int k = 0; k < t->second.count; ++k)
+        {
+          const float y = RdF(t->second.Key(k) + 0x10) * factor;
+          WrF(t->second.Key(k) + 0x10, depth == 0 ? y + pivot * (1.0f - factor) : y);
+        }
+      }
+
+      if (auto o = s.objects.find(h); o != s.objects.end())
+        for (uint32_t c : o->second.children)
+          walk(c, depth + 1);
+    };
+
+    for (uint32_t h : entry->list)
+      walk(h, 0);
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool ShiftObjects(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &objects, float dx, Bytes &out_dat, Bytes &out_rel, std::string &error, int &moved)
+  {
+    Scene s;
+    moved = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t h : objects)
+    {
+      auto t = s.tracks.find(h);
+
+      if (t == s.tracks.end() || t->second.kind == 1)
+        continue;
+
+      for (int k = 0; k < t->second.count; ++k)
+        WrF(t->second.Key(k) + 0xC, RdF(t->second.Key(k) + 0xC) + dx);
+
+      ++moved;
+    }
+
+    if (!moved)
+      return error = "none of the objects", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool ScaleTexts(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, uint32_t page, const std::vector<uint32_t> &fonts, float scale, float dx, Bytes &out_dat, Bytes &out_rel, std::string &error, int &scaled)
+  {
+    Scene s;
+    scaled = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    const SceneEntry *entry = nullptr;
+
+    for (const SceneEntry &se : s.scenes)
+    {
+      if (se.hash == page)
+        entry = &se;
+    }
+
+    if (!entry)
+      return error = std::format("page {:08X} missing", page), false;
+
+    std::function<void(uint32_t, int)> walk = [&](uint32_t h, int depth)
+    {
+      auto o = s.objects.find(h);
+
+      if (o == s.objects.end() || depth > 16)
+        return;
+
+      if (o->second.type == Tag("TEXT") && o->second.blob.size() >= 4 && std::find(fonts.begin(), fonts.end(), Rd32(o->second.blob.data())) != fonts.end())
+      {
+        if (auto t = s.tracks.find(h); t != s.tracks.end() && t->second.kind == 0)
+        {
+          for (int k = 0; k < t->second.count; ++k)
+          {
+            WrF(t->second.Key(k) + 0xC, RdF(t->second.Key(k) + 0xC) + dx);
+            WrF(t->second.Key(k) + 0x14, RdF(t->second.Key(k) + 0x14) * scale);
+            WrF(t->second.Key(k) + 0x18, RdF(t->second.Key(k) + 0x18) * scale);
+          }
+
+          ++scaled;
+        }
+      }
+
+      for (uint32_t c : o->second.children)
+        walk(c, depth + 1);
+    };
+
+    for (uint32_t h : entry->list)
+      walk(h, 0);
+
+    if (!scaled)
+      return error = "no texts", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool ShiftObjectsY(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &objects, float dy, Bytes &out_dat, Bytes &out_rel, std::string &error, int &moved)
+  {
+    Scene s;
+    moved = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t h : objects)
+    {
+      auto t = s.tracks.find(h);
+
+      if (t == s.tracks.end() || t->second.kind == 1)
+        continue;
+
+      for (int k = 0; k < t->second.count; ++k)
+        WrF(t->second.Key(k) + 0x10, RdF(t->second.Key(k) + 0x10) + dy);
+
+      ++moved;
+    }
+
+    if (!moved)
+      return error = "none of the objects", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool ScaleObjects(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &objects, float scale, float pivot_x, float pivot_y, bool about_pivot, Bytes &out_dat, Bytes &out_rel, std::string &error, int &scaled)
+  {
+    Scene s;
+    scaled = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t h : objects)
+    {
+      auto t = s.tracks.find(h);
+
+      if (t == s.tracks.end() || t->second.kind == 1)
+        continue;
+
+      for (int k = 0; k < t->second.count; ++k)
+      {
+        uint8_t *key = t->second.Key(k);
+        const float x = RdF(key + 0xC), y = RdF(key + 0x10), sx = RdF(key + 0x14), sy = RdF(key + 0x18);
+
+        if (about_pivot)
+        {
+          // Keep the child-space pivot fixed on screen
+          WrF(key + 0xC, x + sx * pivot_x * (1.0f - scale));
+          WrF(key + 0x10, y + sy * pivot_y * (1.0f - scale));
+        }
+        else
+        {
+          // Scale about a pivot in parent space
+          WrF(key + 0xC, pivot_x + (x - pivot_x) * scale);
+          WrF(key + 0x10, pivot_y + (y - pivot_y) * scale);
+        }
+
+        WrF(key + 0x14, sx * scale);
+        WrF(key + 0x18, sy * scale);
+      }
+
+      ++scaled;
+    }
+
+    if (!scaled)
+      return error = "none of the objects", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool StretchChildrenY(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &groups, float factor, Bytes &out_dat, Bytes &out_rel, std::string &error, int &stretched)
+  {
+    Scene s;
+    stretched = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t g : groups)
+    {
+      auto o = s.objects.find(g);
+
+      if (o == s.objects.end())
+        continue;
+
+      for (uint32_t c : o->second.children)
+      {
+        auto t = s.tracks.find(c);
+
+        if (t == s.tracks.end() || t->second.kind == 1)
+          continue;
+
+        for (int k = 0; k < t->second.count; ++k)
+        {
+          WrF(t->second.Key(k) + 0x10, RdF(t->second.Key(k) + 0x10) * factor);
+          WrF(t->second.Key(k) + 0x18, RdF(t->second.Key(k) + 0x18) * factor);
+        }
+
+        ++stretched;
+      }
+    }
+
+    if (!stretched)
+      return error = "no children", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool ScaleHeights(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &objects, float factor, Bytes &out_dat, Bytes &out_rel, std::string &error, int &scaled)
+  {
+    Scene s;
+    scaled = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t h : objects)
+    {
+      auto t = s.tracks.find(h);
+
+      if (t == s.tracks.end() || t->second.kind == 1)
+        continue;
+
+      for (int k = 0; k < t->second.count; ++k)
+        WrF(t->second.Key(k) + 0x18, RdF(t->second.Key(k) + 0x18) * factor);
+
+      ++scaled;
+    }
+
+    if (!scaled)
+      return error = "no objects", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool RemapRectsY(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &objects, const std::function<void(uint32_t object, uint32_t type, float &top, float &height)> &f, Bytes &out_dat, Bytes &out_rel, std::string &error, int &edited)
+  {
+    Scene s;
+    edited = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t h : objects)
+    {
+      auto t = s.tracks.find(h);
+      auto o = s.objects.find(h);
+
+      if (t == s.tracks.end() || o == s.objects.end() || t->second.kind == 1)
+        continue;
+
+      const uint32_t type = o->second.type;
+      const bool sized = type == Tag("TXTR") || type == Tag("GORD");
+      const float pivot = type == Tag("TXTR") && o->second.blob.size() >= 0x34 ? RdF(o->second.blob.data() + 0x30) : 0.0f;
+      const float base_h = t->second.h;
+
+      for (int k = 0; k < t->second.count; ++k)
+      {
+        uint8_t *key = t->second.Key(k);
+        const float y = RdF(key + 0x10), sy = RdF(key + 0x18);
+        float top = sized ? y + pivot * (1.0f - sy) : y, height = sized ? base_h * sy : 0.0f;
+        const float was = height;
+        f(h, type, top, height);
+
+        if (sized && base_h != 0.0f && was != 0.0f)
+        {
+          const float nsy = height / base_h;
+          WrF(key + 0x18, nsy);
+          WrF(key + 0x10, top - pivot * (1.0f - nsy));
+        }
+        else
+          WrF(key + 0x10, top);
+      }
+
+      ++edited;
+    }
+
+    if (!edited)
+      return error = "none of the objects", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool WidenObjectsX(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &objects, float factor, float pivot_x, Bytes &out_dat, Bytes &out_rel, std::string &error, int &widened)
+  {
+    Scene s;
+    widened = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    for (uint32_t h : objects)
+    {
+      auto t = s.tracks.find(h);
+
+      if (t == s.tracks.end() || t->second.kind == 1)
+        continue;
+
+      for (int k = 0; k < t->second.count; ++k)
+      {
+        uint8_t *key = t->second.Key(k);
+        WrF(key + 0xC, pivot_x + (RdF(key + 0xC) - pivot_x) * factor);
+        WrF(key + 0x14, RdF(key + 0x14) * factor);
+      }
+
+      ++widened;
+    }
+
+    if (!widened)
+      return error = "none of the objects", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool StretchRight(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const std::vector<uint32_t> &pages, float lo, float hi, float dx, float scissor_dx, Bytes &out_dat, Bytes &out_rel, std::string &error, int &stretched)
+  {
+    Scene s;
+    stretched = 0;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    std::function<void(uint32_t, int, float)> walk = [&](uint32_t h, int depth, float parent_x)
+    {
+      auto o = s.objects.find(h);
+
+      if (o == s.objects.end() || depth > 16)
+        return;
+
+      auto t = s.tracks.find(h);
+      const bool keyed = t != s.tracks.end() && t->second.kind != 1 && t->second.count > 0;
+      const float x = keyed ? parent_x + t->second.X(0) : parent_x;
+
+      if (keyed && o->second.type == Tag("GORD") && t->second.w > 1e-4f)
+      {
+        // Rectangle right edge at first key: x + sx * w
+        const float sx = t->second.Sx(0), right = x + sx * t->second.w;
+
+        if (sx > 0.0f && right >= lo && right <= hi)
+        {
+          for (int k = 0; k < t->second.count; ++k)
+            WrF(t->second.Key(k) + 0x14, RdF(t->second.Key(k) + 0x14) + dx / t->second.w);
+
+          ++stretched;
+        }
+      }
+      else if (keyed && o->second.type == Tag("SCIS") && scissor_dx != 0.0f)
+      {
+        // Scissor bounds: x .. x + sx
+        for (int k = 0; k < t->second.count; ++k)
+          WrF(t->second.Key(k) + 0x14, RdF(t->second.Key(k) + 0x14) + scissor_dx);
+
+        ++stretched;
+      }
+
+      for (uint32_t c : o->second.children)
+        walk(c, depth + 1, x);
+    };
+
+    for (const SceneEntry &se : s.scenes)
+    {
+      if (std::find(pages.begin(), pages.end(), se.hash) == pages.end())
+        continue;
+
+      for (uint32_t h : se.list)
+        walk(h, 0, 0.0f);
+    }
+
+    if (!stretched)
+      return error = "nothing to stretch", false;
+
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
+  bool ScalePage(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, uint32_t page, uint32_t wrapper, float scale, float pivot_x, float pivot_y, Bytes &out_dat, Bytes &out_rel, std::string &error)
+  {
+    Scene s;
+
+    if (!Parse(dat, dat_size, s, error))
+      return false;
+
+    if (s.used.count(wrapper) || s.objects.count(wrapper))
+      return error = "already scaled", false;
+
+    SceneEntry *entry = nullptr;
+
+    for (SceneEntry &se : s.scenes)
+    {
+      if (se.hash == page)
+        entry = &se;
+    }
+
+    if (!entry || entry->list.empty())
+      return error = std::format("page {:08X} missing", page), false;
+
+    // Copy the first suitable group and transform its first key
+    uint32_t from = 0;
+
+    for (uint32_t h : entry->list)
+    {
+      auto o = s.objects.find(h);
+      auto t = s.tracks.find(h);
+
+      if (o != s.objects.end() && o->second.type == Tag("GROP") && t != s.tracks.end() && t->second.kind == 0 && t->second.count >= 1 && o->second.blob.size() >= 4)
+      {
+        from = h;
+        break;
+      }
+    }
+
+    if (!from)
+      return error = "no group to copy", false;
+
+    Object o = s.objects[from];
+    o.order = s.next_order++;
+    Wr32(o.blob.data(), wrapper);
+    o.children = entry->list;
+
+    Track t = s.tracks[from];
+    t.order = s.next_order++;
+    t.keys.resize(t.KeySize());
+    t.count = 1;
+    Wr32(t.Key(0) + 4, 0);                                  // Frame 0
+    WrF(t.Key(0) + 0xC, pivot_x * (1.0f - scale));          // x
+    WrF(t.Key(0) + 0x10, pivot_y * (1.0f - scale));         // y
+    WrF(t.Key(0) + 0x14, scale);                            // scale x
+    WrF(t.Key(0) + 0x18, scale);                            // scale y
+    std::fill(t.Key(0) + 8, t.Key(0) + 0xC, uint8_t(0xFF)); // Opaque white; ignore the template fade
+
+    for (uint32_t h : entry->list)
+      s.parent[h] = wrapper;
+
+    s.objects[wrapper] = std::move(o);
+    s.tracks[wrapper] = std::move(t);
+    s.used.insert(wrapper);
+    entry->list = {wrapper};
+    return Finish(s, rel, rel_size, out_dat, out_rel, error);
+  }
+
   bool AddListCarets(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const ListCarets &carets, Bytes &out_dat, Bytes &out_rel, std::string &error)
   {
-    // GENERAL page (scene 6A94D0C1): row 0's group and its value arrows (left 01F961FE, right 91A8461D, mirrored), row 3's group and left arrow; a top-level row group of the page to list the carets with
+    // GENERAL scene 6A94D0C1: row 0 / 3 arrow templates and top-level row
     constexpr uint32_t kRow0 = 0xE2906172, kLeft0 = 0x01F961FE, kRight0 = 0x91A8461D;
     constexpr uint32_t kRow3 = 0x171A6630, kLeft3 = 0x7FD5AEAE;
     constexpr uint32_t kPageRow = 0xDA2F6C3D;
@@ -288,7 +858,7 @@ namespace sst::menu::scenes
 
     for (uint32_t h : {kRow0, kLeft0, kRight0, kRow3, kLeft3, kPageRow})
       if (!s.objects.count(h) || !s.tracks.count(h))
-        return error = fmt::format("object {:08X} missing", h), false;
+        return error = std::format("object {:08X} missing", h), false;
 
     if (s.used.count(carets.up) || s.used.count(carets.down))
       return error = "already added", false;
@@ -298,7 +868,7 @@ namespace sst::menu::scenes
     if (left0.kind != 0 || !left0.count || s.tracks[kLeft3].kind != 0 || s.tracks[kRight0].kind != 0)
       return error = "arrow keys", false;
 
-    // The arrows' resting place: their last key; positions are relative to the row groups (one key each)
+    // Last arrow key gives resting position relative to its row group
     auto last = [&](uint32_t h) -> uint8_t *
     {
       Track &t = s.tracks[h];
@@ -306,21 +876,17 @@ namespace sst::menu::scenes
     };
 
     auto group_y = [&](uint32_t h)
-    {
-      return RdF(s.tracks[h].Key(0) + 0x10);
-    };
+    { return RdF(s.tracks[h].Key(0) + 0x10); };
 
     const float sx = RdF(last(kLeft0) + 0x14), sy = RdF(last(kLeft0) + 0x18);
-    const float bw = left0.w * sx, bh = left0.h * sy; // the arrow's box
+    const float bw = left0.w * sx, bh = left0.h * sy; // Scaled arrow bounds
 
-    // A sprite is scaled and turned about its pivot (blob +0x2C / +0x30: offset from the key's position); its centre is: pivot + scale * (half size - pivot)
+    // Sprite pivot at blob +0x2C / +0x30; centre = key + pivot + scale * (half size - pivot)
 
     const float px = RdF(s.objects[kLeft0].blob.data() + 0x2C), py = RdF(s.objects[kLeft0].blob.data() + 0x30);
 
     auto centre = [&](float key, float pivot, float size, float scale)
-    {
-      return key + pivot + scale * (size / 2 - pivot);
-    };
+    { return key + pivot + scale * (size / 2 - pivot); };
 
     const float sx_right = RdF(last(kRight0) + 0x14);
     const float x_left = centre(RdF(last(kLeft0) + 0xC), px, left0.w, sx), x_right = centre(RdF(last(kRight0) + 0xC), px, left0.w, sx_right);
@@ -328,9 +894,9 @@ namespace sst::menu::scenes
     const float spacing = (y3 - y0) / 3;
 
     if (!(bw > 0.005f && bw < 0.05f && bh > 0.005f && bh < 0.08f && spacing > 0.04f && spacing < 0.15f && x_right > x_left))
-      return error = fmt::format("layout (box {:.3f} x {:.3f}, spacing {:.3f})", bw, bh, spacing), false;
+      return error = std::format("layout (box {:.3f} x {:.3f}, spacing {:.3f})", bw, bh, spacing), false;
 
-    // Centred between the value arrows, half a row spacing above row 0 / below row 3 (left arrow + 90 degrees = up)
+    // Centre between value arrows, just above row 0 / below row 3; rotate left arrow 90 degrees for up
     const float cx = (x_left + x_right) / 2;
 
     const struct
@@ -371,15 +937,15 @@ namespace sst::menu::scenes
     return Finish(s, rel, rel_size, out_dat, out_rel, error);
   }
 
-  // Settings > GENERAL: a fifth row (see scene_patches.h)
+  // Settings > GENERAL: fifth row (scene_patches.h)
   bool AddGeneralRow(const uint8_t *dat, size_t dat_size, const uint8_t *rel, size_t rel_size, const GeneralRow &row, Bytes &out_dat, Bytes &out_rel, std::string &error)
   {
-    // The cursor group: the four row bars (bar, arrows, scissor, label) and the highlight (bar picture, pointer); its keys pick the highlighted row
+    // Cursor group: four row bars and highlight (bar and pointer)
     constexpr uint32_t kCursor = 0xAF90E2C8, kMarker = 0xEEFC6790, kPointer = 0x935E2B2E;
     constexpr uint32_t kBars[4] = {0xE2906172, 0x0995353F, 0xDBC25D8D, 0x171A6630};
-    constexpr uint32_t kLabel3 = 0x0DD05B3A;                        // SPEED's label (in its bar)
-    constexpr uint32_t kValues3 = 0x74D374C2, kValue3 = 0x9BCCFC3F; // SPEED's value row and the text it shows at value 0
-    // Cursor timeline frames: row 2 highlighted at 61, row 3 at 70; the pointer fades out at 74 on its way back to row 0
+    constexpr uint32_t kLabel3 = 0x0DD05B3A;                        // SPEED label
+    constexpr uint32_t kValues3 = 0x74D374C2, kValue3 = 0x9BCCFC3F; // SPEED value row and value 0 text
+    // Cursor frames: row 2 at 61, row 3 at 70, pointer faded at 74
     constexpr uint32_t kRow2Frame = 61, kRow3Frame = 70, kFadedFrame = 74, kIntroEnd = 43;
     constexpr uint32_t kFrom = 400, kFadeOut = 404, kFadeIn = 405, kTo = 409;
     Scene s;
@@ -390,16 +956,16 @@ namespace sst::menu::scenes
     for (uint32_t h : {kCursor, kMarker, kPointer, kBars[0], kBars[1], kBars[2], kBars[3], kLabel3, kValues3, kValue3})
     {
       if (!s.objects.count(h) || !s.tracks.count(h))
-        return error = fmt::format("object {:08X} missing", h), false;
+        return error = std::format("object {:08X} missing", h), false;
     }
 
     for (uint32_t h : {row.bar, row.values, row.label, row.value})
     {
       if (s.used.count(h))
-        return error = fmt::format("hash {:08X} in use (already added?)", h), false;
+        return error = std::format("hash {:08X} in use (already added?)", h), false;
     }
 
-    // A track's state at `frame` (the keys around it interpolated): a key to copy
+    // Interpolate a track key at the requested frame
     auto eval = [&](const Track &t, uint32_t frame) -> Bytes
     {
       const size_t n = t.KeySize();
@@ -472,23 +1038,23 @@ namespace sst::menu::scenes
       }
     };
 
-    // Row spacing: where the highlight is for row 3 minus row 2
+    // Row spacing from highlights 3 and 2
     const float dy = RdF(eval(s.tracks[kMarker], kRow3Frame).data() + 0x10) - RdF(eval(s.tracks[kMarker], kRow2Frame).data() + 0x10);
 
     if (!(dy > 0.05f && dy < 0.15f))
-      return error = fmt::format("row spacing {:.3f}", dy), false;
+      return error = std::format("row spacing {:.3f}", dy), false;
 
-    // The cursor group's subtree: kind-0 keys, all before the new frames
+    // Cursor subtree: kind-0 keys before the new frames
     std::vector<uint32_t> cursor_tree;
     subtree(kCursor, cursor_tree);
 
     for (uint32_t h : cursor_tree)
     {
       if (s.tracks.count(h) && (s.tracks[h].kind != 0 || max_frame(s.tracks[h]) >= kFrom))
-        return error = fmt::format("cursor keys ({:08X})", h), false;
+        return error = std::format("cursor keys ({:08X})", h), false;
     }
 
-    // Copies of SPEED's bar and value row (hashes: the row's for the four the page script uses, new ones for the rest)
+    // Clone SPEED bar and values; use supplied hashes for script objects, new hashes for others
     std::map<uint32_t, uint32_t> copies; // original -> copy
 
     std::function<uint32_t(uint32_t)> clone = [&](uint32_t from) -> uint32_t
@@ -534,7 +1100,7 @@ namespace sst::menu::scenes
     clone(kBars[3]);
     clone(kValues3);
 
-    // The copies' scissor references (the value texts are clipped by the bar's scissor) point at the copies
+    // Remap scissor references to cloned objects
     for (auto [from, to] : copies)
     {
       Object &o = s.objects[to];
@@ -546,7 +1112,7 @@ namespace sst::menu::scenes
       }
     }
 
-    // The copies' keys, one row lower. The bar's parts: SPEED's slide-in keys, then normal (as SPEED with row 2 highlighted) up to the new stretch, highlighted (as SPEED at frame 70) at its end. The value row keeps its own timeline (values, highlight)
+    // Shift copies down one row; retain SPEED intro, add highlight transition, preserve value timeline
     for (auto [from, to] : copies)
     {
       if (!s.tracks.count(to) || from == kBars[3] || from == kValues3)
@@ -583,7 +1149,7 @@ namespace sst::menu::scenes
       t = std::move(nt);
     }
 
-    // The existing rows on the new stretch: rows 0-2 stay normal, SPEED goes from highlighted to normal; the highlight bar and pointer fade out on SPEED and in one row lower (as they do between rows)
+    // Keep rows 0-2 normal, unhighlight SPEED and fade the cursor to the new row
     for (int r = 0; r < 4; ++r)
     {
       std::vector<uint32_t> tree;
@@ -618,7 +1184,7 @@ namespace sst::menu::scenes
       append(t, make(key, row.cursor_to, kTo, 0));
     }
 
-    // In the scene: the bar after SPEED's (in the cursor group, under the highlight), the value row in the page's list
+    // Insert bar and value row after SPEED, keeping the bar under the highlight
     InsertAfter(s, kBars[3], row.bar);
     InsertAfter(s, kValues3, row.values);
 

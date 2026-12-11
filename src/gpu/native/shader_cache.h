@@ -1,4 +1,4 @@
-// sst_rematch - native renderer: shader cache
+// native renderer: shader cache
 
 #pragma once
 
@@ -31,7 +31,7 @@ namespace sst::native
     kPixel
   };
 
-  // Shader bytecode (DXIL or SPIR-V, see ShaderCache::format): owned (compiled or read from disk) or a view into the exe's embedded shader pack / another variant
+  // Shader bytecode (DXIL or SPIR-V, ShaderCache::format): owned (compiled or read from disk) or a view into the embedded pack / another variant
   class DxilBlob
   {
   public:
@@ -107,7 +107,7 @@ namespace sst::native
   class ShaderCache
   {
   public:
-    // SPIR-V: one module per shader, shared by its variants (spec constant 0 picks the variant at pipeline creation); no embedded pack (it holds DXIL), compiled modules are kept in <cache_dir>/spirv
+    // SPIR-V: one module per shader shared by its variants (spec constant 0 picks one at pipeline creation); no embedded pack (it holds DXIL), compiled modules kept in <cache_dir>/spirv
     bool Initialize(gfx::ShaderFormat format, const std::filesystem::path &cache_dir);
     void Shutdown();
 
@@ -121,13 +121,14 @@ namespace sst::native
     void BindObject(uint32_t guest_object, ShaderEntry *entry);
     ShaderEntry *FindObject(uint32_t guest_object) const;
 
-    // Variant for `spec` (masked to the bits the shader uses). Comes from the embedded shader pack when the build baked it; otherwise
-    // queues it if missing. Returns nullptr while not ready (or failed). `urgent` (a draw is waiting for it): queued work for this
-    // variant moves to the front of the compile queue.
+    // Variant for 'spec' (masked to the bits the shader uses): from the embedded pack when baked, else queued. nullptr while not ready or failed. `urgent` moves it to the front of the compile queue
     const ShaderVariant *GetVariant(ShaderEntry *entry, uint32_t spec, bool urgent = false);
 
     // Logs a one-line summary of the work done so far
     void LogStats(const char *when) const;
+
+    // <exe>/cache (the containers / spirv folders' parent)
+    std::filesystem::path cache_root() const { return containers_dir_.parent_path(); }
     bool Idle() const { return pending_.load() == 0; }
 
   private:
@@ -167,8 +168,7 @@ namespace sst::native
     pack::View pack_;                   // the exe's embedded shader pack (empty if the build didn't bake one)
     std::vector<uint8_t> pack_storage_; // the pack unpacked (pack_ and the variants point into it)
 
-    // Debug (--sst_shader_override=<folder>): <HASH>.hlsl files there replace the translator's HLSL for that shader (first line may be
-    // "// dxc: <extra args>"); all.args adds DXC arguments to every shader. Overridden shaders bypass the pack and the disk cache.
+    // Debug (--sst_shader_override=<folder>): <HASH>.hlsl replaces that shader's HLSL (first line may be "// dxc: <args>"); all.args adds DXC arguments to all. Overrides bypass the pack and disk cache
     struct Override
     {
       std::string source;             // replacement HLSL (empty = translate as usual)

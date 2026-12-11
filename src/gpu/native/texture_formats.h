@@ -1,9 +1,10 @@
-// Native renderer: guest texture formats on the host, the DXGI format, swizzle and conversion for each Xenos texture format, the GPU's endian swaps, and sampler address modes (texture_cache.cpp)
+// Guest texture formats on the host: DXGI format, swizzle and conversion per Xenos format, the GPU's endian swaps, and sampler address modes (texture_cache.cpp)
 
 #pragma once
 
-#include <rex/graphics/pipeline/texture/info.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/texture.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
 
 #include "gpu/native/gfx/d3d_vocab.h"
 
@@ -12,8 +13,8 @@
 
 namespace sst::native::texture_format
 {
-  namespace xenos = rex::graphics::xenos;
-  using rex::graphics::FormatInfo;
+  namespace xenos = rex::xenos;
+  using rex::xenos::FormatInfo;
 
   enum class Load : uint8_t
   {
@@ -33,7 +34,7 @@ namespace sst::native::texture_format
 
   constexpr uint16_t kRGBA = Swz(0, 1, 2, 3), kRGGG = Swz(0, 1, 1, 1), kRRRR = Swz(0, 0, 0, 0), kRGBB = Swz(0, 1, 2, 2);
 
-  // Host representation of a guest format. `swizzle` maps the guest's data components (x y z w) to host components (as in Xenia's host format table)
+  // Host representation of a guest format. `swizzle` maps the guest's data components (x y z w) to host components (as Xenia's host format table)
   struct HostFormat
   {
     DXGI_FORMAT unorm = DXGI_FORMAT_UNKNOWN;
@@ -42,6 +43,7 @@ namespace sst::native::texture_format
     uint8_t host_bpb = 0; // bytes per host block (texel for uncompressed)
     bool block = false;   // host format is 4x4 block-compressed
     uint16_t swizzle = kRGBA;
+    uint8_t decode = 0; // 1 + bc_decode::Kind: the GPU can't sample this BC format, so blocks are decoded on the CPU into `unorm` (TextureCache::Host)
   };
 
   inline HostFormat GetHostFormat(uint32_t format)

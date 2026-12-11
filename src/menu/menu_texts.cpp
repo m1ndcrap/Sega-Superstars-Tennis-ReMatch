@@ -1,14 +1,18 @@
-// Texts the port adds or renames. The game looks texts up by id (SumoTool's text tables, sub_82594AD0); the hook answers for the port's own ids (strings kept in a guest pool) and swaps a few of the game's while one of the port's dialogs borrows a message box.
+// Texts the port adds or renames: the text lookup hook (sub_82594AD0) answers the port's own ids from a guest pool and swaps a few of the game's while a port dialog borrows a message box.
 
 #include "input/controls.h"
+#include "input/touch_controls.h"
+#include "menu/video_settings.h"
 #include "menu/main_menu_quit.h"
 #include "menu/achievements.h"
 #include "menu/menu_internal.h"
 #include "menu/pause_patch.h"
 #include "menu/port_text.h"
+#include "menu/restart.h"
+#include "menu/settings_row.h"
 
-#include <rex/logging.h>
-#include <rex/ppc/func.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,9 +26,13 @@ namespace sst::menu
     constexpr uint32_t kTextIdBase = 0x53540000;       // the port's ids: kTextIdBase + n (made on demand) and a few fixed ones
     constexpr uint32_t kTextQuitQuestion = 0x5354FF12; // QUIT dialog body
 
-    // The game's texts the port renames: "CONTROLLER" (the Settings page title, the Settings list item - same id as the page's layer hash -, the pause menu row) and "Xbox LIVE" (the main menu item and the header above the menu)
+    // The game's texts the port renames: "CONTROLLER" (Settings title and item - same id as the page's layer hash -, pause row) and "Xbox LIVE" (the main menu item and its header)
     constexpr uint32_t kTextController[] = {0x2E29AD95, 0xABB4502D, 0x193DCBAD};
     constexpr uint32_t kTextXboxLive[] = {0xA1B21EAB, 0x2815E3A5};
+
+    // (phones, touch) The title screen's autosave notice (MCMsgs: "This game uses auto save ...") and the save messages' OK (a tap anywhere answers them: touch_menus MsgBoxTap)
+    constexpr uint32_t kTextAutosaveNotice = 0x74A6362F;
+    constexpr uint32_t kTextSaveOk[] = {0x0764577A, 0x0A9F2DCC, 0x2965471E, 0x29837216, 0x3E098855, 0x55055849, 0x63C25493, 0x6B443EDE, 0x72BC8940, 0x796D7FC8, 0x9505DD81, 0x956606D9, 0x95F4223B, 0x9A785D80, 0x9F63A8CE, 0xA2DA9BF6, 0xB5DB3E22, 0xBD63ECA4, 0xBF08E682, 0xC8DCF2E6, 0xF18D64E3, 0xF49CF1A6};
 
     // The restart dialog: the game's one-button (OK) message "NO CHANNELS FOUND" with other texts
     constexpr uint32_t kRestartBody = 0x84D43E5B;  // "Unable to find any Superstars Channels"
@@ -128,7 +136,9 @@ namespace sst::menu
 
       // (the message box's texts: MsgBox's fonts). The restart dialog borrows the YES / NO message the QUIT dialog uses
       if (g_restart_dialog && (id == quit::kMessageBody || id == kRestartBody))
-        return Localized(base, "The game needs to restart to apply the new settings. Restart now?", "msgbox");
+        return Localized(base,
+                         RestartCloses() ? "The game needs to restart to apply the new settings. The app will now close and you will need to reopen. Close now?" : "The game needs to restart to apply the new settings. Restart now?",
+                         "msgbox"); // iOS closes, the player reopens it
 
       if (g_restart_dialog && (id == quit::kMessageTitle || id == kRestartTitle))
         return Localized(base, "RESTART REQUIRED", "msgbox");
@@ -137,18 +147,37 @@ namespace sst::menu
       if (g_quit_dialog && (id == quit::kMessageBody || id == quit::kMessageTitle))
         return Localized(base, id == quit::kMessageBody ? "Are you sure you want to quit to the desktop?" : "QUIT", "msgbox");
 
-      // The main menu's QUIT row and its description
+      // The title screen's PRESS START (its three forms): blank with touch controls - the overlay draws TOUCH SCREEN there (the title font has no C or H)
+      if ((id == 0xB1871B44u || id == 0xE9F4569Du || id == 0xF90819DBu) && sst::input::touch::Active() && video::kPhone)
+        return Find(base, pause::kTextBlank);
+
+      // Phones with touch: the autosave notice without storage devices, and its OK as what to do
+      if (id == kTextAutosaveNotice && sst::input::touch::Active() && video::kPhone)
+        return Localized(base, "This game saves your progress automatically. Do not close the app or turn off your device while the game is saving.", "msgbox");
+
+      if (in(kTextSaveOk) && sst::input::touch::Active() && video::kPhone)
+        return Localized(base, "TOUCH SCREEN TO CONTINUE", "msgbox");
+
+      // The main menu's QUIT row and its description (phones: QUICK PLAY)
       if (id == quit::kTextLabel)
-        return Localized(base, "QUIT", "sstmainmenu");
+        return Localized(base, QuickPlayRow() ? "QUICK PLAY" : "QUIT", "sstmainmenu");
 
       if (id == quit::kTextDescription)
-        return Localized(base, "Close the game and return to the desktop.", "sstmainmenu");
+        return Localized(base, QuickPlayRow() ? "Jump straight into a match." : "Close the game and return to the desktop.", "sstmainmenu");
+
+      // Desktop: the Settings list's EXTRAS row (above SAVE / LOAD)
+      if (id == settings_row::kTextLabel)
+        return Localized(base, "EXTRAS", "sstmainmenu");
+
+      // Phones: the Settings list's SAVE / LOAD row is EXTRAS (sst_extras_menu)
+      if (id == 0xE7A4701Cu && video::kPhone && sst::cvars::extras_menu.Get() && sst::cvars::graphics_menu.Get())
+        return Localized(base, "EXTRAS", "sstmainmenu");
 
       // (the pause menu's CONTROLLER row: its fonts have few letters)
-      if (in(kTextController) && REXCVAR_GET(sst_controls_name))
+      if (in(kTextController) && sst::cvars::controls_name.Get())
         return Localized(base, "CONTROLS", id == kTextController[2] ? "pausemenu" : "sstmainmenu");
 
-      if (in(kTextXboxLive) && REXCVAR_GET(sst_online_play_name))
+      if (in(kTextXboxLive) && sst::cvars::online_play_name.Get())
         return Localized(base, "ONLINE PLAY", "sstmainmenu");
 
       if ((id & 0xFFFF0000u) == kTextIdBase)

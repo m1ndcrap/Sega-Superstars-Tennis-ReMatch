@@ -1,4 +1,4 @@
-// sst_rematch - native renderer: Xbox 360 vertex declarations -> D3D12
+// native renderer: Xbox 360 vertex declarations -> D3D12
 
 #pragma once
 
@@ -39,7 +39,7 @@ namespace sst::native
   const char *UsageSemantic(uint8_t usage); // "POSITION", "TEXCOORD", ...
   std::string DescribeType(uint32_t type);
 
-  // Byte-swaps `bytes` (a multiple of 4) from big-endian guest memory with the vertex buffer's endian mode (fetch constant dword 1, bits 0-1), as the Xenos vertex fetch does before extracting components
+  // Byte-swaps `bytes` (a multiple of 4) from big-endian guest memory with the vertex buffer's endian mode (fetch constant dword 1, bits 0-1), as the Xenos vertex fetch does
   void SwapVertexData(uint32_t endian, const uint8_t *src, uint8_t *dst, size_t bytes);
 
   // CPU vertex fetch
@@ -63,7 +63,7 @@ namespace sst::native
     } out = Out::kFloat;
   };
 
-  // Decodes one element of one vertex. `vertex` points at the vertex in guest memory (big-endian), `endian` is the fetch constant's mode.
+  // Decodes one element of one vertex. `vertex` points at the vertex in guest memory (big-endian), `endian` is the fetch constant's mode
   void DecodeElement(const FetchElement &e, uint32_t endian, const uint8_t *vertex, uint32_t out[4]);
 
   // The straightforward implementation the fast DecodeElement must match (tests)

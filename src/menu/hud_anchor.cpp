@@ -9,7 +9,7 @@
 #include <functional>
 #include <map>
 
-#include <fmt/format.h>
+#include <format>
 
 namespace sst::menu::hud
 {
@@ -32,7 +32,7 @@ namespace sst::menu::hud
     {
       uint32_t type;
       std::vector<uint32_t> children;
-      float pivot_x = 0.0f; // TXTR: point the picture scales about (relative to its x)
+      float pivot_x = 0.0f; // TXTR: horizontal scaling pivot relative to x
     };
   }
 
@@ -62,6 +62,13 @@ namespace sst::menu::hud
   namespace
   {
     int Run(uint8_t *d, size_t n, float shift, std::vector<std::string> *log, bool sides, bool edge_only, bool spread);
+
+    thread_local const std::vector<uint32_t> *t_kept = nullptr;
+
+    bool Kept(uint32_t h)
+    {
+      return t_kept && std::find(t_kept->begin(), t_kept->end(), h) != t_kept->end();
+    }
   }
 
   int Anchor(uint8_t *d, size_t n, float shift, std::vector<std::string> *log, bool sides, bool edge_only)
@@ -159,7 +166,7 @@ namespace sst::menu::hud
         }
       }
 
-      // Horizontal extent of an object (fractions of the layout width): TXTR quads span [x, x + w], texts count as their anchor point, groups add their own offset to their children's
+      // Horizontal bounds in layout units: TXTR spans [x, x + w], TEXT uses its anchor, GROP adds child offsets.
       std::function<void(uint32_t, float, int, float &, float &)> extent = [&](uint32_t h, float parent_x, int depth, float &lo, float &hi)
       {
         auto o = objects.find(h);
@@ -176,7 +183,8 @@ namespace sst::menu::hud
           lo = std::min(lo, x), hi = std::max(hi, x + w);
         }
         else if (o->second.type == Tag("GORD"))
-        { // solid rectangle: w x key scale
+        {
+          // Solid rectangle: width times key scale
           const float w = t != tracks.end() && t->second.count ? std::fabs(t->second.w * RdF(t->second.keys + 0x14)) : 0.0f;
           lo = std::min(lo, x), hi = std::max(hi, x + w);
         }
@@ -191,7 +199,7 @@ namespace sst::menu::hud
         }
       };
 
-      // The pictures of an object as boxes {x0, x1, y0, y1} (first keyframes, as `extent`): TXTR quads and GORD rectangles
+      // TXTR / GORD bounds from first keyframes: {x0, x1, y0, y1}
       struct Box
       {
         float x0, x1, y0, y1;
@@ -222,7 +230,7 @@ namespace sst::menu::hud
         }
       };
 
-      // Does the object hold a text centred on the frame (x = 0.5: the game centres texts on their x)? Banners like CHANGE COURT are a centred text with sparkles whose first keys sit left of it, which made their extent look like a left-side element
+      // Detect centred text (x = 0.5), including banners with offset decorations.
       std::function<bool(uint32_t, float, int)> centred_text = [&](uint32_t h, float parent_x, int depth)
       {
         auto o = objects.find(h);
@@ -248,7 +256,7 @@ namespace sst::menu::hud
         return false;
       };
 
-      // Parking sizes: an object's extent relative to its own position, from its pictures (TXTR / GORD; texts only when there are no pictures), each part counted at its resting place (the keyframe nearest the frame)
+      // Resting bounds relative to object position; prefer pictures over text, using keys nearest the frame.
       struct Ext
       {
         float lo = 1e9f, hi = -1e9f;
@@ -256,7 +264,7 @@ namespace sst::menu::hud
         void Add(float a, float b) { lo = std::min(lo, a), hi = std::max(hi, b); }
       };
 
-      std::map<uint32_t, std::pair<Ext, Ext>> sizes; // object -> (pictures, texts)
+      std::map<uint32_t, std::pair<Ext, Ext>> sizes; // Object -> (picture bounds, text bounds)
       std::function<std::pair<Ext, Ext>(uint32_t, int)> sizes_of;
       std::function<float(uint32_t, const Ext &)> RestX = [&](uint32_t h, const Ext &e)
       {
@@ -297,7 +305,7 @@ namespace sst::menu::hud
         {
           if (t != tracks.end() && t->second.count)
           {
-            // A picture scaled by sx about its pivot: left = x + pivot (1 - sx)
+            // Scaling about pivot: left = x + pivot (1 - sx)
             const float sx = RdF(t->second.keys + 0x14);
             const float w = t->second.w * sx;
             const float left = o->second.pivot_x * (1.0f - sx);
@@ -333,9 +341,9 @@ namespace sst::menu::hud
         return s.first.Valid() ? s.first : s.second;
       };
 
-      // Top-level objects of every scene in the file: SCNE is u32 count, then {hash, object count, 0, list offset, width, height} per scene
+      // SCNE: u32 count, then {hash, object count, 0, list offset, width, height} per scene.
       std::vector<uint32_t> tops;
-      std::map<uint32_t, std::vector<uint32_t>> scenes_of; // top-level object -> the scenes listing it
+      std::map<uint32_t, std::vector<uint32_t>> scenes_of; // Top-level object -> scene indices
 
       {
         const uint32_t scenes = Rd32(scne);
@@ -366,7 +374,7 @@ namespace sst::menu::hud
 
       if (spread)
       {
-        // Moves one element (at `base`: its parent's place) by its centre's distance from the frame's centre, times 2 x shift. Returns whether it moved
+        // Spread by distance from frame centre times 2 * shift; true if moved.
         auto spread_one = [&](uint32_t h, float base, bool child) -> bool
         {
           auto t = tracks.find(h);
@@ -381,14 +389,14 @@ namespace sst::menu::hud
 
           const float rest = RestX(h, e), lo = base + rest + e.lo, hi = base + rest + e.hi;
 
-          // (Backgrounds and bars spanning the frame stay; so do elements off the frame at rest, and ones laid out at the frame's corner, which the game places at run time - the VS screen's speech bubbles)
+          // Keep wide backgrounds, bars, off-screen elements and runtime-positioned corner elements.
           if (hi - lo > 0.6f || hi < 0.0f || lo > 1.0f || 0.5f * (lo + hi) < 0.08f)
             return false;
 
           Track &tr = t->second;
           const float mid = base + 0.5f * (e.lo + e.hi);
 
-          // (Cursors stepping over a grid that stays - character select's player cursors, one key per portrait - stay with the grid)
+          // Keep character-select cursors aligned with the fixed grid.
           {
             std::vector<float> xs;
 
@@ -405,7 +413,7 @@ namespace sst::menu::hud
               return false;
           }
 
-          // Each keyframe by its own centre (an element moving between the players' places spreads with each place); keys off the frame - a slide in from the side - move with the rest place, so the slide keeps its shape
+          // Spread each on-screen key by its centre; use the resting offset for off-screen keys to preserve slides.
           const float rest_delta = (rest + mid - 0.5f) * 2.0f * shift;
 
           for (uint16_t k = 0; k < tr.count; ++k)
@@ -419,7 +427,7 @@ namespace sst::menu::hud
           ++moved;
 
           if (log)
-            log->push_back(fmt::format("{}{:08X} at rest {:.3f}-{:.3f}: spread by {:+.3f} ({} keys)", child ? "  " : "", h, lo, hi, rest_delta, tr.count));
+            log->push_back(std::format("{}{:08X} at rest {:.3f}-{:.3f}: spread by {:+.3f} ({} keys)", child ? "  " : "", h, lo, hi, rest_delta, tr.count));
 
           return true;
         };
@@ -429,7 +437,7 @@ namespace sst::menu::hud
           if (spread_one(h, 0.0f, false))
             continue;
 
-          // A group laid across the frame holding one group per player's place (character select's name banners: 2 or 4, each sliding in on its own) spreads place by place
+          // Spread wide groups of 2-4 player subgroups individually (character-select banners).
           auto o = objects.find(h);
           auto t = tracks.find(h);
 
@@ -439,7 +447,9 @@ namespace sst::menu::hud
           const auto &kids = o->second.children;
 
           if (kids.size() < 2 || kids.size() > 4 || std::any_of(kids.begin(), kids.end(), [&](uint32_t c)
-                                                                { auto co = objects.find(c); return co == objects.end() || co->second.type != Tag("GROP"); }))
+                                                                {
+            auto co = objects.find(c);
+            return co == objects.end() || co->second.type != Tag("GROP"); }))
             continue;
 
           const Ext e = Size(h);
@@ -456,12 +466,12 @@ namespace sst::menu::hud
         return moved;
       }
 
-      // Sides first: elements spanning most of the width (backgrounds, banners) stay centred, the rest go by the centre of their extent. Edge-only scenes: the element must also reach the outer part of its side, or overlap an element that moves to that side (one gauge drawn as several elements moves as one: the Puyo Puyo fever meter's spheres)
+      // Keep wide or centred elements in place. Edge-only mode moves outer elements and overlapping companions.
       struct Placed
       {
         float lo = 1e9f, hi = -1e9f;
         float by_centre = 0.0f, side = 0.0f;
-        bool runtime = false; // laid out about the layout's origin: the game places it at run time
+        bool runtime = false; // Positioned by the game at runtime
         std::vector<Box> pictures;
       };
 
@@ -478,19 +488,23 @@ namespace sst::menu::hud
 
         const float centre = 0.5f * (p.lo + p.hi);
 
-        // Markers laid out about the origin (x 0, partly off the frame) are placed by the game at run time, over the 3D scene: Space Harrier's target reticle, score pop-ups over a hit. Moving them to a side would take them off what they mark
+        // Keep origin-based runtime markers aligned with the 3D scene (reticles, score pop-ups).
         p.runtime = sides && std::fabs(centre) < 0.02f && p.hi - p.lo < 0.2f;
         p.by_centre = p.runtime ? 0.0f : !sides || (p.hi - p.lo) > 0.6f || centred_text(h, 0.0f, 0) ? 0.0f
                                      : centre < 0.42f                                               ? -1.0f
                                      : centre > 0.58f                                               ? 1.0f
                                                                                                     : 0.0f;
         p.side = edge_only && ((p.by_centre < 0.0f && p.lo > 0.15f) || (p.by_centre > 0.0f && p.hi < 0.85f)) ? 0.0f : p.by_centre;
+
+        if (Kept(h))
+          p.by_centre = p.side = 0.0f;
+
         placed[h] = p;
       }
 
       if (edge_only)
       {
-        // (Elements of the same scene only: a file holds many layouts drawn at different times)
+        // Compare only elements in the same scene.
         auto same_scene = [&](uint32_t a, uint32_t b)
         {
           for (uint32_t sa : scenes_of[a])
@@ -505,7 +519,7 @@ namespace sst::menu::hud
           return false;
         };
 
-        // Two elements overlap when one of their pictures does (not their bounding boxes: a sparse group would reach decorations in the middle)
+        // Test individual picture overlap, not overall group bounds.
         auto overlap = [](const Placed &a, const Placed &b)
         {
           constexpr float kTouch = 0.002f;
@@ -533,7 +547,7 @@ namespace sst::menu::hud
 
             for (const auto &[h2, q] : placed)
             {
-              // (and lies within the moving element's width: a big decoration drawn over a gauge stays)
+              // Require horizontal containment to keep large decorations centred.
               const bool within = p.lo >= q.lo - 0.01f && p.hi <= q.hi + 0.01f;
 
               if (q.side == p.by_centre && within && overlap(p, q) && same_scene(h, h2))
@@ -560,23 +574,23 @@ namespace sst::menu::hud
         if (pl->second.runtime)
         {
           if (log)
-            log->push_back(fmt::format("{:08X} x {:.3f}-{:.3f} -> placed at run time (stays)", h, lo, hi));
+            log->push_back(std::format("{:08X} x {:.3f}-{:.3f} -> placed at run time (stays)", h, lo, hi));
 
           continue;
         }
 
         if (log)
         {
-          log->push_back(fmt::format("{:08X} x {:.3f}-{:.3f} -> {}", h, lo, hi, side < 0 ? "left" : side > 0 ? "right"
+          log->push_back(std::format("{:08X} x {:.3f}-{:.3f} -> {}", h, lo, hi, side < 0 ? "left" : side > 0 ? "right"
                                                                                                              : "centre"));
         }
 
         if (side == 0.0f)
         {
-          // Centred elements that wait outside the 16:9 frame (banners that slide in, e.g. POINT / OUT / DOUBLE FAULT) would show in the extra width: keyframes that are off the frame move off the wider screen too
+          // Move off-screen banner keyframes beyond the wider frame.
           int parked = 0;
 
-          // park(object, where its group rests, every x its group can be at): a keyframe that is off the frame where the group rests moves off the wider screen, if the object also has a keyframe on screen there (it slides in: an unused 2P / 3P banner), or if that keyframe is off the frame wherever the group goes (it simply waits off-screen). Objects that only come on screen as their group slides (a second page) stay. Sizes come from pictures (texts, often blank, only when a group has no pictures), each part at its own resting place. A part that waits off-screen only counts as waiting when its whole group is off that side as well: a group that straddles the edge is one picture cut by it (the MsgBox loading ring sits in the top-left corner until the game moves it next to a player), not a stray
+          // Park sliding or hidden objects off-screen; preserve groups that straddle the edge.
           std::function<void(uint32_t, float, const std::vector<float> &, Ext, int)> park = [&](uint32_t c, float rest_x, const std::vector<float> &group_xs, Ext parent, int depth)
           {
             auto o = objects.find(c);
@@ -586,7 +600,7 @@ namespace sst::menu::hud
 
             auto ct = tracks.find(c);
             Ext e = Size(c);
-            std::vector<float> xs; // this object's keyframe x values
+            std::vector<float> xs; // Object keyframe x values
 
             if (ct != tracks.end())
             {
@@ -639,7 +653,7 @@ namespace sst::menu::hud
                   if (parent.Valid())
                     always &= dir > 0 ? parent.lo >= 0.98f : parent.hi <= 0.02f;
 
-                  // An object waits off-screen moves only if it would show in the extra width for ultrawide displays
+                  // Move hidden objects only if visible in the extra width.
                   const float lo_at = rest_x + x + e.lo, hi_at = rest_x + x + e.hi;
                   const bool shows = dir > 0 ? lo_at < 1.0f + shift - 0.01f : hi_at > -shift + 0.01f;
 
@@ -669,7 +683,7 @@ namespace sst::menu::hud
               }
             }
 
-            Ext here; // this group at rest, on the layout
+            Ext here; // Group bounds at rest
 
             if (e.Valid())
               here.Add(rest_x + rest + e.lo, rest_x + rest + e.hi);
@@ -681,7 +695,7 @@ namespace sst::menu::hud
           park(h, 0.0f, std::vector<float>{0.0f}, Ext{}, 0);
 
           if (parked && log)
-            log->push_back(fmt::format("{:08X}   {} off-screen keyframes moved out", h, parked));
+            log->push_back(std::format("{:08X}   {} off-screen keyframes moved out", h, parked));
 
           continue;
         }
@@ -699,5 +713,73 @@ namespace sst::menu::hud
 
       return moved;
     }
+  }
+}
+
+namespace sst::menu::hud
+{
+  const std::vector<uint32_t> &ScoreCardElements()
+  {
+    // hud.dat bottom-left score card (y 0.72-0.93), player tags and serve speeds; excludes online join text (C49502FC).
+    static const std::vector<uint32_t> kCard = {0x30CF8113, 0xD17EE685, 0x28DA4DF7, 0x58B0B1F0, 0x7CCA776A, 0x9B353822, 0xA0DD447A, 0xA4563A8E, 0x0B89FB60, 0x10B75A6C, 0x85EBC47C, 0xB1E67ED6, 0x7875D79A, 0x8DBCE62D, 0x9AF25FA4, 0xE56116ED};
+    return kCard;
+  }
+
+  void SetKeptInBox(const std::vector<uint32_t> *elements)
+  {
+    t_kept = elements;
+  }
+
+  int MoveScoreCard(uint8_t *d, size_t n, float dx, float dy, std::vector<std::string> *log)
+  {
+    // SCIS 74EC4D77 / 49634BCE move with their parents; shifting them separately clips columns.
+    const std::vector<uint32_t> &card = ScoreCardElements();
+    int moved = 0;
+
+    for (size_t o = 0; o + 16 <= n;)
+    {
+      const uint32_t tag = Rd32(d + o), csize = Rd32(d + o + 4), dsize = Rd32(d + o + 8);
+
+      if (!tag || csize < 16 || o + 16 + dsize > n)
+        break;
+
+      if (tag == Tag("KFRM") && dsize >= 4)
+      {
+        uint8_t *kfrm = d + o + 16;
+        const uint32_t count = Rd32(kfrm);
+
+        for (uint32_t i = 0; i < count && 4 + size_t(i + 1) * 0x14 <= dsize; ++i)
+        {
+          const uint8_t *e = kfrm + 4 + 0x14 * i;
+          const uint32_t hash = Rd32(e);
+
+          if (std::find(card.begin(), card.end(), hash) == card.end())
+            continue;
+
+          const uint16_t keys = uint16_t((e[8] << 8) | e[9]), kind = uint16_t((e[10] << 8) | e[11]);
+          const size_t key_size = kind == 2 ? 0x38 : kind == 1 ? 0x64
+                                                               : 0x28;
+          uint8_t *k0 = kfrm + Rd32(e + 4);
+
+          if (size_t(k0 - kfrm) + keys * key_size > dsize)
+            continue;
+
+          for (uint16_t k = 0; k < keys; ++k)
+          {
+            WrF(k0 + k * key_size + 0xC, RdF(k0 + k * key_size + 0xC) + dx);
+            WrF(k0 + k * key_size + 0x10, RdF(k0 + k * key_size + 0x10) + dy);
+          }
+
+          ++moved;
+
+          if (log)
+            log->push_back(std::format("{:08X} x {:+.3f} y {:+.3f}", hash, dx, dy));
+        }
+      }
+
+      o += csize;
+    }
+
+    return moved;
   }
 }

@@ -4,10 +4,10 @@
 #include "input/cursor.h"
 #include "input/input_internal.h"
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/ui/keybinds.h>
+#include "platform/cvars.h"
+#include "platform/paths.h"
+#include <rex/hid/input_system.h>
+#include <rex/logging/log_category.h>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -19,7 +19,6 @@
 #include <windows.h>
 #else
 #include <SDL3/SDL_keyboard.h>
-#include <rex/ui/sdl_virtual_key.h>
 #endif
 
 #include <cctype>
@@ -30,15 +29,14 @@
 #include <string>
 #include <vector>
 
-REXCVAR_DECLARE(std::string, sst_keyboard_player);
+SST_CVAR_DECLARE(std::string, keyboard_player);
 
 namespace sst::input
 {
   namespace
   {
-    // SST's keyboard layout. Left hand: WASD moves, Q / E the bumpers (instruct partner in doubles), Space the left trigger (superstar mode). Right hand: the shot buttons on J K L O, I = right trigger (superstar mode), U = back (change view). Arrows = D-pad, Enter = start, Backspace = B as well. Esc is handled by the port (EscapeMode): pause in a match, back in menus, QUIT on the main menu
+    // SST's layout: WASD moves, Q / E bumpers, Space left trigger; shots on J K L O, I right trigger, U back; arrows D-pad, Enter start, Backspace B. Esc is the port's (EscapeMode)
     constexpr std::pair<const char *, const char *> kDefaults[] = {
-        {"mnk_mode", "true"},
         {"keybind_lstick_up", "W"},
         {"keybind_lstick_down", "S"},
         {"keybind_lstick_left", "A"},
@@ -191,7 +189,7 @@ namespace sst::input
 
     std::filesystem::path KeysPath()
     {
-      return rex::filesystem::GetExecutableFolder() / "sst_keys.ini";
+      return sst::paths::DataDir() / "sst_keys.ini";
     }
 
     const char *DefaultFor(const std::string &name)
@@ -242,10 +240,10 @@ namespace sst::input
       std::ofstream f(KeysPath(), std::ios::trunc);
       f << "# SST ReMatch keyboard bindings (CONTROLS > KEY BINDINGS). Delete this file to go back to the defaults.\n";
 
-      f << "keyboard_player=" << REXCVAR_GET(sst_keyboard_player) << "\n";
+      f << "keyboard_player=" << sst::cvars::keyboard_player.Get() << "\n";
 
       for (const KeyAction &a : kKeyActions)
-        f << a.cvar << "=" << rex::cvar::Query<std::string>(a.cvar) << "\n";
+        f << a.cvar << "=" << sst::cvars::Text(a.cvar) << "\n";
     }
 
     std::vector<std::string> SplitKeys(const std::string &v)
@@ -328,7 +326,7 @@ namespace sst::input
     void Bind(int action, const std::string &key)
     {
       const KeyAction &a = kKeyActions[action];
-      const std::vector<std::string> old = SplitKeys(rex::cvar::Query<std::string>(a.cvar));
+      const std::vector<std::string> old = SplitKeys(sst::cvars::Text(a.cvar));
 
       // The key leaves any other action; one left without keys takes this action's old key
       for (int j = 0; j < kKeyActionCount; ++j)
@@ -336,7 +334,7 @@ namespace sst::input
         if (j == action)
           continue;
 
-        std::vector<std::string> keys = SplitKeys(rex::cvar::Query<std::string>(kKeyActions[j].cvar));
+        std::vector<std::string> keys = SplitKeys(sst::cvars::Text(kKeyActions[j].cvar));
         const size_t before = keys.size();
         std::erase(keys, key);
 
@@ -346,11 +344,11 @@ namespace sst::input
         if (keys.empty() && !old.empty() && old[0] != key)
           keys.push_back(old[0]);
 
-        rex::cvar::SetFlagByName(kKeyActions[j].cvar, JoinKeys(keys));
+        sst::cvars::Set(kKeyActions[j].cvar, JoinKeys(keys));
         REXLOG_INFO("[sst-input] {} -> {}", kKeyActions[j].cvar, JoinKeys(keys));
       }
 
-      rex::cvar::SetFlagByName(a.cvar, key);
+      sst::cvars::Set(a.cvar, key);
       REXLOG_INFO("[sst-input] {} -> {}", a.cvar, key);
       SaveKeys();
     }
@@ -373,20 +371,9 @@ namespace sst::input
 #if defined(_WIN32)
     return (GetAsyncKeyState(int(vk)) & 0x8000) != 0;
 #else
-    // SDL's keyboard state (kept by the window's event loop), through the SDK's scancode -> virtual key table
-    int count = 0;
-    const bool *state = SDL_GetKeyboardState(&count);
-
-    if (!state)
-      return false;
-
-    for (int sc = 0; sc < count; ++sc)
-    {
-      if (state[sc] && uint32_t(rex::ui::TranslateSDLScancode(SDL_Scancode(sc))) == vk)
-        return true;
-    }
-
-    return false;
+    // The SDK's key state (kept from the window's key events)
+    rex::hid::IInputSystem *input = InputSystem();
+    return input && input->IsKeyDown(rex::VirtualKey(vk));
 #endif
   }
 
@@ -400,8 +387,7 @@ namespace sst::input
   {
     const int i = row - 1;
 
-    return row == 0 ? "KEYBOARD PLAYER" : i >= 0 && i < kKeyActionCount ? kKeyActions[i].label
-                                                                        : " ";
+    return row == 0 ? "KEYBOARD PLAYER" : i >= 0 && i < kKeyActionCount ? kKeyActions[i].label : " ";
   }
 
   bool KeyBindingToggle(int row)
@@ -409,8 +395,8 @@ namespace sst::input
     if (row != 0)
       return false;
 
-    const bool to_separate = Lower(REXCVAR_GET(sst_keyboard_player)) != "separate";
-    rex::cvar::SetFlagByName("sst_keyboard_player", to_separate ? "separate" : "shared");
+    const bool to_separate = Lower(sst::cvars::keyboard_player.Get()) != "separate";
+    sst::cvars::Set("sst_keyboard_player", to_separate ? "separate" : "shared");
     REXLOG_INFO("[sst-input] keyboard player: {}", to_separate ? "separate (keyboard 1P, pads 2P-4P)" : "shared with 1P");
 
     ReassignPlayers();
@@ -423,10 +409,9 @@ namespace sst::input
   {
     if (row == 0)
     {
-      const std::string mode = Lower(REXCVAR_GET(sst_keyboard_player));
+      const std::string mode = Lower(sst::cvars::keyboard_player.Get());
 
-      return mode == "separate" ? "SEPARATE" : mode.size() == 1 && mode[0] >= '1' && mode[0] <= '4' ? mode + "P"
-                                                                                                    : "SHARED WITH 1P";
+      return mode == "separate" ? "SEPARATE" : mode.size() == 1 && mode[0] >= '1' && mode[0] <= '4' ? mode + "P" : "SHARED WITH 1P";
     }
 
     const int i = row - 1;
@@ -443,7 +428,7 @@ namespace sst::input
         return "PRESS A KEY";
     }
 
-    const std::vector<std::string> keys = SplitKeys(rex::cvar::Query<std::string>(kKeyActions[i].cvar));
+    const std::vector<std::string> keys = SplitKeys(sst::cvars::Text(kKeyActions[i].cvar));
 
     if (keys.empty())
       return "-";
@@ -503,7 +488,7 @@ namespace sst::input
 
       for (const char *name : kBindableKeys)
       {
-        const uint32_t vk = uint32_t(rex::ui::ParseVirtualKey(name));
+        const uint32_t vk = InputSystem() ? uint32_t(InputSystem()->ParseVirtualKey(name)) : 0;
 
         if (vk && KeyDown(vk))
         {
@@ -529,7 +514,7 @@ namespace sst::input
   void ResetKeyBindings()
   {
     for (const KeyAction &a : kKeyActions)
-      rex::cvar::SetFlagByName(a.cvar, DefaultFor(a.cvar));
+      sst::cvars::Set(a.cvar, DefaultFor(a.cvar));
 
     SaveKeys();
     REXLOG_INFO("[sst-input] key bindings reset to the defaults");
@@ -539,23 +524,20 @@ namespace sst::input
   {
     const auto saved = LoadKeys();
 
-    if (auto it = saved.find("keyboard_player"); it != saved.end() && !rex::cvar::HasNonDefaultValue("sst_keyboard_player"))
-      rex::cvar::SetFlagByName("sst_keyboard_player", it->second);
+    // (the title layer: the command line and the config file still win)
+    if (auto it = saved.find("keyboard_player"); it != saved.end())
+      sst::cvars::SetDefault("keyboard_player", it->second);
 
     for (const auto &[name, value] : kDefaults)
     {
-      if (!rex::cvar::HasNonDefaultValue(name))
-      {
-        const auto it = saved.find(name);
-        rex::cvar::SetFlagByName(name, it != saved.end() ? it->second.c_str() : value);
-      }
+      const auto it = saved.find(name);
+      sst::cvars::SetDefault(name, it != saved.end() ? it->second.c_str() : value);
     }
 
     if (!saved.empty())
       REXLOG_INFO("[sst-input] key bindings from {} ({} keys)", KeysPath().filename().string(), saved.size());
 
-    StartCursorHider();
-
-    REXLOG_INFO("[sst-input] keyboard {}: move W A S D, shots J K L O (X A B Y), superstar I / Space, partner Q / E, back U, start Enter, Esc pause / back / quit, D-pad arrows", rex::cvar::Query<bool>("mnk_mode") ? "on" : "off (--mnk_mode=false)");
+    REXLOG_INFO("[sst-input] keyboard (--sst.keyboard=false: off): move W A S D, shots J K L O (X A B Y), superstar I / Space, partner Q / E, back U, start Enter, Esc pause / back / quit, D-pad arrows");
   }
+
 }

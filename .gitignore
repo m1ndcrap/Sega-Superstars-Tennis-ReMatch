@@ -19,6 +19,8 @@ shader_key_report.txt
 
 tools/*
 !tools/shader_bake/
+!tools/msl_bake/
+!tools/build_dxc_macos.sh
 sst_menu_files.zip
 sst_aspect_scenes.zip
 sst_menu_scenes2.zip

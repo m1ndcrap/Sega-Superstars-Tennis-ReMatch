@@ -1,4 +1,4 @@
-// The Vulkan backend of gfx (gfx.h), on the SDK's Vulkan device and its graphics queue 0 (the queue the SDK's presenter expects guest output work on)
+// The Vulkan backend of gfx (gfx.h), on the SDK's Vulkan device and graphics queue 0 (where the SDK's presenter expects guest output work)
 
 #pragma once
 
@@ -7,16 +7,16 @@
 #include <cstdint>
 #include <memory>
 
-namespace rex::ui::vulkan
+namespace rex::gpu::vulkan
 {
   class VulkanProvider;
 }
 
 namespace sst::gfx::vulkan
 {
-  // Null (with the reason logged) when the device lacks what the translated shaders need: Vulkan 1.3 (dynamic rendering, dynamic vertex strides / topology), buffer device addresses, 64-bit integers, bindless descriptor arrays, timeline semaphores.
-  std::unique_ptr<Device> CreateDevice(const rex::ui::vulkan::VulkanProvider &provider);
+  // Null (reason logged) without Vulkan 1.3, buffer device addresses, 64-bit integers, bindless descriptor arrays or timeline semaphores
+  std::unique_ptr<Device> CreateDevice(const rex::gpu::vulkan::VulkanProvider &provider);
 
-  // The VkImage behind a texture (as an integer: VkImage is a non-dispatchable handle), for the plugin's frame hand-off. 0 when the texture isn't a Vulkan one.
+  // The VkImage behind a texture as an integer, for the driver's frame hand-off. 0 when the texture isn't a Vulkan one
   uint64_t NativeImage(Texture &texture);
 }

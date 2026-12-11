@@ -1,4 +1,4 @@
-// sst_rematch - game-thread sampling profiler (--sst_hitch_profiler)
+// game-thread sampling profiler (--sst_hitch_profiler)
 
 #pragma once
 

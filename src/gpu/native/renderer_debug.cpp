@@ -3,6 +3,8 @@
 #include "gpu/native/draw_context.h"
 #include "gpu/native/renderer_debug.h"
 
+#include <sst_translate.h>
+
 #if defined(_WIN32)
 #include "gpu/native/gfx/d3d12/d3d12_gfx.h"
 #endif
@@ -19,11 +21,10 @@ namespace sst::native
 
   void Renderer::CreateDebugPixelShader()
   {
-    // Colour by view distance (SV_Position.w) in bands, slightly darker on steep depth slopes so shapes read without lighting or textures
-    static const char kSource[] = "float4 main(float4 p : SV_Position) : SV_Target0 {\n  float d = p.w;\n  float band = frac(d * 0.1);\n  float edge = saturate(1.0 - 40.0 * (abs(ddx(p.z)) + abs(ddy(p.z))));\n  float3 c = float3(0.35 + 0.65 * band, 0.5 + 0.5 * sin(d * 0.37), 1.0 - 0.6 * band);\n  return float4(c * (0.4 + 0.6 * edge), 1.0);\n}\n";
+    // Colour by view distance (SV_Position.w) in bands, slightly darker on steep depth slopes: renderer_shaders/debug.ps.hlsl
     std::vector<uint8_t> code;
 
-    if (!CompileRendererShader(kSource, L"ps_6_0", code))
+    if (!CompileRendererShader("debug_ps", code))
       return;
 
     debug_ps_ = std::make_unique<ShaderVariant>();
@@ -46,8 +47,8 @@ namespace sst::native
       w = (fetch[2] & 0x1FFF) + 1, h = ((fetch[2] >> 13) & 0x1FFF) + 1, d = (fetch[2] >> 26) + 1;
     }
 
-    return fmt::format("{:08X} fmt {} {}x{}{} dim {}{}{} pitch {} endian {} swz {:03X} mips {:08X} (type {})",
-                       fetch[1] & ~0xFFFu, format, w, h, d > 1 ? fmt::format("x{}", d) : "", dim, stacked ? " stacked" : "", (fetch[0] >> 31) ? " tiled" : " linear", ((fetch[0] >> 22) & 0x1FF) * 32, (fetch[1] >> 6) & 3, (fetch[3] >> 1) & 0xFFF, fetch[5] & ~0xFFFu, type);
+    return std::format("{:08X} fmt {} {}x{}{} dim {}{}{} pitch {} endian {} swz {:03X} mips {:08X} (type {})",
+                       fetch[1] & ~0xFFFu, format, w, h, d > 1 ? std::format("x{}", d) : "", dim, stacked ? " stacked" : "", (fetch[0] >> 31) ? " tiled" : " linear", ((fetch[0] >> 22) & 0x1FF) * 32, (fetch[1] >> 6) & 3, (fetch[3] >> 1) & 0xFFF, fetch[5] & ~0xFFFu, type);
   }
 
   std::string Renderer::DescribeSurface(const uint8_t *base, uint32_t surface)
@@ -56,19 +57,19 @@ namespace sst::native
       return "none";
 
     if (!PlausibleAddress(surface))
-      return fmt::format("{:08X}?", surface);
+      return std::format("{:08X}?", surface);
 
     const uint32_t info = be32(base, surface + 0x1C), size = be32(base, surface + 0x24);
-    std::string s = fmt::format("{:08X} [edram base {} fmt {} size word {:08X}]", surface, info & 0xFFF, (info >> 16) & 0xF, size);
+    std::string s = std::format("{:08X} [edram base {} fmt {} size word {:08X}]", surface, info & 0xFFF, (info >> 16) & 0xF, size);
 
     if (rt_trace_.surfaces_logged.insert(surface).second)
     {
       std::string words;
 
       for (uint32_t i = 0; i < 16; ++i)
-        words += fmt::format(" {:08X}", be32(base, surface + 4 * i));
+        words += std::format(" {:08X}", be32(base, surface + 4 * i));
 
-      rt_trace_.lines.push_back(fmt::format("  surface {:08X}:{}", surface, words));
+      rt_trace_.lines.push_back(std::format("  surface {:08X}:{}", surface, words));
     }
 
     return s;
@@ -84,9 +85,9 @@ namespace sst::native
     std::string prims;
 
     for (auto &[p, n] : t.pass_prims)
-      prims += fmt::format(" {:X}:{}", p, n);
+      prims += std::format(" {:X}:{}", p, n);
 
-    t.lines.push_back(fmt::format("  -> {} draws ({} morph) prims{}; {} pixel shaders", t.pass_draws, t.pass_morph, prims, t.pass_ps.size()));
+    t.lines.push_back(std::format("  -> {} draws ({} morph) prims{}; {} pixel shaders", t.pass_draws, t.pass_morph, prims, t.pass_ps.size()));
 
     for (const std::string &tex : t.pass_textures)
       t.lines.push_back("     samples " + tex);
@@ -128,7 +129,7 @@ namespace sst::native
     const float xs = RegF(base, dev, PA_CL_VPORT_XSCALE), ys = RegF(base, dev, PA_CL_VPORT_YSCALE);
     const float xo = RegF(base, dev, PA_CL_VPORT_XOFFSET), yo = RegF(base, dev, PA_CL_VPORT_YOFFSET);
     const uint32_t tl = words[n - 2], br = words[n - 1];
-    t.lines.push_back(fmt::format("pass {}: RT0 {} | RT1 {:08X} | depth {} | surface info {:08X} colour info {:08X} depth info {:08X} | viewport scale {} {} offset {} {} | scissor {}x{}-{}x{}",
+    t.lines.push_back(std::format("pass {}: RT0 {} | RT1 {:08X} | depth {} | surface info {:08X} colour info {:08X} depth info {:08X} | viewport scale {} {} offset {} {} | scissor {}x{}-{}x{}",
                                   ++t.pass_index, DescribeSurface(base, words[0]), words[1], DescribeSurface(base, words[4]), words[5], words[6], words[7], xs, ys, xo, yo, tl & 0x7FFF, (tl >> 16) & 0x7FFF, br & 0x7FFF, (br >> 16) & 0x7FFF));
   }
 
@@ -151,7 +152,7 @@ namespace sst::native
       const uint32_t vs_obj = be32(base, dev + kDevVS);
       ShaderEntry *vs = vs_obj ? ResolveShader(base, vs_obj, true) : nullptr;
 
-      std::string line = fmt::format("  {} draw: prim {} vertices {} stride {} vs {:016X} ps {:016X} depthcontrol {:08X} blendcontrol {:08X} colorcontrol {:08X} mode {:08X}",
+      std::string line = std::format("  {} draw: prim {} vertices {} stride {} vs {:016X} ps {:016X} depthcontrol {:08X} blendcontrol {:08X} colorcontrol {:08X} mode {:08X}",
                                      call.immediate ? "immediate-mode" : "DrawVerticesUP", call.prim, call.count, call.up_stride, vs ? vs->hash : 0, ps ? ps->hash : 0, Reg(base, dev, RB_DEPTHCONTROL), Reg(base, dev, RB_BLENDCONTROL0), Reg(base, dev, RB_COLORCONTROL), Reg(base, dev, PA_SU_SC_MODE_CNTL));
 
       const uint32_t words = std::min(call.up_stride / 4, 8u);
@@ -163,18 +164,51 @@ namespace sst::native
           v = call.count - 1; // ... and the last one
 
         t.lines.push_back(std::move(line));
-        line = fmt::format("      v{}:", v);
+        line = std::format("      v{}:", v);
 
         for (uint32_t w = 0; w < words; ++w)
         {
           const uint32_t x = be32(base, call.up_data + v * call.up_stride + 4 * w);
           float f;
           std::memcpy(&f, &x, 4);
-          line += (std::fabs(f) > 1e-6f && std::fabs(f) < 1e6f) ? fmt::format(" {:.3f}", f) : fmt::format(" {:08X}", x);
+          line += (std::fabs(f) > 1e-6f && std::fabs(f) < 1e6f) ? std::format(" {:.3f}", f) : std::format(" {:08X}", x);
         }
       }
 
       t.lines.push_back(line);
+    }
+
+    // The first draws of each pass one by one; for the passes outside the 3D scene (shadow, glow, bloom, final), their shaders' translated HLSL once
+    if (!call.up_data && t.pass_draws <= 12)
+    {
+      const uint32_t vs_obj = be32(base, dev + kDevVS);
+      ShaderEntry *vs = vs_obj ? ResolveShader(base, vs_obj, true) : nullptr;
+      t.lines.push_back(std::format("  draw {}: prim {} count {} vs {:016X} ps {:016X} depthcontrol {:08X} blendcontrol {:08X} colorcontrol {:08X} mode {:08X}", t.pass_draws, call.prim, call.count, vs ? vs->hash : 0, ps ? ps->hash : 0,
+                                    Reg(base, dev, RB_DEPTHCONTROL), Reg(base, dev, RB_BLENDCONTROL0), Reg(base, dev, RB_COLORCONTROL), Reg(base, dev, PA_SU_SC_MODE_CNTL)));
+
+      if (!scene_surfaces_.count(be32(base, dev + kDevRT0)) && t.shaders_dumped.size() < 40)
+      {
+        for (ShaderEntry *e : {vs, ps})
+        {
+          if (!e || e->container.empty() || !t.shaders_dumped.insert(e->hash).second)
+            continue;
+
+          const auto tr = sst::xenos::Translate(e->container.data());
+          t.lines.push_back(std::format("  HLSL {} {:016X}{}", e == vs ? "VS" : "PS", e->hash, tr.hlsl.empty() ? " (didn't translate)" : ":"));
+          size_t at = 0;
+
+          while (at < tr.hlsl.size())
+          {
+            size_t end = tr.hlsl.find('\n', at);
+            end = end == std::string::npos ? tr.hlsl.size() : end;
+
+            if (end > at)
+              t.lines.push_back("    | " + tr.hlsl.substr(at, end - at));
+
+            at = end + 1;
+          }
+        }
+      }
     }
 
     if (!ps)
@@ -196,7 +230,7 @@ namespace sst::native
       const uint64_t key = (uint64_t(fetch[1]) << 32) ^ fetch[2] ^ (uint64_t(i) << 58);
 
       if (t.pass_textures.size() < 16 && t.pass_texture_keys.insert(key).second)
-        t.pass_textures.push_back(fmt::format("s{} (tfetch dim {}): {}", i, u.uses[i].dimension - 1, DescribeTexture(fetch)));
+        t.pass_textures.push_back(std::format("s{} (tfetch dim {}): {}", i, u.uses[i].dimension - 1, DescribeTexture(fetch)));
     }
   }
 
@@ -222,13 +256,13 @@ namespace sst::native
         continue;
 
       if (draw >= l.draws.size())
-        return fmt::format("draw {} of frame {} (not recorded)", draw, frame);
+        return std::format("draw {} of frame {} (not recorded)", draw, frame);
 
       const auto &[vs, ps] = l.draws[draw];
-      return vs ? fmt::format("draw {}: vs {:016X} ps {:016X}", draw, vs, ps) : fmt::format("draw {}: renderer's own pass {}", draw, ps);
+      return vs ? std::format("draw {}: vs {:016X} ps {:016X}", draw, vs, ps) : std::format("draw {}: renderer's own pass {}", draw, ps);
     }
 
-    return fmt::format("draw {} of frame {} (labels gone)", draw, frame);
+    return std::format("draw {} of frame {} (labels gone)", draw, frame);
   }
 
   void Renderer::CheckVsPositions(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count, uint32_t stream0, bool reads_morph, const float *host, uint32_t host_inputs)
@@ -277,9 +311,9 @@ namespace sst::native
     if (!exported)
       return;
 
-    // On-screen jumps: compare with this mesh's previous frame. A vertex that moves far on screen while the rest of the mesh barely moves is a spike (camera cuts move everything, so they don't count)
+    // On-screen jumps against this mesh's previous frame: a vertex moving far while the rest barely moves is a spike (camera cuts move everything)
     {
-      // (The same mesh can be drawn several times a frame - shadow, main pass: compare like with like through the occurrence number.)
+      // (the same mesh can draw several times a frame - shadow, main: compared like with like by occurrence number)
       const uint64_t base_key = vs_entry->hash ^ (uint64_t(stream0) << 24) ^ (uint64_t(first_vertex) << 52) ^ vertex_count;
       const uint64_t hkey = base_key ^ (uint64_t(clip_occurrence_[base_key]++) << 40);
       ClipHistory &h = clip_history_[hkey];
@@ -344,7 +378,7 @@ namespace sst::native
                 const float *in = host + (size_t(first_jump) * host_inputs + i) * 4;
                 uint32_t b[4];
                 std::memcpy(b, in, 16);
-                inputs += fmt::format(" in{}=({} {} {} {} | {:08X} {:08X} {:08X} {:08X})", i, in[0], in[1], in[2], in[3], b[0], b[1], b[2], b[3]);
+                inputs += std::format(" in{}=({} {} {} {} | {:08X} {:08X} {:08X} {:08X})", i, in[0], in[1], in[2], in[3], b[0], b[1], b[2], b[3]);
               }
 
               REXLOG_WARN("[sst-native] vertex jump (CPU-run shader): VS {:016X} buffer {:08X}{} draw {} vertices from {}: {} vertices jumped (median move {:.4f}); vertex {} screen ({:.3f} {:.3f}) -> ({:.3f} {:.3f}), clip ({} {} {} {});{}",
@@ -388,7 +422,7 @@ namespace sst::native
         const float *h = host + (size_t(first) * host_inputs + i) * 4;
         uint32_t b[4];
         std::memcpy(b, h, 16);
-        inputs += fmt::format(" in{}=({} {} {} {} | {:08X} {:08X} {:08X} {:08X})", i, h[0], h[1], h[2], h[3], b[0], b[1], b[2], b[3]);
+        inputs += std::format(" in{}=({} {} {} {} | {:08X} {:08X} {:08X} {:08X})", i, h[0], h[1], h[2], h[3], b[0], b[1], b[2], b[3]);
       }
 
       REXLOG_WARN("[sst-native] spike? VS {:016X} prim {} {} draw {} vertices from {} (buffer {:08X}{}): {} of {} vertices far outside the view, first vertex {} at clip ({} {} {} {});{} [key seen {} times, {} flagged]",
@@ -396,7 +430,7 @@ namespace sst::native
     }
   }
 
-  // Morph consumers (faces): compare each vertex position with the same draw's previous frame. Faces move a little per frame; a vertex that suddenly jumps far compared with the mesh size is a spike. Logs what it jumped to and when the morph output it reads was last written
+  // Morph consumers (faces): a vertex jumping far from the same draw's previous frame, against the mesh size, is a spike; logs where it went and when its morph output was written
   void Renderer::CheckMorphJumps(const ShaderEntry *vs_entry, const DrawCall &call, const std::vector<gfx::InputElement> &layout, const uint8_t *host, uint32_t host_inputs, uint32_t first_vertex, uint32_t vertex_count, uint32_t stream0)
   {
     // Was the morph output changed between the morph and this draw?
@@ -477,7 +511,7 @@ namespace sst::native
           auto it = morph_writes_.find(stream0);
 
           if (it != morph_writes_.end())
-            writes = fmt::format("output last written frame {} ({} frames ago), {} draws ago{}", it->second.frame, submitted_ - it->second.frame, draw_seq_ - it->second.draw, it->second.cached ? " (cached)" : "");
+            writes = std::format("output last written frame {} ({} frames ago), {} draws ago{}", it->second.frame, submitted_ - it->second.frame, draw_seq_ - it->second.draw, it->second.cached ? " (cached)" : "");
           else
             writes = "output never written by a morph";
 
@@ -498,8 +532,7 @@ namespace sst::native
   }
 
   // F9 capture: GPU vertex positions (stream output) vs the CPU
-  // For one frame, every drawn draw is drawn a second time as a point list into a stream-output buffer with a pipeline that has no rasterizer, capturing SV_Position exactly as the GPU computed it from the translated shader. The original microcode is run on the CPU over the same vertices; at the
-  // end of the frame both are compared. Disagreeing draws are translation (or GPU input) bugs; agreeing draws with vertices far outside the view are data
+  // For one frame, every draw is repeated as points into stream output (no rasterizer) and compared with the microcode run on the CPU: disagreements are translation bugs, agreeing far-off vertices are data
   bool Renderer::EnsureCaptureResources()
   {
     // Stream output: D3D12 only
@@ -794,10 +827,10 @@ namespace sst::native
       static std::string trace_text, skip_text;
       static uint64_t trace_hash = 0, skip_hash = 0;
 
-      if (const std::string t = REXCVAR_GET(sst_native_trace_vs); t != trace_text)
+      if (const std::string t = sst::cvars::native_trace_vs.Get(); t != trace_text)
         trace_text = t, trace_hash = parse(t);
 
-      if (const std::string t = REXCVAR_GET(sst_native_skip_vs); t != skip_text)
+      if (const std::string t = sst::cvars::native_skip_vs.Get(); t != skip_text)
         skip_text = t, skip_hash = parse(t);
 
       if (skip_hash && vs_entry->hash == skip_hash)
@@ -824,7 +857,7 @@ namespace sst::native
     const ShaderEntry *ps_entry = d.ps_entry;
     bool bisect_hide = false;
 
-    if (ps_entry && REXCVAR_GET(sst_native_debug_bisect))
+    if (ps_entry && sst::cvars::native_debug_bisect.Get())
     {
       ShaderBisect &bisect = Bisect();
 
@@ -837,7 +870,7 @@ namespace sst::native
     return bisect_hide;
   }
 
-  // Checks on the decoded vertices of draws reading morph output (--sst_native_diagnostics, --sst_native_check_vs), late-write tracking (--sst_native_check_late_writes), a sample of the first indexed draws, and --sst_native_trace_vs's report. `host`: the decoded vertices
+  // Checks on decoded morph-output vertices (--sst_native_diagnostics, --sst_native_check_vs), late writes (--sst_native_check_late_writes), early indexed draws, --sst_native_trace_vs. `host`: the decoded vertices
   void Renderer::DebugAfterVertexDecode(DrawContext &d, const uint8_t *host)
   {
     const uint8_t *base = d.base;
@@ -856,10 +889,10 @@ namespace sst::native
     const size_t ib_src_bytes = d.ib_src_bytes;
     const auto &indices = d.indices;
 
-    if (reads_morph && REXCVAR_GET(sst_native_diagnostics))
+    if (reads_morph && sst::cvars::native_diagnostics.Get())
       CheckMorphJumps(vs_entry, call, layout, host, uint32_t(host_elements.size()), first_vertex, vertex_count, fetch_stream_count ? uint32_t(resolved[0].src - physical_membase_) : 0);
 
-    if (reads_morph && REXCVAR_GET(sst_native_diagnostics))
+    if (reads_morph && sst::cvars::native_diagnostics.Get())
     {
       const float *f = reinterpret_cast<const float *>(host);
       const size_t n = size_t(vertex_count) * host_elements.size();
@@ -890,7 +923,7 @@ namespace sst::native
       }
     }
 
-    if (REXCVAR_GET(sst_native_check_late_writes))
+    if (sst::cvars::native_check_late_writes.Get())
     {
       LateCheck lc;
       lc.vs = vs_entry->hash;
@@ -912,7 +945,7 @@ namespace sst::native
       late_checks_.push_back(std::move(lc));
     }
 
-    if (REXCVAR_GET(sst_native_check_vs_all) || (REXCVAR_GET(sst_native_check_vs) && reads_morph))
+    if (sst::cvars::native_check_vs_all.Get() || (sst::cvars::native_check_vs.Get() && reads_morph))
       CheckVsPositions(base, call, vs_obj, vs_entry, first_vertex, vertex_count, fetch_stream_count ? uint32_t(resolved[0].src - physical_membase_) : 0, reads_morph, reinterpret_cast<const float *>(host), uint32_t(host_elements.size()));
 
     // Sample of what the first few indexed 3D draws feed the GPU, to check positions / indices / matrices by eye
@@ -923,14 +956,14 @@ namespace sst::native
       std::string idx;
 
       for (uint32_t i = 0; i < std::min<uint32_t>(9, call.count); ++i)
-        idx += fmt::format(" {}", indices[i]);
+        idx += std::format(" {}", indices[i]);
 
       std::string verts;
 
       for (uint32_t v = 0; v < std::min<uint32_t>(3, vertex_count); ++v)
       {
         const float *p = f + size_t(v) * host_elements.size() * 4;
-        verts += fmt::format(" ({:.3f} {:.3f} {:.3f} {:.3f})", p[0], p[1], p[2], p[3]);
+        verts += std::format(" ({:.3f} {:.3f} {:.3f} {:.3f})", p[0], p[1], p[2], p[3]);
       }
 
       float c[16];
@@ -951,7 +984,7 @@ namespace sst::native
       std::string streams, verts;
 
       for (uint32_t i = 0; i < fetch_stream_count; ++i)
-        streams += fmt::format(" [slot {} phys {:08X} stride {} size {}{}]", fetch_streams[i].slot, resolved[i].phys, fetch_streams[i].stride, resolved[i].size, resolved[i].phys && resolved[i].src != physical_membase_ + resolved[i].phys ? " copy" : "");
+        streams += std::format(" [slot {} phys {:08X} stride {} size {}{}]", fetch_streams[i].slot, resolved[i].phys, fetch_streams[i].stride, resolved[i].size, resolved[i].phys && resolved[i].src != physical_membase_ + resolved[i].phys ? " copy" : "");
 
       for (uint32_t v = 0; v < std::min<uint32_t>(3, vertex_count); ++v)
       {
@@ -960,7 +993,7 @@ namespace sst::native
         for (size_t e = 0; e < std::min<size_t>(host_elements.size(), 8); ++e)
         {
           const float *p = f + (size_t(v) * host_elements.size() + e) * 4;
-          verts += fmt::format(" ({:.4g} {:.4g} {:.4g} {:.4g})", p[0], p[1], p[2], p[3]);
+          verts += std::format(" ({:.4g} {:.4g} {:.4g} {:.4g})", p[0], p[1], p[2], p[3]);
         }
 
         verts += " }";
@@ -1009,7 +1042,7 @@ namespace sst::native
             }
 
             const float *p = check_positions_.data();
-            clip = fmt::format(" screen x {:.3g}..{:.3g} y {:.3g}..{:.3g} w {:.3g}..{:.3g}, {} vertices non-finite or behind; vertex 0 clip ({:.4g} {:.4g} {:.4g} {:.4g}); bone constants c35 ({:.4g} {:.4g} {:.4g} {:.4g})", x0, x1, y0, y1, w0, w1, bad, p[0], p[1], p[2], p[3], check_constants_[35 * 4], check_constants_[35 * 4 + 1], check_constants_[35 * 4 + 2], check_constants_[35 * 4 + 3]);
+            clip = std::format(" screen x {:.3g}..{:.3g} y {:.3g}..{:.3g} w {:.3g}..{:.3g}, {} vertices non-finite or behind; vertex 0 clip ({:.4g} {:.4g} {:.4g} {:.4g}); bone constants c35 ({:.4g} {:.4g} {:.4g} {:.4g})", x0, x1, y0, y1, w0, w1, bad, p[0], p[1], p[2], p[3], check_constants_[35 * 4], check_constants_[35 * 4 + 1], check_constants_[35 * 4 + 2], check_constants_[35 * 4 + 3]);
           }
         }
       }
@@ -1021,10 +1054,10 @@ namespace sst::native
   // --sst_native_debug_markers: name the draw by its shaders and state (RenderDoc / PIX Event Browser)
   void Renderer::DebugMarkDraw(DrawContext &d)
   {
-    if (!REXCVAR_GET(sst_native_debug_markers))
+    if (!sst::cvars::native_debug_markers.Get())
       return;
 
-    const std::string label = fmt::format("vs {:016X} ps {:016X} depth {:08X} colour {:08X} blend {:08X} bias {}", d.vs_entry ? d.vs_entry->hash : 0, d.ps_entry ? d.ps_entry->hash : 0, d.depthcontrol, d.colorcontrol, d.key.blend, d.key.depth_bias);
+    const std::string label = std::format("vs {:016X} ps {:016X} depth {:08X} colour {:08X} blend {:08X} bias {}", d.vs_entry ? d.vs_entry->hash : 0, d.ps_entry ? d.ps_entry->hash : 0, d.depthcontrol, d.colorcontrol, d.key.blend, d.key.depth_bias);
     list_->Marker(label);
   }
 
@@ -1034,7 +1067,7 @@ namespace sst::native
     if (!capture_active_)
       return;
 
-    // Debug with F9 by pointing cursor at something you want to debug while pressing F9 to get every draw's state (immediate-mode draws with no stream output are listed without positions)
+    // F9 with the cursor over something: every draw's state there (immediate-mode draws without stream output are listed without positions)
     auto pick_state = [&](CapturedDraw &c)
     {
       c.ps_hash = d.ps_entry ? d.ps_entry->hash : 0;
@@ -1076,7 +1109,7 @@ namespace sst::native
       capture_detail += " | host vertex 0:";
 
       for (size_t i = 0; i < host_elements.size(); ++i)
-        capture_detail += fmt::format(" ({} {} {} {})", hv[4 * i], hv[4 * i + 1], hv[4 * i + 2], hv[4 * i + 3]);
+        capture_detail += std::format(" ({} {} {} {})", hv[4 * i], hv[4 * i + 1], hv[4 * i + 2], hv[4 * i + 3]);
     }
 
     if (fetch_stream_count)
@@ -1085,7 +1118,7 @@ namespace sst::native
       capture_detail += " | stream 0 raw:";
 
       for (int i = 0; i < 4; ++i)
-        capture_detail += fmt::format(" {:08X}", be32raw(r + 4 * i));
+        capture_detail += std::format(" {:08X}", be32raw(r + 4 * i));
     }
 
     capture_detail_ = std::move(capture_detail);
@@ -1096,7 +1129,7 @@ namespace sst::native
       pick_state(captured_.back());
   }
 
-  // Debugging with F9: the mouse position over the game's picture (the window's client area, less any letterbox bars), as clip-space x / y
+  // F9: the mouse position over the game's picture (client area less letterbox bars) as clip-space x / y
   void Renderer::CapturePickPoint()
   {
     pick_valid_ = false;
@@ -1133,7 +1166,7 @@ namespace sst::native
 #endif
   }
 
-  // the draws of the 3D scene whose vertices reach around the picked point, in draw order: a box test over the vertices (no indices here), plus how close the nearest vertex comes. Immediate-mode draws are listed by state only.
+  // The 3D scene's draws whose vertices reach around the picked point, in draw order (box test over vertices, plus the nearest vertex's distance); immediate-mode draws by state only
   void Renderer::LogPick(const uint8_t *data)
   {
     if (!pick_valid_)
@@ -1192,7 +1225,7 @@ namespace sst::native
         if (!(pick_x_ >= x0 - kMargin && pick_x_ <= x1 + kMargin && pick_y_ >= y0 - kMargin && pick_y_ <= y1 + kMargin))
           continue;
 
-        where = near_count ? fmt::format("{} vertices near (nearest {:.4f}, z {:.6f}..{:.6f})", near_count, nearest, z0, z1) : fmt::format("box only (nearest vertex {:.3f})", nearest);
+        where = near_count ? std::format("{} vertices near (nearest {:.4f}, z {:.6f}..{:.6f})", near_count, nearest, z0, z1) : std::format("box only (nearest vertex {:.3f})", nearest);
       }
 
       if (++listed > 150)
@@ -1201,6 +1234,6 @@ namespace sst::native
       REXLOG_INFO("[sst-native]   #{} VS {:016X} PS {:016X} prim {} x{} blend {:08X} depth {:08X} colour {:08X} ref {:.3f} mask {:X}: {}", c.seq, c.vs_hash, c.ps_hash, c.prim, c.count, c.blend, c.depth, c.colour, c.alpha_ref, c.color_mask, where);
     }
 
-    REXLOG_INFO("[sst-native] pick: {} of {} 3D scene draws listed{}", std::min<uint32_t>(listed, 150), scene_draws, listed > 150 ? fmt::format(" ({} more not shown)", listed - 150) : std::string());
+    REXLOG_INFO("[sst-native] pick: {} of {} 3D scene draws listed{}", std::min<uint32_t>(listed, 150), scene_draws, listed > 150 ? std::format(" ({} more not shown)", listed - 150) : std::string());
   }
 }

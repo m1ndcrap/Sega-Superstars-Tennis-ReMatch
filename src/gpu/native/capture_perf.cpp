@@ -1,15 +1,15 @@
-// The game thread's frame pacing and capture cost, logged every 'sst_native_log_every' frames ("[sst-native] perf:" lines). Read-only; nothing here changes what is drawn.
+// The game thread's frame pacing and capture cost, logged every sst_native_log_every frames ("[sst-native] perf:"). Read-only
 
 #include "gpu/native/capture_state.h"
 #include "gpu/native/write_watch.h"
 
-#include <fmt/format.h>
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <format>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
 #include <string>
 
-REXCVAR_DECLARE(int32_t, sst_native_log_every);
+SST_CVAR_DECLARE(int32_t, native_log_every);
 
 namespace sst::native::capture
 {
@@ -41,7 +41,7 @@ namespace sst::native::capture
 
       REXLOG_INFO("[sst-native] perf: game thread per frame: {:.2f} ms capturing {} calls ({:.1f} MB of snapshots), {:.2f} ms waiting for the render thread; game frames over 20 ms: {} (longest {:.1f} ms); longest capture in one frame {:.2f} ms; device block chunks "
                   "copied {:.1f}% (not compared {:.1f}%); textures copied {:.2f} MB ({} known); vertex data copied {:.2f} MB ({} buffers watched){}",
-                  capture_ms / frames, uint64_t(double(p.calls) / frames + 0.5), double(p.snapshot_bytes) / frames / kMB, p.wait_ms / frames, p.swaps_over_20, p.swap_max_ms, double(p.capture_max_ticks) * tick_ms, percent(d.chunks_copied), percent(d.chunks_skipped), double(s.textures.bytes) / frames / kMB, s.watched.set.textures.size(), double(s.vertices.bytes) / frames / kMB, s.watched.set.vertices.size(), s.microcode.skipped ? fmt::format("; {} draws without a microcode snapshot", s.microcode.skipped) : std::string());
+                  capture_ms / frames, uint64_t(double(p.calls) / frames + 0.5), double(p.snapshot_bytes) / frames / kMB, p.wait_ms / frames, p.swaps_over_20, p.swap_max_ms, double(p.capture_max_ticks) * tick_ms, percent(d.chunks_copied), percent(d.chunks_skipped), double(s.textures.bytes) / frames / kMB, s.watched.set.textures.size(), double(s.vertices.bytes) / frames / kMB, s.watched.set.vertices.size(), s.microcode.skipped ? std::format("; {} draws without a microcode snapshot", s.microcode.skipped) : std::string());
 
       double part_ms[CapturePerf::kParts];
       double other_ms = capture_ms;
@@ -67,7 +67,7 @@ namespace sst::native::capture
       for (size_t i = 0; i < by_bytes.size() && i < 8; ++i)
       {
         const auto &[buffer, st] = by_bytes[i];
-        text += fmt::format(" {:08X}: {:.2f} MB/frame, {:.1f} draws/frame ({:.1f} UI), largest {} KB, watched {} KB;", buffer, double(st.bytes) / frames / kMB, double(st.draws) / frames, double(st.ui_draws) / frames, st.largest >> 10, st.watched >> 10);
+        text += std::format(" {:08X}: {:.2f} MB/frame, {:.1f} draws/frame ({:.1f} UI), largest {} KB, watched {} KB;", buffer, double(st.bytes) / frames / kMB, double(st.draws) / frames, double(st.ui_draws) / frames, st.largest >> 10, st.watched >> 10);
       }
 
       REXLOG_INFO("[sst-native] perf: vertex copies by buffer:{} ({} buffers; {:.1f} copies a frame reused unchanged, {:.1f} of them without comparing (write watch); watch: {:.1f} arms/frame, {:.1f} write faults/frame, {:.1f} false alarms/frame, {} noisy buffers)",
@@ -88,14 +88,27 @@ namespace sst::native::capture
         for (size_t i = 0; i < by_bytes.size() && i < 8; ++i)
         {
           const auto &[page, st] = by_bytes[i];
-          text += fmt::format(" {:08X}: {:.2f} MB/frame ({:.1f} copies/frame{});", page << 12, double(st.bytes) / frames / kMB, double(st.copies) / frames, st.changing ? ", seen changing" : "");
+          text += std::format(" {:08X}: {:.2f} MB/frame ({:.1f} copies/frame{});", page << 12, double(st.bytes) / frames / kMB, double(st.copies) / frames, st.changing ? ", seen changing" : "");
         }
 
         REXLOG_INFO("[sst-native] perf: texture copies by texture:{} ({} textures; seen changing {:.2f} MB/frame)", text, by_bytes.size(), double(changing_bytes) / frames / kMB);
       }
 
-      if (t.checks_hashed)
-        REXLOG_INFO("[sst-native] perf: UI textures checked by hash: {:.1f}/frame, {:.1f}/frame unchanged (not copied)", double(t.checks_hashed) / frames, double(t.checks_unchanged) / frames);
+      if (t.checks_hashed || t.checks_by_watch)
+      {
+        uint32_t not_watched = 0;
+
+        for (const auto &[page, check] : t.checks)
+          not_watched += check.no_watch ? 1 : 0;
+
+        REXLOG_INFO("[sst-native] perf: UI textures checked by hash: {:.1f}/frame, {:.1f}/frame unchanged (not copied), {:.1f}/frame vouched for by the write watch (not hashed); "
+                    "watch false alarms {:.2f}/frame by their pages, {:.2f}/frame by memory released elsewhere; {} textures not watched now ({} given up on this period){}",
+                    double(t.checks_hashed) / frames, double(t.checks_unchanged) / frames, double(t.checks_by_watch) / frames, double(t.false_alarms_pages) / frames,
+                    double(t.false_alarms_bulk) / frames, not_watched, t.unwatched, t.watch_off ? "; the watch is off for UI textures (it missed a change)" : "");
+      }
+
+      if (t.scans)
+        REXLOG_INFO("[sst-native] perf: texture scans per draw: {:.0f}/frame, {:.0f}% skipped (the same fetch constants as the draw before)", double(t.scans) / frames, 100.0 * double(t.scans_skipped) / double(t.scans));
     }
 
     // Starts the next logging period (session-long values - noisy buffers, hash checks' known contents - are kept)
@@ -114,7 +127,9 @@ namespace sst::native::capture
 
       TextureCapture &t = s.textures;
       t.stats.clear();
-      t.bytes = t.checks_hashed = t.checks_unchanged = 0;
+      t.bytes = t.checks_hashed = t.checks_unchanged = t.checks_by_watch = 0;
+      t.false_alarms_pages = t.false_alarms_bulk = t.unwatched = 0;
+      t.scans = t.scans_skipped = 0;
 
       VertexCapture &v = s.vertices;
       v.stats.clear();
@@ -140,7 +155,7 @@ namespace sst::native::capture
   void LogCapturePerf(State &s)
   {
     CapturePerf &p = s.perf;
-    const int every = REXCVAR_GET(sst_native_log_every);
+    const int every = sst::cvars::native_log_every.Get();
 
     if (!p.period_ticks0)
     {

@@ -1,61 +1,75 @@
-// What the menu hooks share. Private to src/menu.
-//
-// The port's menu changes, by file:
-//   graphics_menu.cpp: startup (settings, first boot), the feature switches (cvars)
-//   video_settings.cpp: the VIDEO settings: rows, presets, sst_settings.ini
-//   video_page.cpp: the VIDEO / KEY BINDINGS page and the pause menu's VIDEO page (the "video" script's natives)
-//   natives.cpp: the script VM's native calls: the port's own natives (group 0x53), and changes to the game's
-//   controls_page.cpp: Settings > CONTROLS: the PlayStation diagram, KEY BINDINGS on Y, VIBRATION greyed for the keyboard
-//   script_start.cpp: scripts starting: the port's scripts in place of the game's (VIDEO, intro, pause menu, main menu)
-//   scene_files.cpp: scene files loading: room to grow, then the port's rows, arrows and wide layouts
-//   menu_texts.cpp: texts the port adds or renames
-//   camera_aspect.cpp: the cameras' aspect ratio
+// Menu source files:
+// - graphics_menu.cpp: startup, settings and feature cvars
+// - video_settings.cpp: VIDEO rows, presets and sst_settings.ini
+// - video_page.cpp: VIDEO, KEY BINDINGS and pause VIDEO natives
+// - natives.cpp: script VM hooks and custom natives (group 0x53)
+// - controls_page.cpp: controller diagrams, KEY BINDINGS and vibration
+// - script_start.cpp: replacement menu and intro scripts
+// - scene_files.cpp: scene loading, custom rows, arrows and wide layouts
+// - menu_texts.cpp: custom text; camera_aspect.cpp: camera aspect ratio
 
 #pragma once
 
 #include "menu/guest.h"
 
-#include <rex/cvar.h>
+#include "platform/cvars.h"
 
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
 
-REXCVAR_DECLARE(bool, sst_graphics_menu);
-REXCVAR_DECLARE(bool, sst_skip_intro);
-REXCVAR_DECLARE(bool, sst_online_play_name);
-REXCVAR_DECLARE(bool, sst_quit_item);
-REXCVAR_DECLARE(bool, sst_language_menu);
-REXCVAR_DECLARE(bool, sst_controls_name);
-REXCVAR_DECLARE(bool, sst_controller_diagram);
-REXCVAR_DECLARE(bool, sst_wide_layouts);
+SST_CVAR_DECLARE(bool, graphics_menu);
+SST_CVAR_DECLARE(bool, skip_intro);
+SST_CVAR_DECLARE(bool, online_play_name);
+SST_CVAR_DECLARE(bool, quit_item);
 
-// Scene natives (thin wrappers around the scene manager 0x82DB4370): r3 result, r5 values, r6 types, r7 count
+namespace sst::menu
+{
+  // Phones: QUICK PLAY replaces QUIT (graphics_menu.cpp)
+  bool QuickPlayRow();
+
+  // Extra main menu row (QUIT or QUICK PLAY)
+  inline bool ExtraMainMenuRow()
+  {
+    return sst::cvars::quit_item.Get() || QuickPlayRow();
+  }
+}
+
+SST_CVAR_DECLARE(bool, language_menu);
+SST_CVAR_DECLARE(bool, extras_menu); // EXTRAS: replaces SAVE / LOAD on phones, above it on desktop
+SST_CVAR_DECLARE(bool, controls_name);
+SST_CVAR_DECLARE(bool, controller_diagram);
+SST_CVAR_DECLARE(bool, wide_layouts);
+
+// Scene natives (manager 0x82DB4370): r3 result, r5 values, r6 types, r7 count
 extern "C" void sub_82282BB8(PPCContext &__restrict, uint8_t *); // 4:4 show (object)
 extern "C" void sub_82282C28(PPCContext &__restrict, uint8_t *); // 4:5 hide (object)
 extern "C" void sub_82282AA0(PPCContext &__restrict, uint8_t *); // 4:10 animate (object, from label, to label, flags)
 extern "C" void sub_82283318(PPCContext &__restrict, uint8_t *); // 4:18 alpha (object, 0-255)
-extern "C" void sub_82582110(PPCContext &__restrict, uint8_t *); // scenes 0x82DB4370, object hash -> object (+0xB: alpha)
+extern "C" void sub_8227DBB8(PPCContext &__restrict, uint8_t *); // 9:85 get main pad vibration (pad +76)
+extern "C" void sub_8227DC70(PPCContext &__restrict, uint8_t *); // 9:86 set vibration and saved value
+extern "C" void sub_82582110(PPCContext &__restrict, uint8_t *); // Scene manager 0x82DB4370: hash -> object (+0xB: alpha)
 
 namespace sst::menu
 {
-  // Script hashes (lookup2 of the script's name)
-  constexpr uint32_t kVideoScript = 0x4B585196;       // "video": the port's VIDEO page replaces it
-  constexpr uint32_t kSettingsScript = 0x10701090;    // "options_settings": the Settings list
+  // Script name hashes (lookup2)
+  constexpr uint32_t kVideoScript = 0x4B585196;       // "video": replaced VIDEO page
+  constexpr uint32_t kSettingsScript = 0x10701090;    // "options_settings": Settings list
   constexpr uint32_t kControllerScript = 0x5ABCAE69;  // "controller": Settings > CONTROLLER
-  constexpr uint32_t kSplashScript = 0x0ED21739;      // "splash": the boot intro
-  constexpr uint32_t kStartScreenScript = 0x1187AE2B; // "startscreen": the title screen
-  constexpr uint32_t kGeneralScript = 0x0EF38D57;     // "options_general": Settings > GENERAL (the port's list page replaces it)
+  constexpr uint32_t kSplashScript = 0x0ED21739;      // "splash": boot intro
+  constexpr uint32_t kStartScreenScript = 0x1187AE2B; // "startscreen": title screen
+  constexpr uint32_t kSaveLoadScript = 0xECCE342A;    // "saveload": SAVE / LOAD (EXTRAS on phones)
+  constexpr uint32_t kGeneralScript = 0x0EF38D57;     // "options_general": replaced GENERAL page
 
-  // Settings > GENERAL's fifth row (scene_rows.cpp AddGeneralRow; added to SSTMainMenu by scene_files.cpp, used by the page script and video_page.cpp): its bar and value row (shown on GENERAL, hidden on the four-row lists), label and value texts, cursor keys (row 3 -> 4)
+  // GENERAL fifth row: bar, values, text and cursor keys (scene_rows.cpp / scene_files.cpp)
   constexpr uint32_t kGeneralBar = 0x53474E01, kGeneralValues = 0x53474E02, kGeneralLabel = 0x53474E03, kGeneralValue = 0x53474E04;
   constexpr uint32_t kGeneralCursorFrom = 0x53474E10, kGeneralCursorTo = 0x53474E11;
 
-  // The Settings page's list arrows (added to the SSTMainMenu scene by scene_files.cpp, shown by video_page.cpp): objects, their keys
+  // Settings list arrow objects and keys (scene_files.cpp / video_page.cpp)
   constexpr uint32_t kCaretUp = 0x53564301, kCaretDown = 0x53564302, kCaretHide = 0x53564310, kCaretShow = 0x53564311;
 
-  // The port's natives (group 0x53) called by the port's scripts
+  // Custom script natives (group 0x53)
   constexpr uint32_t kNativeGroup = 0x53;
 
   enum Native : uint32_t
@@ -67,18 +81,19 @@ namespace sst::menu
     kValue = 3, // (visible row 0-3) -> text id
 
     kResult = 4,
-    // In-match pause menu's VIDEO page (pause_patch.h)
+
+    // Pause VIDEO page (pause_patch.h)
     kPauseEvent = 5,
     kPauseBegin = 6,
     kPauseLabel = 7,
     kPauseValue = 8,
-    kRestart = 9, // the restart dialog was confirmed
+    kRestart = 9, // Restart confirmed
     kPauseStep = 10,
 
-    // The port's boot intro script (tools/gen_intro_script.py)
-    kIntroBegin = 11, // () forget earlier Start / A presses
-    kIntroSkip = 12,  // (ms) -> 1 on a new Start / A press, or once ms have passed since kIntroTimer (ms > 0)
-    kIntroTimer = 13, // () start the hold timer
+    // Boot intro (tools/gen_intro_script.py)
+    kIntroBegin = 11, // Clear earlier Start / A presses
+    kIntroSkip = 12,  // (ms) -> 1 on new Start / A or timer expiry (ms > 0)
+    kIntroTimer = 13, // Start hold timer
 
     // QUIT (main_menu_quit.h)
     kQuitDialogBegin = 14,
@@ -86,28 +101,40 @@ namespace sst::menu
     kQuit = 16,
     kQuitEscape = 17,
 
-    // The page script's list-agnostic hooks (tools/gen_graphics_script.py): VIDEO or KEY BINDINGS
+    // Shared VIDEO / KEY BINDINGS hooks (tools/gen_graphics_script.py)
     kPageTitle = 18,        // -> title text id
     kPageFrame = 19,        // every frame -> 1: redraw
-    kPageReturnCursor = 20, // -> Settings list cursor + 1 to leave behind
-    kPageReturnScript = 21, // -> script to start on leaving
-    kPageRows = 22,         // -> rows on screen (4, or 5 on GENERAL when its fifth row is in the scene)
-    kPageCursorKey = 23,    // (k) cursor animation after an event: 0 from key, 1 to key; 2 the key of the cursor's row (page start)
-    kRestartCancel = 24,    // the restart dialog was answered NO: the settings that need a restart go back to this run's, the page stays
+    kPageReturnCursor = 20, // Return Settings cursor + 1
+    kPageReturnScript = 21, // Return script on exit
+    kPageRows = 22,         // Visible rows (4, or 5 for GENERAL if available)
+    kPageCursorKey = 23,    // Cursor keys: 0 from, 1 to, 2 current row at start
+    kRestartCancel = 24,    // Cancel restart: restore current-run settings and stay on page
+
+    // QUICK PLAY on phones (main_menu_quit.h)
+    kQuickPlay = 30, // 1: queue QUICK PLAY for next input read; 0: QUIT
+    kMainStepUp = 31,
+    kMainStepDown = 32, // Next category by visual order (QUICK PLAY after MATCH)
+
+    // Pause CONTROLS on phones (pause_patch.h)
+    kPauseTouchNext = 33, // Open TOUCH CONTROLS next
+    kPausePageRow = 34,   // Return row (CONTROLS 2, VIDEO 6)
+
+    // Settings > EXTRAS on desktop (settings_row.h)
+    kSettingsExtrasNext = 35, // Open EXTRAS next
   };
 
   // graphics_menu.cpp:
-  // Guards the VIDEO settings and the page's state (video_settings.h, video_page.cpp)
+  // Guards VIDEO settings and page state
   std::mutex &MenuMutex();
 
-  // Closes the game (QUIT, or after starting the restarted copy)
+  // Quit or exit after launching a restarted copy
   void RequestQuit();
 
   // menu_texts.cpp:
-  // The text id of a string the port shows (made once, kept in guest memory); 0 when the pool is full
+  // Cached guest text ID (0: pool full)
   uint32_t TextId(uint8_t *base, const std::string &text);
 
-  // While up, the game's message boxes these replace show the port's texts
+  // Replace active dialog text with port text
   void SetRestartDialogUp(bool up);
   void SetQuitDialogUp(bool up);
   bool QuitDialogUp();
@@ -115,52 +142,81 @@ namespace sst::menu
   // video_page.cpp:
   namespace page
   {
-    // A page native (kBegin .. kResult, kPause*, kPage*, kRestart): true if it was one
+    // Handle page natives (true if handled)
     bool HandleNative(PPCContext &ctx, const NativeCall &call, uint32_t index);
 
-    // Scene animations the page asked for (played once the native has returned): show / hide an object, or animate it to a key
+    // Scene animations queued until the native returns
     struct Anim
     {
-      uint32_t object, key; // key kAnimShow / kAnimHide, else 4:10 to that key
+      uint32_t object, key; // kAnimShow / kAnimHide, otherwise animate to key (4:10)
     };
 
     constexpr uint32_t kAnimShow = 0, kAnimHide = 1;
     std::vector<Anim> TakeAnims();
 
-    // After the page's per-frame natives (kPageFrame; kPauseEvent, kEvent): RESOLUTION's value grayed while it is more than the monitor can show (video::ResolutionFits), its alpha back otherwise and when the page leaves. Outside the page's lock (it calls scene natives)
+    // Dim unsupported RESOLUTION values; restore on exit or when valid. Call outside page lock.
     void UpdateDims(PPCContext &ctx, uint8_t *base);
 
-    // The pause menu's VIDEO page has its scroll bar up (the rest of the pause menu keeps it hidden)
+    // Show scroll bar only on pause VIDEO page
     bool ScrollBarShown();
 
-    // The pause menu is opening: its VIDEO page is not up (in case the last pause ended without leaving it)
+    // Touch page active within 300 ms (VIDEO, GENERAL, KEY BINDINGS; pause VIDEO)
+    bool TouchPageUp(bool &pause);
+
+    // Queue tap on a row (16:9 layout); true if hit
+    bool TouchTap(float x, float y);
+
+    // Scroll list by rows (negative: up)
+    bool TouchScroll(int rows);
+    bool TouchScrollTo(float f); // Scroll fraction 0-1; false if no bar
+
+    // Touch event per frame (3:6 / kPauseEvent): 0 left, 1 right, 2 up, 3 down, 4 select, 5 back, -1 none
+    int TouchStep();
+    bool ConfirmOffered(); // Not KEY BINDINGS or leaving
+
+    // Reset pause VIDEO state on pause menu entry
     void PauseMenuStarted();
 
-    // The list shows KEY BINDINGS (the VIDEO page script, CONTROLS > Y)
+    // KEY BINDINGS active (CONTROLS > Y)
     bool KeyBindingsUp();
 
-    // CONTROLS left with Y: the next page start is KEY BINDINGS. And: the page it returns to has started
+    // Open KEY BINDINGS after CONTROLS exits via Y; track return page
     void OpenKeyBindingsNext();
 
-    // Settings > GENERAL is starting: the next page start (the VIDEO page script) is the GENERAL list
+    // Open GENERAL next using VIDEO script
     void OpenGeneralNext();
+
+    // Phones: open EXTRAS from SAVE / LOAD row
+    void OpenExtrasNext();
+
+    // Phones: open TOUCH CONTROLS from Settings or pause menu
+    void OpenTouchControlsNext();
+    bool TouchControlsUp();
     void KeyBindingsClosed();
   }
 
   // controls_page.cpp:
   namespace controls
   {
-    // A native the game's scripts call (any group but the port's). True: handled, the original was called
+    // Handle game natives; true if original was called
     bool OnNative(PPCContext &ctx, uint8_t *base, uint32_t id);
 
-    // CONTROLS left with Y (its exit to the Settings list opens KEY BINDINGS instead); cleared when taken
+    // Consume KEY BINDINGS request from CONTROLS (Y)
     bool TakeOpenKeyBindings();
 
-    // Calls a scene native directly, as the dispatcher would (r3 result, r4 kept, r5 values, r6 types, r7 count), not through the dispatcher, which pushes the result on the calling script's stack
+    // Direct scene native: r3 result, r4 kept, r5 values, r6 types, r7 count; bypass VM stack
     void SceneCall(PPCContext &ctx, uint8_t *base, void (*native)(PPCContext &__restrict, uint8_t *), const uint32_t *values, const uint8_t *types, uint32_t count);
     void SceneShow(PPCContext &ctx, uint8_t *base, uint32_t object, bool show);
+    int ObjectAlpha(PPCContext &ctx, uint8_t *base, uint32_t hash); // -1: object not found
+    void SetObjectAlpha(PPCContext &ctx, uint8_t *base, uint32_t hash, uint32_t alpha);
 
-    // A text grayed out (half alpha, as the game grays its Xbox LIVE item), called each frame: the game's own alpha changes (fades, highlights) are followed. With `dim` false it gets its alpha back
+    // Hide objects (alpha 0) or restore saved alpha
+    void FadeObjects(PPCContext &ctx, uint8_t *base, const uint32_t *hashes, size_t count, bool hide);
+
+    // Keep hidden objects at alpha 0 despite animations
+    void KeepFaded(PPCContext &ctx, uint8_t *base, const uint32_t *hashes, size_t count);
+
+    // Dim text to half alpha each frame; restore when dim is false
     struct Dim
     {
       uint32_t hash;
@@ -171,23 +227,102 @@ namespace sst::menu
     void DimText(PPCContext &ctx, uint8_t *base, Dim &d, bool dim);
   }
 
-  // script_start.cpp:
-  // `module` is the in-match pause menu's script (the game's or the port's patched copy)
+  // script_start.cpp: original or patched pause menu module
   bool IsPauseMenuModule(uint32_t module);
 
-  // The patched PauseMenu / main menu scene loaded (or not): the patched scripts need it
+  // Track scene availability for patched scripts
   void SetPauseSceneOk(bool ok);
   void SetQuitSceneOk(bool ok);
+  void SetSettingsSceneOk(bool ok);
 
-  // scene_files.cpp: GENERAL's fifth row is in the main menu scene (else the GENERAL list scrolls on four rows)
+  // scene_files.cpp: GENERAL fifth row available (otherwise scroll four rows)
   bool GeneralRowOk();
 
-  // camera_aspect.cpp:
-  // The cameras' aspect (16:9 in the game's 4:3 mode: its cameras are already 4:3)
+  // scene_files.cpp: phone main menu zoom (1: none); MainMenuUnzoom maps taps back
+  constexpr uint32_t kMainMenuPage = 0x83D07B85, kMainMenuZoomGroup = 0x51554A00;
+  constexpr float kMainMenuZoomPivotX = 0.0f, kMainMenuZoomPivotY = 0.12f;
+  constexpr float kMainMenuTextDx = 0.085f;   // Phone label and cursor shift left (layout units)
+  constexpr float kMainMenuScissorDx = 0.04f; // Widen phone row scissors for larger labels
+  constexpr uint32_t kMainMenuBall = 0xB7980805, kMainMenuCategoryPage = 0xEC1E7D83;
+  void SetMainMenuZoom(float zoom);
+  void SetMainMenuSpacing(float spacing); // Phone SpacePage spacing for hit tests
+  float MainMenuSpacing();
+  float MainMenuZoom();
+
+  // scene_files.cpp: phone pause menu zoom (1: none); PauseUnzoom maps taps back
+  constexpr uint32_t kPausePage = 0x1A29A09F, kPauseZoomGroup = 0x53560070;
+  struct PauseZoomInfo
+  {
+    float zoom = 1.0f, px = 0.5f, py = 0.5f;
+  };
+  void SetPauseZoom(float zoom, float px, float py);
+  PauseZoomInfo PauseZoom();
+
+  inline void PauseUnzoom(float &x, float &y)
+  {
+    const PauseZoomInfo z = PauseZoom();
+    x = z.px + (x - z.px) / z.zoom;
+    y = z.py + (y - z.py) / z.zoom;
+  }
+
+  inline void MainMenuUnzoom(float &x, float &y)
+  {
+    const float z = MainMenuZoom();
+    x = kMainMenuZoomPivotX + (x - kMainMenuZoomPivotX) / z;
+    y = kMainMenuZoomPivotY + (y - kMainMenuZoomPivotY) / z;
+  }
+
+  // Camera aspect (16:9 in game 4:3 mode; cameras already 4:3)
   float CameraAspect();
-  // Writes the boot aspect into the game's camera aspect constant (base null: only the hooks' value)
+
+  // Set boot camera aspect (null base: hooks only)
   void ApplyCameraAspect(uint8_t *base);
 
-  // scene_files.cpp; the game started wider than 16:9 (and the wide layouts are on)
+  // scene_files.cpp: wide layouts enabled at boot above 16:9
   bool WideLayouts();
+}
+
+namespace sst::menu::results
+{
+  // Phone results menu scale about its centre (Results.DAT)
+  float MenuScale();
+}
+
+// Phone row scaling (scene_files.cpp / touch_menus.cpp)
+namespace sst::menu::listrows
+{
+  // Message box rows: grow one or two options upward from the last row bottom
+  constexpr float kMsgBoxRow0 = 0.522f, kMsgBoxPitch = 0.056f, kMsgBoxRowH = 0.0534f;
+  float MsgBoxRowScale(int count);
+
+  // Drawn top of row i of count
+  float MsgBoxRowTop(int count, int i);
+
+  // Mission and ball game tile scales about their centres (challsel.dat / ballgames.dat)
+  float MissionRowScale();
+  float BallRowScale();
+}
+
+// Super Monkey Ball timer pill key Y values (bghuds.dat, scene_files.cpp)
+namespace sst::menu::balltimer
+{
+  struct KeyY
+  {
+    uint32_t hash, addr; // Object hash and guest key Y address
+    float y;             // Original Y under GOAL bar
+  };
+
+  const std::vector<KeyY> &Keys();
+}
+
+namespace sst::menu::charselect
+{
+  // Phone character select portrait / strip scale (CharSelect.DAT group 886618A3) about kPivotX / kPivotY
+  constexpr float kPivotX = 0.443f, kPivotY = 0.841f;
+  float Scale();
+  inline float MapX(float x) { return kPivotX + (x - kPivotX) * Scale(); }
+
+  // Shift scaled strip down to preserve portrait bottoms
+  float NudgeY();
+  inline float MapY(float y) { return kPivotY + (y - kPivotY) * Scale() + NudgeY(); }
 }

@@ -1,4 +1,4 @@
-// The working state of one draw (Renderer::Draw's steps, renderer_draw.cpp and renderer_debug.cpp)
+// The working state of one draw
 
 #pragma once
 
@@ -24,8 +24,12 @@ namespace sst::native
     // Render target: the guest colour surface and whether it gets its own host texture
     uint32_t rt0 = 0;
     bool rt_mode = false;
+    bool rigid_probe = false;     // (diagnostics: the same test on a player's draw, which must find several bones)
+    bool rigid_check = false;     // (SHADOWS MEDIUM on OutRun / Monkey Ball courts: a skinned caster from the court's data - NPCs cast, rigid tree pieces don't)
+    bool court_dark = false;      // (COURT SHADOWS OFF: drawn at sst_court_shadowless_light through the blend constant)
+    D3D12_VIEWPORT viewport = {}; // (as set for the draw)
 
-    // Primitive type: host topology; TRIFAN / QUADLIST are converted to triangle lists, RECTLIST gets its 4th corners on the CPU
+    // Primitive type: TRIFAN / QUADLIST become triangle lists; RECTLIST gets its 4th corners on the CPU
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
     bool rect_list = false, convert = false;
@@ -40,8 +44,9 @@ namespace sst::native
     struct HostElement
     {
       FetchElement fetch;
-      int stream;          // -1: reads zeros
-      uint32_t fetch_addr; // instruction index of the controlling full vfetch
+      int stream;           // -1: reads zeros
+      uint8_t usage = 0xFF; // the shader input's usage (2: blend indices)
+      uint32_t fetch_addr;  // instruction index of the controlling full vfetch
     };
 
     FetchStream fetch_streams[kMaxStreams];
@@ -72,7 +77,8 @@ namespace sst::native
     uint32_t vmin = 0, vmax = 0;
     const uint8_t *ib_src = nullptr; // guest index data (late-write check)
     size_t ib_src_bytes = 0;
-    GeoEntry *ientry = nullptr; // geometry cache entry of the index data
+    uint32_t index_endian = 0, ib_first = 0; // (model_lod: the index swap mode, and where call.start's index sits in ib_src)
+    GeoEntry *ientry = nullptr;              // geometry cache entry of the index data
     uint64_t ihash = 0;
     bool index_hit = false;
 
@@ -88,6 +94,10 @@ namespace sst::native
     uint32_t first_vertex = 0, vertex_count = 0;
     ResolvedStream resolved[kMaxStreams] = {};
     bool reads_morph = false;
+
+    // Reads last frame's GPU-only morph output, decoded on the GPU (gpu_outputs_prev_): its range, for the CPU fallback
+    bool morph_prev_gpu = false;
+    uint64_t morph_prev_begin = 0, morph_prev_end = 0;
     std::vector<uint32_t> rect_indices; // RECTLIST (4 vertices per rectangle)
 
     // What gets recorded

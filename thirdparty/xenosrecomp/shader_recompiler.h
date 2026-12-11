@@ -8,15 +8,15 @@ struct StringBuffer
     std::string out;
 
     template<class... Args>
-    void print(fmt::format_string<Args...> fmt, Args&&... args)
+    void print(std::format_string<Args...> fmt, Args&&... args)
     {
-        fmt::vformat_to(std::back_inserter(out), fmt.get(), fmt::make_format_args(args...));
+        std::vformat_to(std::back_inserter(out), fmt.get(), std::make_format_args(args...));
     }
 
     template<class... Args>
-    void println(fmt::format_string<Args...> fmt, Args&&... args)
+    void println(std::format_string<Args...> fmt, Args&&... args)
     {
-        fmt::vformat_to(std::back_inserter(out), fmt.get(), fmt::make_format_args(args...));
+        std::vformat_to(std::back_inserter(out), fmt.get(), std::make_format_args(args...));
         out += '\n';
     }
 };

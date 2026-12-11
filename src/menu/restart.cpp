@@ -1,4 +1,4 @@
-// Restarting the game from the VIDEO page
+// Restart the game from the VIDEO page
 
 #include "menu/restart.h"
 
@@ -16,7 +16,9 @@
 #else
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <signal.h>
 #include <spawn.h>
@@ -24,6 +26,14 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
+#endif
 
 extern char **environ;
 #endif
@@ -43,14 +53,14 @@ namespace sst::menu
     if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
       return false;
 
-    std::wstring command_line = GetCommandLineW(); // same arguments
+    std::wstring command_line = GetCommandLineW(); // Preserve arguments
 
-    // Inherited by the new copy: it waits for this process to exit
+    // Pass parent PID so the new process waits for exit
     SetEnvironmentVariableW(kParentVar, std::to_wstring(GetCurrentProcessId()).c_str());
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
-    const BOOL ok = CreateProcessW(exe, command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi); // same working folder
+    const BOOL ok = CreateProcessW(exe, command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi); // Preserve working directory
     SetEnvironmentVariableW(kParentVar, nullptr);
 
     if (!ok)
@@ -98,20 +108,59 @@ namespace sst::menu
   {
     constexpr const char *kParentVar = "SST_RESTART_PARENT";
 
-    // This process's arguments (/proc/self/cmdline: NUL-separated)
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+    // Read arguments (macOS: argv, Linux: /proc/self/cmdline)
     std::vector<std::string> Arguments()
     {
       std::vector<std::string> args;
+#if defined(__APPLE__)
+      const int argc = *_NSGetArgc();
+      char **argv = *_NSGetArgv();
+
+      for (int i = 0; i < argc && argv[i]; ++i)
+        args.emplace_back(argv[i]);
+#else
       std::ifstream file("/proc/self/cmdline", std::ios::binary);
       std::string arg;
 
       while (std::getline(file, arg, '\0'))
         args.push_back(arg);
+#endif
 
       return args;
     }
+
+    // Executable path (macOS: dyld, Linux: /proc/self/exe)
+    std::string ExecutablePath()
+    {
+#if defined(__APPLE__)
+      uint32_t size = 1024;
+      std::string path(size, '\0');
+
+      if (_NSGetExecutablePath(path.data(), &size) != 0) // Resize if needed
+      {
+        path.assign(size, '\0');
+
+        if (_NSGetExecutablePath(path.data(), &size) != 0)
+          return {};
+      }
+
+      path.resize(std::strlen(path.c_str()));
+      return path;
+#else
+      return "/proc/self/exe";
+#endif
+    }
+#endif
   }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // iOS cannot spawn a new process; settings apply on relaunch
+  bool RestartGame()
+  {
+    return false;
+  }
+#else
   bool RestartGame()
   {
     std::vector<std::string> args = Arguments();
@@ -126,13 +175,19 @@ namespace sst::menu
 
     argv.push_back(nullptr);
 
-    // Inherited by the new copy: it waits for this process to exit. Same arguments and working folder
+    // Pass parent PID and preserve arguments and working directory
     setenv(kParentVar, std::to_string(getpid()).c_str(), 1);
     pid_t child = 0;
-    const int rc = posix_spawn(&child, "/proc/self/exe", nullptr, nullptr, argv.data(), environ);
+    const std::string exe = ExecutablePath();
+
+    if (exe.empty())
+      return false;
+
+    const int rc = posix_spawn(&child, exe.c_str(), nullptr, nullptr, argv.data(), environ);
     unsetenv(kParentVar);
     return rc == 0;
   }
+#endif
 
   void WaitForRestartParent()
   {
@@ -159,5 +214,12 @@ namespace sst::menu
       _exit(0); })
         .detach();
   }
+#endif
+
+  // iOS closes the app instead of restarting
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  bool RestartCloses() { return true; }
+#else
+  bool RestartCloses() { return false; }
 #endif
 }

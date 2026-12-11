@@ -1,10 +1,9 @@
-// The menu code's access to the game: guest memory, the script front end's directory, and the script VM's natives. Guest memory is big-endian; `base` is the start of the guest address space (the hooks' `base` argument).
+// The menu code's access to the game: guest memory, the script front end's directory, and the script VM's natives. Guest memory is big-endian; 'base' is the guest address space's start (the hooks' 'base').
 
 #pragma once
 
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include "platform/guest_space.h"
 
 #include <algorithm>
 #include <bit>
@@ -34,7 +33,7 @@ namespace sst::menu
   // A block of the guest's system heap (kept for the session); 0 if none is left
   inline uint32_t GuestAlloc(uint32_t size)
   {
-    auto *memory = rex::system::kernel_memory();
+    auto *memory = sst::GuestSpace();
     return memory ? memory->SystemHeapAlloc(size) : 0;
   }
 
@@ -68,7 +67,7 @@ namespace sst::menu
     return slash == std::string::npos ? s : s.substr(slash + 1);
   }
 
-  // The front end's script directory (front end + 0x488): a binary tree of nodes {+4 left, +8 right, +0x10 name hash, +0x18 module}, as walked by sub_821CCA28. The node for script `hash`, or 0.
+  // The front end's script directory (front end + 0x488): a binary tree {+4 left, +8 right, +0x10 name hash, +0x18 module}, as sub_821CCA28 walks it. The node for script `hash`, or 0
   constexpr uint32_t kScriptDirectory = 0x488, kNodeLeft = 4, kNodeRight = 8, kNodeHash = 0x10, kNodeModule = 0x18;
 
   inline uint32_t FindScriptNode(uint8_t *base, uint32_t front_end, uint32_t hash)
@@ -88,7 +87,7 @@ namespace sst::menu
     return 0;
   }
 
-  // The VM calls a native (sub_821DFBC0) with r3 = its result {u32 value, u32 type}, r4 = the VM, r5 = native id (group << 8 | index), r8 = argument values (u32 each), r9 = argument types (u8 each), r10 = argument count.
+  // The VM calls a native (sub_821DFBC0) with r3 = result {u32 value, u32 type}, r4 = the VM, r5 = id (group << 8 | index), r8 = argument values (u32), r9 = argument types (u8), r10 = argument count.
   enum ValueType : uint8_t
   {
     kNil = 0,

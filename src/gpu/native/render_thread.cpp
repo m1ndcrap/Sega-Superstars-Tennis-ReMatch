@@ -1,14 +1,25 @@
-// Native renderer, exe side: the render thread. It runs the game thread's captured commands on the Renderer, a frame behind at most, and gives each frame's arena back once its commands have run.
+// The render thread: runs the game thread's captured commands on the Renderer, at most a frame behind, and returns each frame's arena once they've run.
 
+#include <typeinfo>
 #include "gpu/native/capture_state.h"
+#include "menu/video_settings.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
 #include <exception>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
-REXCVAR_DECLARE(int32_t, sst_native_log_every);
+SST_CVAR_DECLARE(int32_t, native_log_every);
+
+// (default 0: on the efficiency cores a match frame took ~6 ms instead of ~1.7 and kept switching; 1 / 2 stay for testing)
+SST_CVAR(int32_t, render_qos, 0, "Render thread QoS (Apple): 0 user-interactive (performance cores), 1 on phones utility (efficiency cores, back to 0 if a frame needs more), 2 always utility");
 
 namespace sst::native::capture
 {
@@ -42,7 +53,7 @@ namespace sst::native::capture
 
   namespace
   {
-    // Brings the render thread's copy of the device block up to this command (every command, run or not, so it stays in step with the game thread's)
+    // Brings the render thread's copy of the device block up to this command (every command, run or not, to stay in step with the game thread)
     void ApplyDevice(State &s, const Command &c)
     {
       if (!c.dev_addr)
@@ -91,11 +102,15 @@ namespace sst::native::capture
         break;
 
       case Command::kClear:
-        s.renderer.Clear(base, c.device, c.flags, c.color, c.z, c.stencil);
+        if (!s.renderer.SkippingFrame())
+          s.renderer.Clear(base, c.device, c.flags, c.color, c.z, c.stencil);
+
         break;
 
       case Command::kResolve:
-        s.renderer.Resolve(base, c.resolve);
+        if (!s.renderer.SkippingFrame())
+          s.renderer.Resolve(base, c.resolve);
+
         break;
 
       case Command::kEvent:
@@ -111,7 +126,7 @@ namespace sst::native::capture
         SetGuestOverlays(nullptr, 0);
         s.renderer.EndFrame();
         const uint64_t frame = s.renderer.frames();
-        const int every = REXCVAR_GET(sst_native_log_every);
+        const int every = sst::cvars::native_log_every.Get();
 
         if (frame == 1 || (every > 0 && frame % uint64_t(every) == 0))
         {
@@ -128,6 +143,19 @@ namespace sst::native::capture
 
     void RenderThreadMain(State *s)
     {
+#if defined(__APPLE__)
+      // macOS: the user-interactive QoS class keeps the render thread on the performance cores (a new thread starts at the default class)
+      // sst_render_qos 1 (phones): start at the utility class (efficiency cores); back to user-interactive past 6 ms average over 120 frames or 8 frames over 14 ms
+      const int qos_mode = std::clamp(sst::cvars::render_qos.Get(), 0, 2);
+      bool efficient = qos_mode == 2 || (qos_mode == 1 && sst::menu::video::kPhone);
+      pthread_set_qos_class_self_np(efficient ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
+
+      if (efficient)
+        REXLOG_INFO("[sst-native] render thread: utility QoS (the efficiency cores; sst_render_qos {})", qos_mode);
+
+      double frame_busy_ms = 0, window_busy_ms = 0;
+      uint32_t window_frames = 0, slow_frames = 0;
+#endif
       CommandQueue &q = s->queue;
 
       for (;;)
@@ -147,6 +175,10 @@ namespace sst::native::capture
           q.batches.pop_front();
         }
 
+#if defined(__APPLE__)
+        const auto busy_from = std::chrono::steady_clock::now();
+#endif
+
         {
           std::lock_guard lock(s->mutex);
           const bool active = g_active.load(std::memory_order_acquire);
@@ -160,6 +192,56 @@ namespace sst::native::capture
           }
         }
 
+#if defined(__APPLE__)
+        frame_busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - busy_from).count();
+
+        // (back to the efficiency cores once 600 frames, ~10 s, average under 3 ms busy)
+        if (batch.arena && qos_mode == 1 && sst::menu::video::kPhone)
+        {
+          window_busy_ms += frame_busy_ms;
+          slow_frames += frame_busy_ms > 14.0;
+          ++window_frames;
+
+          if (efficient && (window_frames == 120 || slow_frames >= 8))
+          {
+            const double avg = window_busy_ms / window_frames;
+
+            if (avg > 6.0 || slow_frames >= 8)
+            {
+              efficient = false;
+              pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+              static int s_logged = 0;
+
+              if (s_logged++ < 16)
+                REXLOG_INFO("[sst-native] render thread: user-interactive QoS for now - {:.2f} ms busy a frame on average, {} frames over 14 ms", avg, slow_frames);
+            }
+
+            window_busy_ms = 0;
+            window_frames = slow_frames = 0;
+          }
+          else if (!efficient && window_frames == 600)
+          {
+            const double avg = window_busy_ms / window_frames;
+
+            if (avg < 3.0 && slow_frames == 0)
+            {
+              efficient = true;
+              pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+              static int s_logged = 0;
+
+              if (s_logged++ < 16)
+                REXLOG_INFO("[sst-native] render thread: back to utility QoS - {:.2f} ms busy a frame on average over 600 frames", avg);
+            }
+
+            window_busy_ms = 0;
+            window_frames = slow_frames = 0;
+          }
+        }
+
+        if (batch.arena)
+          frame_busy_ms = 0;
+#endif
+
         if (batch.arena)
         {
           batch.arena->Reset();
@@ -172,7 +254,7 @@ namespace sst::native::capture
     }
   }
 
-  // A C++ exception escaping a command (std::bad_alloc / length_error from a draw whose guest data was garbage, e.g. freed while queued) would end the process without a crash report: log it, skip the command and carry on
+  // A C++ exception escaping a command (bad_alloc / length_error from garbage guest data) would end the process without a crash report: log it, skip the command, carry on
   void Execute(State &s, const Command &c)
   {
     try
@@ -186,7 +268,7 @@ namespace sst::native::capture
       static std::atomic<uint32_t> logged{0};
 
       if (logged.fetch_add(1) < 20)
-        REXLOG_ERROR("[sst-native] command {} failed and was skipped: {} (draw: prim {} indexed {} start {} count {} base vertex {} UP {:08X})", int(c.kind), e.what(), c.draw.prim, c.draw.indexed, c.draw.start, c.draw.count, c.draw.base_vertex, c.draw.up_data);
+        REXLOG_ERROR("[sst-native] command {} failed and was skipped: {} [{}] (draw: prim {} indexed {} start {} count {} base vertex {} UP {:08X})", int(c.kind), e.what(), typeid(e).name(), c.draw.prim, c.draw.indexed, c.draw.start, c.draw.count, c.draw.base_vertex, c.draw.up_data);
     }
     catch (...)
     {
@@ -207,7 +289,7 @@ namespace sst::native::capture
     {
       q.arenas.push_back(std::make_unique<Arena>());
 
-      // A frame's copies take ~15-20 MB: allocate (and touch) them up front so the game thread doesn't page-fault fresh chunks mid-match
+      // A frame's copies take ~15-20 MB: allocated and touched up front so the game thread doesn't page-fault fresh chunks mid-match
       q.arenas.back()->Alloc(size_t(32) << 20);
       q.arenas.back()->Reset();
       q.free_arenas.push_back(q.arenas.back().get());

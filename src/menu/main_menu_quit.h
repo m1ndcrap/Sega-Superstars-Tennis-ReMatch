@@ -1,4 +1,4 @@
-// sst_rematch - QUIT: a seventh main menu category, below OPTIONS
+// Main menu: QUIT / QUICK PLAY category
 
 #pragma once
 
@@ -14,23 +14,32 @@ namespace sst::menu::quit
 
   constexpr uint32_t kScriptHash = 0x9E754704; // lookup2("mainmenu")
 
-  // Scene objects and keyframe labels of the new row
+  // Scene objects and keyframe labels
   constexpr uint32_t kParent = 0x51554900, kRow = 0x51554901, kHighlight = 0x51554902, kFirstChild = 0x51554910;
   constexpr uint32_t kBarLabel = 0x51554920, kOptionsFrom = 0x51554921, kOptionsTo = 0x51554922;
-  constexpr uint32_t kAction = 0x51554930; // its entry in the action table (never matched by the game)
+  constexpr uint32_t kAction = 0x51554930; // Custom action table entry
 
-  // Texts (resolved by the port's text hook)
+  // Text hook IDs
   constexpr uint32_t kTextLabel = 0x5354FF10;       // "QUIT"
-  constexpr uint32_t kTextDescription = 0x5354FF11; // shown under the menu
+  constexpr uint32_t kTextDescription = 0x5354FF11; // Menu description
 
-  // The game's YES / NO message "RETURN TO ONLINE MENU": texts swapped while the quit dialog is up
+  // Reuse the RETURN TO ONLINE MENU dialog with custom text
   constexpr uint32_t kMessage = 0x3AE99363;
   constexpr uint32_t kMessageBody = 0x0DFACC62, kMessageTitle = 0x252270C9;
 
-  // Natives (group 0x53) the added function calls
+  // Native IDs (group 0x53)
   constexpr uint32_t kNativeDialogBegin = 14, kNativeDialogEnd = 15, kNativeQuit = 16;
-  constexpr uint32_t kNativeEscape = 17; // (menu level) -> 1: Esc was pressed on the category list (level 1); called every frame
+  constexpr uint32_t kNativeEscape = 17;    // Detect Esc on category list (level 1)
+  constexpr uint32_t kNativeQuickPlay = 30; // 1: quick play (phones), 0: quit dialog
 
-  // The patched "mainmenu" module, or nullopt (error says why)
+  // Quick play event (Square / X, mainmenu 029c2)
+  constexpr uint32_t kQuickPlayEvent = 0x607A3C22;
+
+  // Phones: navigation order with QUICK PLAY after MATCH
+  constexpr uint32_t kNativeStepUp = 31, kNativeStepDown = 32;
+  constexpr int kVisualOrder[7] = {0, 1, 6, 2, 3, 4, 5};
+
+  // Patch mainmenu; nullopt on failure. after_match inserts the row after MATCH.
   std::optional<Bytes> PatchScript(const uint8_t *module, size_t size, std::string &error);
+  std::optional<Bytes> PatchScript(const uint8_t *module, size_t size, std::string &error, bool after_match);
 }

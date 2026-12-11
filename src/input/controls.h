@@ -6,9 +6,9 @@
 #include <memory>
 #include <string>
 
-namespace rex::system
+namespace rex
 {
-  class IInputSystem;
+  class IModule;
 }
 
 namespace sst::input
@@ -20,13 +20,13 @@ namespace sst::input
     kKeyboard = 2,
   };
 
-  // Keyboard on, SST's key layout: only for settings not given on the command line / in the config
+  // SST's key layout and the keyboard's player (sst_keys.ini), as defaults: the config file and the command line win (App::OnConfigure)
   void ApplyDefaults();
 
-  // The SDK's default input system (SDL or XInput pads, keyboard, NOP fallback) with device tracking
-  std::unique_ptr<rex::system::IInputSystem> CreateInputSystem(bool tool_mode);
+  // The "sst" input driver's module (hid.drivers = sst): every player's pad is one device, merged from the SDK's pad drivers (SDL3, XInput), the keyboard and touch, so the port decides who plays on which slot
+  rex::IModule &DriverModule();
 
-  // Kind of device last used (any button, trigger or stick past the dead zone); before any input, the first pad connected (keyboard when there is none). --sst_prompts forces a style
+  // Kind of device last used (any button, trigger or stick past the dead zone); before any input, the first pad connected (keyboard if none). --sst_prompts forces a style
   PromptStyle CurrentPromptStyle();
 
   // Count of Start / A presses on any device (keyboard: Enter, K, Esc), for skipping the intro
@@ -36,8 +36,15 @@ namespace sst::input
   void SetInMatch(bool in_match); // from the front-end's script starts (HUD scripts: match; menu scripts: not)
   bool InMatch();
   void MainMenuFrame(bool category_list); // every main menu frame: on its category list or not
+  bool TitleScreenUp();
   void SetTitleScreen(bool up);           // the title screen ("startscreen") is up: a Start press from a device on another slot moves it to slot 1 first (the game's 1P must be the profile's slot)
   void PauseMenuFrame();                  // every frame the in-match pause menu reads input (Esc: back instead of pause)
+  bool PauseMenuUp();                     // in a match, with the pause menu reading input (in the last 250 ms), or opening / fading out
+  void PauseMenuNative(uint32_t id);                 // any native of the pause menu's script (its opening and fade-out too)
+  void PauseMenuClosing();                // the pause menu's closing animation started
+  int64_t PauseMenuLastNativeMs();        // (diagnostics) the pause script's last native but its wait loop's, and its id
+  uint32_t PauseMenuLastNativeId();
+  int64_t PauseMenuLastMs();              // steady clock ms the pause menu was last up (0: never)
   void SetDialogUp(bool up);              // the port's YES / NO box (Esc = B = NO)
   uint32_t EscapePresses();               // Esc presses counted on the main menu's category list
 

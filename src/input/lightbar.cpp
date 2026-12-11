@@ -1,13 +1,12 @@
-// sst_rematch - PlayStation pad lightbars in the player's colour
+// PlayStation pad lightbars in the player's colour
 
 #include "input/lightbar.h"
 
 #include "input/controls.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
+#include "platform/guest_space.h"
 
 #include <algorithm>
 #include <array>
@@ -30,7 +29,7 @@
 #include <setupapi.h>
 #endif
 
-REXCVAR_DEFINE_BOOL(sst_lightbar, true, "SST", "PlayStation pads: lightbar in the player's colour (1P blue, 2P red, 3P yellow, 4P green)");
+SST_CVAR(bool, lightbar, true, "PlayStation pads: lightbar in the player's colour (1P blue, 2P red, 3P yellow, 4P green)");
 
 namespace sst::input
 {
@@ -47,16 +46,15 @@ namespace sst::input
     struct Pad
     {
       uint16_t product = 0;
-      bool bluetooth = false;
       uint32_t slot = 0;
       uint32_t player = 0;
     };
 
-    // The game's players in a match: a global object (0x82DB7F08) -> +0x20: four player objects -> +0x1C0: the pad (XInput user) the player uses. Native 9:193 (player -> pad) reads the same table. Array index = player number. -1: not readable (or not a pad)
+    // The game's players in a match: global 0x82DB7F08 -> +0x20 four player objects -> +0x1C0 the XInput user (as native 9:193 reads). Index = player number; -1: not readable or not a pad
     std::array<int, 4> GamePlayerPads()
     {
       std::array<int, 4> out{-1, -1, -1, -1};
-      auto *memory = rex::system::kernel_memory();
+      auto *memory = sst::GuestSpace();
 
       if (!memory || !InMatch())
         return out;
@@ -101,15 +99,6 @@ namespace sst::input
     std::map<std::wstring, bool> setup_done; // DualSense paths whose lightbar was released (cleared when pads come or go; worker thread)
     bool g_redo_setup = false;
     bool g_thread_started = false;
-
-    uint16_t Hex16Le(const std::string &guid, size_t at)
-    {
-      if (guid.size() < at + 4)
-        return 0;
-
-      const unsigned v = unsigned(std::stoul(guid.substr(at, 4), nullptr, 16));
-      return uint16_t((v >> 8) | ((v & 0xFF) << 8));
-    }
 
     bool IsDualSense(uint16_t pid) { return pid == 0x0CE6 || pid == 0x0DF2; }
     bool IsDualShock4(uint16_t pid) { return pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0; }
@@ -204,7 +193,7 @@ namespace sst::input
       return out;
     }
 
-    // setup (DualSense): instead of a colour, release the lightbar from the pad's own connection animation ("light out", as the Linux driver does once per connection); until then a Bluetooth pad that SDL has not set up yet keeps its own blue
+    // setup (DualSense): release the lightbar from the pad's connection animation ("light out", as the Linux driver does) instead of a colour; until then an unset Bluetooth pad keeps its blue
     bool WriteLightbar(const HidPad &pad, Rgb c, bool setup = false)
     {
       HANDLE h = CreateFileW(pad.path.c_str(), GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -294,7 +283,7 @@ namespace sst::input
         pads = g_pads;
       }
 
-      if (pads.empty() || !REXCVAR_GET(sst_lightbar))
+      if (pads.empty() || !sst::cvars::lightbar.Get())
         return;
 
       // In a match: the game's player numbers (whichever player reads the pad's slot)
@@ -327,14 +316,14 @@ namespace sst::input
       }
 
       const std::vector<HidPad> hid = EnumerateSonyPads();
-      // Pair each SDK pad with a HID device of the same model and bus, both in connection order
+      // Pair each SDK pad with a HID device of the same model, both in connection order
       std::vector<bool> used(hid.size(), false);
       std::sort(pads.begin(), pads.end(), [](const Pad &a, const Pad &b)
                 { return a.player < b.player; });
 
       for (const Pad &p : pads)
         for (size_t i = 0; i < hid.size(); ++i)
-          if (!used[i] && hid[i].product == p.product && hid[i].bluetooth == p.bluetooth)
+          if (!used[i] && hid[i].product == p.product)
           {
             used[i] = true;
             const Rgb c = kPlayerColours[p.player & 3];
@@ -351,7 +340,7 @@ namespace sst::input
             if (auto [it, added] = logged.emplace(hid[i].path, p.player); added || it->second != p.player)
             {
               it->second = p.player;
-              REXLOG_INFO("[sst-input] lightbar: {} pad ({}) is {}P{}", IsDualSense(p.product) ? "DualSense" : "DualShock 4", p.bluetooth ? "Bluetooth" : "USB", p.player + 1, ok ? "" : " - write failed");
+              REXLOG_INFO("[sst-input] lightbar: {} pad ({}) is {}P{}", IsDualSense(p.product) ? "DualSense" : "DualShock 4", hid[i].bluetooth ? "Bluetooth" : "USB", p.player + 1, ok ? "" : " - write failed");
             }
 
             break;
@@ -370,7 +359,7 @@ namespace sst::input
                       { return g_change != seen; });
           seen = g_change;
         }
-        // SDL sets its own lightbar colour when it opens a pad and again later (Bluetooth pads switch to SDL's full reports on the first rumble, as pads come and go): apply after it, then keep re-applying every few seconds while PlayStation pads are connected
+        // SDL sets its own lightbar colour when it opens a pad and again later: apply after it, then re-apply every few seconds while PlayStation pads are connected
         for (int ms = 400;; ms = 2500)
         {
           std::unique_lock lock(g_mutex);
@@ -397,17 +386,15 @@ namespace sst::input
 #if defined(_WIN32)
     std::vector<Pad> list;
 
-    for (const auto &[guid, slot, player] : pads)
+    for (const LightbarPad &pad : pads)
     {
-      // SDL GUID: bus (LE16) at hex 0, vendor at hex 8, product at hex 16
-      if (guid.size() < 20 || Hex16Le(guid, 8) != 0x054C)
+      if (pad.vendor != 0x054C)
         continue;
 
       Pad p;
-      p.product = Hex16Le(guid, 16);
-      p.bluetooth = Hex16Le(guid, 0) == 0x0005;
-      p.slot = slot;
-      p.player = player;
+      p.product = pad.product;
+      p.slot = pad.slot;
+      p.player = pad.number;
 
       if (IsDualSense(p.product) || IsDualShock4(p.product))
         list.push_back(p);

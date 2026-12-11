@@ -1,5 +1,4 @@
-// The value formats the CPU shader interpreter (cpu_shader.h) reads and writes: float bits with denormals flushed (as the Xenos ALU), Xbox 360 halves, the GPU's endian swaps, and the memory-export stream formats.
-// Derived from Xenia's ShaderInterpreter and memexport translators (copyright 2022 Ben Vanik, all rights reserved, released under the BSD license (ReXGlue SDK adaptation by Tom Clay, 2026))
+// Value formats the CPU interpreter reads and writes: floats with denormals flushed, Xbox 360 halves, endian swaps, memory-export formats. Derived from Xenia's ShaderInterpreter and memexport translators (copyright 2022 Ben Vanik, BSD license; ReXGlue SDK adaptation by Tom Clay, 2026)
 
 #pragma once
 
@@ -34,7 +33,7 @@ namespace sst::native::cpu_shader
 
   inline float Saturate(float v) { return std::min(1.0f, std::max(0.0f, v)); }
 
-  // Every write into a temp register goes through here: the values are stored with denormals flushed, which is what every read of them wants (FlushDenormal on read, as D3D9 / the Xenos ALU does), so unmodified operands can be read in place.
+  // Every temp register write goes through here: stored with denormals flushed (as every read wants), so unmodified operands can be read in place.
   inline void StoreTemp(float *__restrict dst, const float *__restrict src, uint32_t n)
   {
     for (uint32_t l = 0; l < n; ++l)
@@ -45,7 +44,7 @@ namespace sst::native::cpu_shader
     }
   }
 
-  // Xbox 360 half (no inf / NaN: exponent 31 is an ordinary exponent) -> float bits; the same values as vertex_format's HalfToFloat table, computed (a 256 KB table costs a cache miss per lookup)
+  // Xbox 360 half (no inf / NaN) -> float bits, computed (a 256 KB table costs a cache miss per lookup)
   inline uint32_t HalfToFloatBits(uint32_t h)
   {
     const uint32_t sign = (h & 0x8000u) << 16, a = h & 0x7FFFu;
@@ -55,7 +54,7 @@ namespace sst::native::cpu_shader
     return sign | (normal & is_normal) | (subnormal & ~is_normal);
   }
 
-  // Float -> IEEE half (round to nearest even), as Xenia's memexport does (standard half, not the Xbox extended range).
+  // Float -> IEEE half (round to nearest even), as Xenia's memexport does.
   inline uint16_t FloatToHalf(float value)
   {
     const uint32_t f = AsUint(value);

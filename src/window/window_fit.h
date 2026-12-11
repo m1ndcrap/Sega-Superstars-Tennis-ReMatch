@@ -4,7 +4,7 @@
 
 namespace rex::ui
 {
-  class Window;
+  class IUISystem;
 }
 
 namespace sst::window
@@ -17,12 +17,12 @@ namespace sst::window
     float aspect = 16.0f / 9.0f; // the aspect ratio the picture is shown at
   };
 
-  // UI thread. Puts the window in or out of borderless fullscreen and reads its monitor's size. Windowed: locks dragging to 'aspect' and, when the resolution or the aspect changed since it last sized the window (or it never has), sizes the window, shrunk to fit the screen and centred on it.
-  void Apply(rex::ui::Window &window, const Request &request);
+  // UI thread: puts the window in or out of borderless fullscreen and reads its monitor's size. Windowed: locks dragging to 'aspect' and, when the resolution or aspect changed (or never sized), sizes and centres the window to fit the screen
+  void Apply(rex::ui::IUISystem &ui, const Request &request);
 
   // The internal resolution in lines while windowed with sst_window_resolution on like the height of the picture in the window (the window less any letterbox), once the size has stayed the same for a moment (no new targets every frame of a drag) or else 0 (RESOLUTION applies).
   int RenderLines();
 
-  // Any thread: the tallest picture (in lines) at 'aspect' the window's monitor can show like its full height, or its width / aspect when that is less, windowed or fullscreen, so the VIDEO page can gray out RESOLUTION values that cannot fit. 0: no limit (the monitor is not known yet).
+  // Any thread: the tallest picture (lines) at 'aspect' the window's monitor can show (its height, or width / aspect when less), so the VIDEO page can grey out RESOLUTION values that don't fit. 0: monitor not known yet
   int MaxLines(float aspect);
 }

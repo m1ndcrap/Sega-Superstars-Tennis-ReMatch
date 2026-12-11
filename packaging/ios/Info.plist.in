@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>sst_rematch</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.sstrematch.sst-rematch</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>SST Rematch</string>
+  <key>CFBundleDisplayName</key>
+  <string>SST Rematch</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@SST_VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@SST_VERSION@</string>
+  <key>CFBundleSupportedPlatforms</key>
+  <array>
+    <string>iPhoneOS</string>
+  </array>
+  <key>DTPlatformName</key>
+  <string>iphoneos</string>
+  <key>DTSDKName</key>
+  <string>iphoneos@SST_SDK_VERSION@</string>
+  <key>DTPlatformVersion</key>
+  <string>@SST_SDK_VERSION@</string>
+  <key>MinimumOSVersion</key>
+  <string>@SST_MIN_IOS@</string>
+  <key>LSRequiresIPhoneOS</key>
+  <true/>
+  <key>UIDeviceFamily</key>
+  <array>
+    <integer>1</integer>
+    <integer>2</integer>
+  </array>
+  <key>UIRequiredDeviceCapabilities</key>
+  <array>
+    <string>arm64</string>
+    <string>metal</string>
+  </array>
+  <!-- Without a launch screen iOS runs the app letterboxed at an old iPhone's resolution -->
+  <key>UILaunchScreen</key>
+  <dict/>
+  <key>UIRequiresFullScreen</key>
+  <true/>
+  <key>UIStatusBarHidden</key>
+  <true/>
+  <key>UISupportedInterfaceOrientations</key>
+  <array>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+  </array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+  </array>
+  <!-- The app's Documents folder in the Files app (On My iPhone > SST Rematch) and in Finder: the game goes in Documents/assets, and the logs, settings and saves are there too -->
+  <key>UIFileSharingEnabled</key>
+  <true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <true/>
+  <key>GCSupportsControllerUserInteraction</key>
+  <true/>
+  <key>GCSupportsGameMode</key>
+  <true/>
+  <key>UIApplicationSupportsIndirectInputEvents</key>
+  <true/>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Bluetooth is used for game controllers.</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.sports-games</string>
+  <key>ITSAppUsesNonExemptEncryption</key>
+  <false/>
+  <key>CFBundleIcons</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict>
+      <key>CFBundleIconFiles</key>
+      <array>
+        <string>AppIcon60x60</string>
+      </array>
+    </dict>
+  </dict>
+  <key>CFBundleIcons~ipad</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict>
+      <key>CFBundleIconFiles</key>
+      <array>
+        <string>AppIcon60x60</string>
+        <string>AppIcon76x76</string>
+      </array>
+    </dict>
+  </dict>
+</dict>
+</plist>

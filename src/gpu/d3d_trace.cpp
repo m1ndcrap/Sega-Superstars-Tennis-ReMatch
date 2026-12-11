@@ -2,12 +2,12 @@
 
 #include "gpu/native/native.h"
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include "platform/paths.h"
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-#include <rex/system/xmemory.h>
+#include <rex/ppc/recompiled_code.h>
+#include "platform/guest_space.h"
 
 #include <array>
 #include <atomic>
@@ -23,14 +23,14 @@
 #include <string>
 #include <unordered_map>
 
-REXCVAR_DEFINE_BOOL(sst_d3d_trace, false, "SST", "Trace Xbox D3D calls (pass-through hooks) and log per-frame stats");
-REXCVAR_DEFINE_INT32(sst_d3d_trace_calls, 4, "SST", "Log arguments of the first N calls of each traced D3D function");
-REXCVAR_DEFINE_INT32(sst_d3d_trace_every, 600, "SST", "Print a D3D call summary every N frames while tracing");
-REXCVAR_DEFINE_BOOL(sst_dump_shaders, false, "SST", "Dump every unique shader container passed to Create*Shader");
+SST_CVAR(bool, d3d_trace, false, "Trace Xbox D3D calls (pass-through hooks) and log per-frame stats");
+SST_CVAR(int32_t, d3d_trace_calls, 4, "Log arguments of the first N calls of each traced D3D function");
+SST_CVAR(int32_t, d3d_trace_every, 600, "Print a D3D call summary every N frames while tracing");
+SST_CVAR(bool, dump_shaders, false, "Dump every unique shader container passed to Create*Shader");
 
 namespace
 {
-  // Guest data is big-endian. On Windows the 0xE0000000+ physical window sits 0x1000 bytes further into host memory (64KB allocation granularity); the recompiled code adds this via REX_PHYS_HOST_OFFSET and so must we
+  // Guest data is big-endian; on Windows the 0xE0000000+ physical window sits 0x1000 bytes further in (REX_PHYS_HOST_OFFSET)
   inline const uint8_t *GuestPtr(const uint8_t *base, uint32_t addr)
   {
     return base + addr + rex::memory::detail::PhysicalHostOffset(addr);
@@ -168,7 +168,7 @@ namespace
     return s;
   }
 
-  bool Tracing() { return REXCVAR_GET(sst_d3d_trace) || REXCVAR_GET(sst_dump_shaders); }
+  bool Tracing() { return sst::cvars::d3d_trace.Get() || sst::cvars::dump_shaders.Get(); }
 
   void Histo(const std::string &key)
   {
@@ -205,7 +205,7 @@ namespace
     s.total[i].fetch_add(1, std::memory_order_relaxed);
     s.frame[i].fetch_add(1, std::memory_order_relaxed);
 
-    if (!REXCVAR_GET(sst_d3d_trace))
+    if (!sst::cvars::d3d_trace.Get())
       return;
 
     const Fn &fn = kFns[i];
@@ -221,7 +221,7 @@ namespace
       }
     }
 
-    if (s.logged[i].fetch_add(1) < static_cast<uint32_t>(REXCVAR_GET(sst_d3d_trace_calls)))
+    if (s.logged[i].fetch_add(1) < static_cast<uint32_t>(sst::cvars::d3d_trace_calls.Get()))
       LogCall(i, ctx);
   }
 
@@ -261,9 +261,9 @@ namespace
       fresh = S().shader_hashes[stage].insert(h).second;
     }
 
-    if (fresh && REXCVAR_GET(sst_dump_shaders))
+    if (fresh && sst::cvars::dump_shaders.Get())
     {
-      auto dir = rex::filesystem::GetExecutableFolder() / "d3d_trace" / "shaders";
+      auto dir = sst::paths::DataDir() / "d3d_trace" / "shaders";
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
       char name[48];
@@ -326,7 +326,7 @@ namespace
     std::lock_guard lock(S().mtx);
     auto &n = S().tex_kinds[key];
 
-    if (n++ == 0 && REXCVAR_GET(sst_d3d_trace))
+    if (n++ == 0 && sst::cvars::d3d_trace.Get())
       REXLOG_INFO("[d3d] new texture kind {} (2D size {}x{}) first at {:08X}: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", key, w, h, tex, fc[0], fc[1], fc[2], fc[3], fc[4], fc[5]);
   }
 
@@ -360,9 +360,9 @@ namespace
   {
     auto &s = S();
     const uint64_t frame = s.frames.fetch_add(1) + 1;
-    const int every = REXCVAR_GET(sst_d3d_trace_every);
+    const int every = sst::cvars::d3d_trace_every.Get();
 
-    if (REXCVAR_GET(sst_d3d_trace) && every > 0 && frame % static_cast<uint64_t>(every) == 0)
+    if (sst::cvars::d3d_trace.Get() && every > 0 && frame % static_cast<uint64_t>(every) == 0)
       PrintSummary(frame);
 
     for (auto &f : s.frame)
@@ -412,7 +412,27 @@ SST_TRACE(82300CA8)
 SST_TRACE(82300BA0)
 SST_TRACE(822FD9D8)
 SST_TRACE(822FDAF8)
-SST_HOOK(8230C870, Histo(std::string("DrawIndexedVertices prim = ") + std::to_string(ctx.r4.u32)), (void)0, const sst::native::HookArgs native_args = CaptureArgs(ctx), sst::native::OnDrawIndexed(base, native_args))
+
+// A shadow caster the renderer leaves out is dropped here, D3D's own draw not run: shadow_skip.h
+extern "C" void __imp__sub_8230C870(PPCContext &__restrict, uint8_t *);
+extern "C" REX_FUNC(sub_8230C870)
+{
+  const bool tracing = Tracing();
+
+  if (tracing)
+  {
+    constexpr size_t kIdx = IndexOf(0x8230C870);
+    OnEnter(kIdx, ctx);
+    Histo(std::string("DrawIndexedVertices prim = ") + std::to_string(ctx.r4.u32));
+  }
+
+  const sst::native::HookArgs native_args = CaptureArgs(ctx);
+
+  if (sst::native::OnDrawIndexedHook(base, native_args, ctx) && !tracing && sst::native::SkipDroppedD3D())
+    return;
+
+  __imp__sub_8230C870(ctx, base);
+}
 SST_HOOK(8230C488, Histo(std::string("DrawVertices prim = ") + std::to_string(ctx.r4.u32)), (void)0, const sst::native::HookArgs native_args = CaptureArgs(ctx), sst::native::OnDraw(base, native_args))
 SST_HOOK(8230BF90, Histo(std::string("BeginVertices prim = ") + std::to_string(ctx.r4.u32)), (void)0, const sst::native::HookArgs native_args = CaptureArgs(ctx), sst::native::OnBeginVertices(native_args, ctx.r3.u32))
 SST_HOOK(8230C430, (void)0, (void)0, const sst::native::HookArgs native_args = CaptureArgs(ctx), sst::native::OnEndVertices(base, native_args))

@@ -2,7 +2,7 @@
 
 #include "gpu/native/write_watch.h"
 
-#include <rex/system/xmemory.h>
+#include "platform/guest_space.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +16,7 @@ namespace sst::native::write_watch
     std::atomic<uint32_t> g_writes[kPages];
     std::atomic<uint32_t> g_bulk{0}; // ranges too big to count per page (memory released): every range counts as written
     std::atomic<uint64_t> g_faults{0};
-    rex::memory::Memory *g_memory = nullptr;
+    rex::kernel::GuestAddressSpace *g_memory = nullptr;
 
     // The SDK's invalidation callback: [start, start + length) (physical) was written or released
     std::pair<uint32_t, uint32_t> Written(void *, uint32_t start, uint32_t length, bool)
@@ -40,7 +40,7 @@ namespace sst::native::write_watch
     }
   }
 
-  bool Install(rex::memory::Memory *memory)
+  bool Install(rex::kernel::GuestAddressSpace *memory)
   {
     if (g_memory || !memory)
       return g_memory != nullptr;
@@ -84,5 +84,10 @@ namespace sst::native::write_watch
   uint64_t TakeFaults()
   {
     return g_faults.exchange(0);
+  }
+
+  uint32_t BulkCount()
+  {
+    return g_bulk.load(std::memory_order_relaxed);
   }
 }

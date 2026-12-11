@@ -1,4 +1,4 @@
-// sst_rematch - narrow interface to the vendored XenosRecomp translator
+// narrow interface to the vendored XenosRecomp translator
 
 #pragma once
 

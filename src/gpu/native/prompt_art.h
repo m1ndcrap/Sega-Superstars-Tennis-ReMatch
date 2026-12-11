@@ -1,4 +1,4 @@
-// Native renderer: the button prompts' pictures (prompts.cpp): the icon kinds, RGBA images, BC2 blocks (the pages' format), and the keyboard keys drawn for the keyboard's prompts
+// The button prompts' pictures (prompts.cpp): icon kinds, RGBA images, BC2 blocks (the pages' format), and the keyboard keys for the keyboard's prompts
 
 #pragma once
 
@@ -51,7 +51,7 @@ namespace sst::native::prompts
   // src fitted (aspect kept, centred) into a w x h box
   Image Fit(const Image &src, uint32_t w, uint32_t h);
 
-  // prompt_keys.cpp; The keyboard's picture for a target icon (the key bound to that pad button); empty if it has none
+  // prompt_keys.cpp: the keyboard's picture for a target icon (the key bound to that pad button); empty if none
   Image KeyboardIcon(Icon icon, uint32_t w, uint32_t h);
 
   // Changes whenever a binding the keyboard icons show changes

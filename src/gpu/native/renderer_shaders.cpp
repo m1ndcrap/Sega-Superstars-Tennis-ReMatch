@@ -1,4 +1,4 @@
-// Native renderer: the bound shaders (objects the hooks missed are rebuilt) and the CPU runs of a draw's vertex shader (debug checks, computed fetch indices)
+// The bound shaders (objects the hooks missed are rebuilt) and CPU runs of a draw's vertex shader (debug checks, computed fetch indices)
 
 #include "gpu/native/draw_context.h"
 #include "gpu/native/renderer_debug.h"
@@ -15,14 +15,14 @@ namespace sst::native
     if (!PlausibleAddress(object))
       return shaders_->FindObject(object);
 
-    // The object's copy of the container's virtual part identifies the shader. Objects are reused by address: if a new shader was created at the same address by a path the Create hooks don't see, the cached binding would run the old shader (seen as GPU / CPU disagreements and spikes)
+    // The object's copy of the container's virtual part identifies the shader: objects are reused by address, and a shader created there unhooked would otherwise run the old binding
     const uint32_t vcopy = object + (vertex ? 0x368 : 0x28);
     const uint32_t vsize = be32(base, vcopy + 4);
 
-    // The microcode can change under an unchanged header (variants sharing their constant / input layout): when the object's microcode pointer changes, compare the live microcode with the bound entry's (skipping the vertex fetches D3D patches at bind)
+    // The microcode can change under an unchanged header (variants): when the microcode pointer changes, compare it with the bound entry's (skipping vertex fetches D3D patches at bind)
     const uint32_t ucode_ptr = be32(base, object + (vertex ? 0x20 : 0x18));
 
-    // Already validated this frame with the same microcode: skip re-hashing the object (shader objects aren't re-created mid-frame)
+    // Already validated this frame with the same microcode: skip re-hashing (shader objects aren't re-created mid-frame)
     if (auto it = resolved_objects_.find(object); it != resolved_objects_.end() && it->second.frame == submitted_ && it->second.ucode == ucode_ptr && it->second.entry && shaders_->FindObject(object) == it->second.entry)
       return it->second.entry;
 
@@ -127,7 +127,7 @@ namespace sst::native
       object_ucode_[object] = ucode_ptr;
     }
 
-    // Object layout (CreateVertexShader / CreatePixelShader): a copy of the container's virtual part at +0x368 (VS) / +0x28 (PS), and the microcode (physical part) pointer at +0x20 (VS) / +0x18 (PS)
+    // Object layout (CreateVertexShader / CreatePixelShader): the container's virtual part copied at +0x368 (VS) / +0x28 (PS), microcode pointer at +0x20 (VS) / +0x18 (PS)
     const uint32_t copy = object + (vertex ? 0x368 : 0x28);
     const uint32_t flags = be32(base, copy);
     const uint32_t virtual_size = be32(base, copy + 4), physical_size = be32(base, copy + 8);
@@ -150,7 +150,7 @@ namespace sst::native
     return e;
   }
 
-  // Everything the CPU interpreter needs to run the bound vertex shader: the live microcode (vertex fetches patched at bind) and the VS state from the device mirror plus the shader's own literal constants. Returns why it failed, or nullptr.
+  // Everything the CPU interpreter needs for the bound vertex shader: live microcode (fetches patched at bind), the VS state from the device mirror and its literal constants. Returns why it failed, or nullptr.
   const char *Renderer::LoadVsState(const uint8_t *base, uint32_t dev, uint32_t vs_obj, const ShaderEntry *vs_entry, std::vector<uint32_t> &ucode, float *constants, uint32_t bools[8], uint32_t fetch[192], uint32_t loops[32], uint32_t *literals_out)
   {
     const std::vector<uint8_t> &ct = vs_entry->container;
@@ -196,7 +196,7 @@ namespace sst::native
         fetch[i] = be32(base, dev + kDevFetchConstants + 4 * i);
     }
 
-    // Literal constants defined by the shader itself (HLSL `def`, e.g. c255 = (0, 1, 3, 0) in both morph shaders): D3D loads them into the constant file when the shader is bound, so the device's mirror doesn't have them. Container definition table: float4 entries {u16 register, u16 float count, u32 offset into the physical part}, 0-terminated; then int4 (loop constant) entries {u16 register (8992 + 4 * loop), u16 count, count x u32}, 0-terminated
+    // Literal constants (HLSL `def`, e.g. c255 = (0, 1, 3, 0)), loaded by D3D at bind so absent from the mirror. Table: float4 {u16 reg, u16 count, u32 offset}, 0-terminated; then int4 {u16 reg (8992 + 4 * loop), u16 count, count x u32}, 0-terminated
     std::memset(loops, 0, 32 * sizeof(uint32_t));
     uint32_t literals = 0;
     const uint32_t virtual_size = ct32(4);
@@ -252,12 +252,12 @@ namespace sst::native
     return nullptr;
   }
 
-  // Debug (--sst_native_check_vs): runs the draw's vertex shader on the CPU from the original microcode and looks for vertices far outside the view. Keys (shader, first vertex buffer) that are only *sometimes* extreme point at spikes; they are reported every status interval, the first few draws in detail.
-  Renderer::DrawExtent Renderer::MeasureDraw(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count)
+  // Debug (--sst_native_check_vs): runs the draw's vertex shader on the CPU and looks for vertices far outside the view; keys only *sometimes* extreme point at spikes (reported every status interval)
+  Renderer::DrawExtent Renderer::MeasureDraw(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count, uint64_t data_hash)
   {
     DrawExtent e;
 
-    // (Big batches too: the star background at 32:9 batches ~1200 vertices into one draw; unmeasured, it would not be fitted and would show stretched. 3D draws stop after a 4-vertex probe and big flat batches are sampled, so this stays cheap.)
+    // Big batches too: the star background at 32:9 is ~1200 vertices in one draw. 3D draws stop after a 4-vertex probe and big flat batches are sampled, so it stays cheap
     if (call.up_data || !vertex_count || vertex_count > 65536 || !vs_entry)
       return e;
 
@@ -266,6 +266,47 @@ namespace sst::native
 
     if (LoadVsState(base, call.device, vs_obj, vs_entry, check_ucode_, check_constants_.data(), bools, fetch, loops, nullptr))
       return e;
+
+    // The same draw as before (shader, constants, fetch constants, vertex range and bytes): its last measurement
+    uint64_t key = 0;
+
+    if (data_hash && sst::cvars::native_ui_fit_cache.Get())
+    {
+      if (!measure_hash_state_)
+        measure_hash_state_ = XXH3_createState();
+
+      XXH3_state_t *st = static_cast<XXH3_state_t *>(measure_hash_state_);
+      XXH3_64bits_reset(st);
+      const uint64_t head[4] = {vs_entry->hash, first_vertex, vertex_count, data_hash};
+      XXH3_64bits_update(st, head, sizeof(head));
+      XXH3_64bits_update(st, check_constants_.data(), check_constants_.size() * sizeof(check_constants_[0]));
+      XXH3_64bits_update(st, bools, sizeof(bools));
+      XXH3_64bits_update(st, loops, sizeof(loops));
+      XXH3_64bits_update(st, fetch, sizeof(fetch));
+      key = XXH3_64bits_digest(st);
+
+      if (auto it = measure_cache_.find(key); it != measure_cache_.end())
+      {
+        ++stats_.measured_cached;
+        return it->second;
+      }
+
+      if (measure_cache_.size() >= 8192)
+        measure_cache_.clear();
+    }
+
+    // Results of a full measurement are kept under 'key'
+    struct Keep
+    {
+      std::unordered_map<uint64_t, DrawExtent> &cache;
+      uint64_t key;
+      DrawExtent *e;
+      ~Keep()
+      {
+        if (key)
+          cache[key] = *e;
+      }
+    } keep{measure_cache_, key, &e};
 
     VsConstants vc;
     vc.float_constants = check_constants_.data();
@@ -304,7 +345,7 @@ namespace sst::native
       return true;
     };
 
-    // A few vertices first: most draws measured here are 3D (blended effects, particles - no depth writes), and one projected vertex (w != 1) already rules out fitting; only flat (2D) draws are measured in full
+    // A few vertices first: most draws here are 3D, and one projected vertex (w != 1) rules out fitting; only flat (2D) draws are measured in full
     constexpr uint32_t kProbe = 4;
     check_indices_.clear();
 
@@ -325,7 +366,7 @@ namespace sst::native
 
     if (vertex_count > kProbe)
     {
-      // Big flat batches (the star fields: up to ~1200 vertices) are sampled: whole quads (4 vertices) spread over the batch, the first and last included
+      // Big flat batches (star fields, up to ~1200 vertices) are sampled: whole quads spread over the batch, first and last included
       constexpr uint32_t kMaxMeasured = 512;
       check_indices_.clear();
 
@@ -363,7 +404,7 @@ namespace sst::native
     return e;
   }
 
-  // Element indices for shaders that fetch with a computed index: run the bound vertex shader on the CPU over the draw's vertices and record what each full vfetch fetched (fetch_records_, by instruction address)
+  // Element indices for shaders fetching with a computed index: run the vertex shader on the CPU and record what each full vfetch fetched (fetch_records_, by instruction address)
   bool Renderer::ComputeFetchRecords(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count)
   {
     uint32_t bools[8], fetch[192], loops[32];
@@ -385,7 +426,7 @@ namespace sst::native
 
     if (call.up_data)
     {
-      // DrawVerticesUP / immediate mode: vertex fetch slot 95 is the caller's data (often in virtual memory, so it's passed as a host pointer).
+      // DrawVerticesUP / immediate mode: vertex fetch slot 95 is the caller's data (often virtual memory, so passed as a host pointer).
       vc.override_data = GuestPtr(base, call.up_data);
       vc.override_size = call.up_stride * (call.start + call.count);
       vc.override_slot = 95;

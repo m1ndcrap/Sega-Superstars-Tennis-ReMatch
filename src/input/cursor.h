@@ -1,4 +1,4 @@
-// sst_rematch - hides the mouse cursor over the game window after a moment without mouse movement (--sst_hide_cursor=false keeps it)
+// Hides the mouse cursor over the game window after a moment without movement (--sst_hide_cursor=false keeps it)
 
 #pragma once
 

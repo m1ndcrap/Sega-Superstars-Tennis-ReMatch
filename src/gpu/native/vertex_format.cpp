@@ -1,4 +1,4 @@
-// sst_rematch - native renderer: vertex format mapping (see vertex_format.h).
+// native renderer: vertex format mapping (see vertex_format.h).
 
 #include "gpu/native/vertex_format.h"
 
@@ -564,7 +564,7 @@ namespace sst::native
     }
   }
 
-  // Fast path: same results as DecodeElementReference, bit for bit (checked by a test over every format / flag / endian / swizzle combination), without the generic per-component loops: per-format code, lookup tables for half floats and 8-bit components, no temporary swap buffer
+  // Fast path, bit-identical to DecodeElementReference (tested over every format / flag / endian / swizzle): per-format code, lookup tables for halves and 8-bit components, no swap buffer
   namespace
   {
     struct DecodeTables

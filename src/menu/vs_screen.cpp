@@ -1,4 +1,4 @@
-// The VS screen spread at ultrawide. The loadingscreen script places the characters at locators of the 3D scene; we grab the locator, and the model, locator pair object copies the locator's 4x4 world matrix to the model. Each character placed at one of the four slot locators is moved along the slots' line so its distance from the line's middle grows by the screen's widening (aspect / (16/9)).
+// The VS screen spread at ultrawide: characters placed at the four slot locators (whose world matrix the model / locator pair copies) move along the slots' line so their distance from its middle grows by aspect / (16/9).
 
 #include "menu/vs_screen.h"
 
@@ -6,8 +6,8 @@
 #include "menu/menu_internal.h"
 #include "menu/video_settings.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "platform/cvars.h"
+#include <rex/logging/log_category.h>
 
 #include <algorithm>
 #include <atomic>
@@ -18,8 +18,8 @@
 #include <set>
 #include <vector>
 
-REXCVAR_DECLARE(bool, sst_vs_spread);
-REXCVAR_DECLARE(bool, sst_hud_anchor);
+SST_CVAR_DECLARE(bool, vs_spread);
+SST_CVAR_DECLARE(bool, hud_anchor);
 
 namespace sst::menu::vs
 {
@@ -34,7 +34,7 @@ namespace sst::menu::vs
     constexpr uint32_t kScriptWidthAt = 0x825F0540;
     constexpr float kLayoutWidth = 1280.0f;
 
-    // A loading ring's centre from the x 4:31 gives it (MsgBox.dat's ring group: its picture group sits at -0.45 scaled 0.75), in fractions of the width: the centre spreads, so the ring stays on its character
+    // A loading ring's centre from the x 4:31 gives it (MsgBox.dat's ring group: picture group at -0.45 scaled 0.75), in width fractions: the centre spreads, so the ring stays on its character
     constexpr float kRingCentre = 0.04f;
 
     // Script value types of the scene's nodes: registered types (16 and up) kept by the natives' result wrapper (sub_8220F888); a locator's is at 0x82646910
@@ -58,7 +58,7 @@ namespace sst::menu::vs
     // The spread factor (aspect / (16/9)); 1 when off
     float Factor()
     {
-      if (!REXCVAR_GET(sst_vs_spread) || !REXCVAR_GET(sst_hud_anchor) || video::Boot().four_three)
+      if (!sst::cvars::vs_spread.Get() || !sst::cvars::hud_anchor.Get() || video::Boot().four_three)
         return 1.0f;
 
       return 1.0f + 2.0f * hud::ShiftFor(CameraAspect());
@@ -71,8 +71,7 @@ namespace sst::menu::vs
         return 0;
 
       const uint32_t module = Load32(base, ctx.r4.u32 + 8), vs = g_module.load(), cs = g_cs_module.load();
-      return vs && module == vs ? 1 : cs && module == cs ? 2
-                                                         : 0;
+      return vs && module == vs ? 1 : cs && module == cs ? 2 : 0;
     }
 
     // A node's world matrix (row-major, translation in row 3), or 0
@@ -100,7 +99,7 @@ namespace sst::menu::vs
       float p[3] = {LoadF(base, m + 0x30), LoadF(base, m + 0x34), LoadF(base, m + 0x38)};
       std::lock_guard lock(g_mutex);
 
-      // The line of the characters: from the outermost locators (their matrices are the ones 1:18 copies, so safe to read), as the camera's right axis; its middle as the view axis. (The camera node's layout is not known)
+      // The characters' line: from the outermost locators (the matrices 1:18 copies, safe to read) as the camera's right axis, its middle as the view axis (the camera node's layout isn't known)
       std::vector<std::array<float, 3>> spots;
 
       for (uint32_t loc : g_locators)
