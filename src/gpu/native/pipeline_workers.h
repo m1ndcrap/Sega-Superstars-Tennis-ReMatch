@@ -2,13 +2,16 @@
 
 #pragma once
 
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
 #include "gpu/native/renderer_internal.h"
 #include "platform/paths.h"
 #include "gpu/native/app_memory.h"
 
 #include <exception>
 
-#if defined(SST_APP_MEMORY_LIMITED)
+#if defined(SST_APP_MEMORY_LIMITED) && !defined(__ANDROID__)
 #include <mach/mach.h>
 #endif
 
@@ -24,7 +27,7 @@ namespace sst::native
     {
       // SHADER PRECISION: FAST pipelines hold other shader code under the same names: a file of their own
       if (use_library)
-        cache = device.OpenPipelineCache(sst::paths::DataDir() / "cache" / (fast_shaders ? "pipelines_fast.bin" : "pipelines.bin"));
+        cache = device.OpenPipelineCache(sst::paths::FastCacheDir() / (fast_shaders ? "pipelines_fast.bin" : "pipelines.bin"));
 
       for (uint32_t i = 0; i < threads; ++i)
         workers.emplace_back([this, i]
@@ -176,6 +179,8 @@ namespace sst::native
     {
 #if defined(_WIN32)
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // background
+#elif defined(__ANDROID__)
+      sst::android::HelperThread("pipeline");
 #endif
 
       (void)index;
@@ -242,7 +247,7 @@ namespace sst::native
         const uint64_t after = Footprint();
 
         if (after > before + (24ull << 20) || AppMemoryHeadroom() < kCompileHeadroom)
-          REXLOG_INFO("[sst-native] pipeline compiled in {:.0f} ms: the app's memory {:+} MB, {} MB left before iOS's memory limit", job->ms,
+          REXLOG_INFO("[sst-native] pipeline compiled in {:.0f} ms: the app's memory {:+} MB, {} MB left before the OS's memory limit", job->ms,
                       (int64_t(after) - int64_t(before)) >> 20, AppMemoryHeadroom() >> 20);
 #endif
       }
@@ -251,9 +256,13 @@ namespace sst::native
 #if defined(SST_APP_MEMORY_LIMITED)
     static uint64_t Footprint()
     {
+#if defined(__ANDROID__)
+      return AndroidFootprint();
+#else
       task_vm_info_data_t vi = {};
       mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
       return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vi), &n) == KERN_SUCCESS ? vi.phys_footprint : 0;
+#endif
     }
 #endif
 

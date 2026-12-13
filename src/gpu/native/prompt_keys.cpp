@@ -287,6 +287,13 @@ namespace sst::native::prompts
             "/Library/Fonts/Arial Bold.ttf",
             "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
 #endif
+#if defined(__ANDROID__)
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/SourceSansPro-Bold.ttf",
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/system/fonts/RobotoStatic-Regular.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+#endif
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
             "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",

@@ -29,6 +29,7 @@
 #include <cstring>
 
 // Renderer options (defined in renderer.cpp)
+SST_CVAR_DECLARE(bool, ui_fit_tall);
 SST_CVAR_DECLARE(bool, native_quads);
 SST_CVAR_DECLARE(bool, native_vertex_fast_path);
 SST_CVAR_DECLARE(bool, native_ui_fit_3d_verdict);

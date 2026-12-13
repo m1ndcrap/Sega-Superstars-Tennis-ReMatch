@@ -8,6 +8,12 @@
 #if defined(SST_GPU_BACKGROUND_GATE)
 #include <SDL3/SDL_events.h>
 #endif
+#if defined(__ANDROID__)
+#include "gpu/driver/android_vulkan.h"
+
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
+#endif
 #if SST_DRIVER_METAL
 #include "metal_presenter.h"
 #endif
@@ -52,6 +58,12 @@
 #include <objc/runtime.h>
 #define SST_DISPLAY_LINK 1
 #endif
+#elif defined(__ANDROID__)
+#include "platform/android_app.h"
+
+#include <android/choreographer.h>
+#include <android/looper.h>
+#define SST_DISPLAY_LINK 1
 #endif
 
 SST_CVAR(int32_t, vblank_spin_us, 400, "Apple: how long before each guest vblank the vblank thread stops sleeping and spins (microseconds)");
@@ -87,9 +99,73 @@ namespace sst::gpu
     }
 
 #if defined(SST_DISPLAY_LINK)
-    // iOS: use CADisplayLink via the Objective-C runtime for refresh timestamps in Ticks() units
+    // The display's refreshes in Ticks() units: iOS's CADisplayLink, Android's Choreographer
     std::atomic<int64_t> g_link_vblank{0}, g_link_period{0};
+#endif
 
+#if defined(SST_DISPLAY_LINK) && defined(__ANDROID__)
+    // On Android, choreographer frame callbacks on a looper thread of their own. Their time is CLOCK_MONOTONIC nanoseconds, as Ticks(); the period is the shortest recent gap between them
+    void ChoreographerTick(int64_t frame_ns, void *data)
+    {
+      static int64_t last = 0, best = 0;
+      static int count = 0;
+
+      if (last && frame_ns > last)
+      {
+        const int64_t gap = frame_ns - last;
+
+        if (gap > 4'000'000 && gap < 50'000'000 && (!best || gap < best))
+          best = gap;
+
+        if (++count >= 120)
+        {
+          if (best)
+            g_link_period.store(best, std::memory_order_relaxed);
+
+          best = 0;
+          count = 0;
+        }
+        else if (!g_link_period.load(std::memory_order_relaxed) && best)
+        {
+          g_link_period.store(best, std::memory_order_relaxed);
+        }
+      }
+
+      last = frame_ns;
+
+      if (g_link_vblank.exchange(frame_ns, std::memory_order_acq_rel) == 0)
+        REXLOG_INFO("[sst-gpu] display link: first Choreographer frame");
+
+      AChoreographer_postFrameCallback64(static_cast<AChoreographer *>(data), ChoreographerTick, data);
+    }
+
+    void StartDisplayLink()
+    {
+      sst::android::RaiseCurrentThreadPriority(-8, "display link");
+
+      if (!ALooper_prepare(0))
+      {
+        REXLOG_WARN("[sst-gpu] display link: no looper");
+        return;
+      }
+
+      AChoreographer *choreographer = AChoreographer_getInstance();
+
+      if (!choreographer)
+      {
+        REXLOG_WARN("[sst-gpu] display link: no Choreographer");
+        return;
+      }
+
+      AChoreographer_postFrameCallback64(choreographer, ChoreographerTick, choreographer);
+      REXLOG_INFO("[sst-gpu] display link started (Choreographer)");
+
+      for (;;)
+        ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+    }
+#endif
+
+#if defined(SST_DISPLAY_LINK) && defined(__APPLE__)
     void LinkTick(id, SEL, id link)
     {
       const auto get = reinterpret_cast<double (*)(id, SEL)>(objc_msgSend);
@@ -156,7 +232,7 @@ namespace sst::gpu
 #endif
 
 #if defined(SST_GPU_BACKGROUND_GATE)
-    // iOS lifecycle events gate GPU submissions and presentation (gpu/app_background.h)
+    // Phone lifecycle events (iOS, Android) gate GPU submissions and presentation (gpu/app_background.h)
     bool SDLCALL OnAppEvent(void *, SDL_Event *e)
     {
       switch (e->type)
@@ -295,6 +371,10 @@ namespace sst::gpu
     if (sst::cvars::Text("gpu_api") == "vulkan")
 #endif
     {
+#if defined(__ANDROID__)
+      // The phone's own driver, or Mesa Turnip through adrenotools when the own one can't run the renderer (sst.android_gpu_driver)
+      android::ChooseVulkanDriver();
+#endif
       // Disable GPU emulation; sdk/ enables native renderer features
       auto vk = rex::gpu::vulkan::VulkanProvider::Create(false, with_presentation, vulkan_settings_.device.Get(), vulkan_settings_);
       bool too_old = false;
@@ -321,6 +401,9 @@ namespace sst::gpu
         vulkan_ = true;
         SyncPresentMode();
         SetProvider(provider_.get(), kApiVulkan);
+#if defined(SST_GPU_BACKGROUND_GATE)
+        InstallAppEventWatch();
+#endif
         REXLOG_INFO("[sst-gpu] graphics API: Vulkan");
         return;
       }
@@ -336,6 +419,35 @@ namespace sst::gpu
 #endif
 #endif
   }
+
+#if defined(__ANDROID__)
+  bool SstGraphicsDriver::BeginPresent()
+  {
+    // (nothing while the app is in the background: its surface is going or gone)
+    if (background::InBackground())
+      return false;
+
+    if (const rex::NativeWindow *current = GetSurfaceWindow(); current && current->sdl)
+    {
+      // SDL keeps the activity's surface in the window's properties: null while there's none, another one after the app was in the background
+      void *anw = SDL_GetPointerProperty(SDL_GetWindowProperties(static_cast<SDL_Window *>(current->sdl)), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+
+      if (anw != current->window)
+      {
+        rex::NativeWindow next = *current;
+        next.type = anw ? rex::NativeWindow::Type::kAndroid : rex::NativeWindow::Type::kNone;
+        next.window = anw;
+        ReplaceSurfaceWindow(next);
+        REXLOG_INFO("[sst-gpu] Android: {}", anw ? "the activity's new surface: presenting into it" : "the activity's surface is gone: not presenting until there's a new one");
+      }
+
+      if (!anw)
+        return false;
+    }
+
+    return XenosGraphicsDriverBase::BeginPresent();
+  }
+#endif
 
 #if SST_DRIVER_VULKAN
   void SstGraphicsDriver::SyncPresentMode()
@@ -417,13 +529,18 @@ namespace sst::gpu
 #if defined(__APPLE__)
     // Use high QoS to avoid late iOS wakeups and missed refreshes
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__ANDROID__)
+    // (the same on Android: a late wakeup misses the refresh)
+    sst::android::RaiseCurrentThreadPriority(-8, "guest vblank");
 #endif
 
 #if defined(SST_DISPLAY_LINK)
     if (sst::cvars::vblank.Get() >= 2)
       std::thread([]
                   {
+#if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         StartDisplayLink(); })
           .detach();
     else

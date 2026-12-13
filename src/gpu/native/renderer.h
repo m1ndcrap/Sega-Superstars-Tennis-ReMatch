@@ -728,6 +728,7 @@ namespace sst::native
     {
       bool fit = false;             // squeezed into the centred 16:9 box
       float edge_a = 0, edge_b = 0; // a layer on one edge of the frame: clip x' = a x + b (0: none)
+      float edge_ay = 0, edge_by = 0; // (screens taller than 16:9) a layer on the top or bottom edge: clip y' = a y + b (0: none)
       bool fill = false;            // the movie behind the main menu, stretched to the screen's right edge (edge_a / edge_b)
       bool cover = false;           // (phones) the title screen's movie: scaled up evenly to cover the whole screen (cropped above and below)
     };
@@ -1121,6 +1122,7 @@ namespace sst::native
       uint64_t vtx_morph_reused = 0, vtx_morph_reused_vertices = 0; // (morph output decoded earlier in the frame, used again)
       uint64_t pipelines_remade = 0, pipelines_remade_in_time = 0; // (freed earlier, asked for again: waited for / ready within the wait)
       double submit_targets_ms = 0, submit_call_ms = 0; // (frame end: presenting the render targets / the driver's submit)
+      double submit_end_ms = 0, submit_uploads_ms = 0;  // (parts of submit_call_ms: ending the frame's command list / the upload list and GPU decodes)
       uint64_t vtx_hash_bytes = 0, vtx_decoded_morph = 0, vtx_decoded_dynamic = 0, vtx_decoded_miss = 0, vtx_decoded_uncacheable = 0, vtx_decoded_computed = 0, vtx_decoded_fast = 0;
       uint64_t scissored_draws = 0;
       uint64_t pipelines_created = 0, pipelines_failed = 0, pipelines_from_cache = 0, skip_pipeline_pending = 0;

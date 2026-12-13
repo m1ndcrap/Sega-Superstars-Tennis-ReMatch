@@ -34,6 +34,11 @@ namespace sst::gpu
     rex::Result<void> Initialize(rex::IDriverContext &context) override;
     void Shutdown() override;
 
+#if defined(__ANDROID__)
+    // Android: the activity's surface is made anew after the app was in the background
+    bool BeginPresent() override;
+#endif
+
     // Replace the SDK's vblank thread with precise 60 Hz display synchronization
     rex::Result<void> AttachTitle(const rex::TitleInfo &info, rex::IPhysicalMemory &memory, rex::IPhysicalWriteWatch &watch, rex::IGuestInterrupts &interrupts) override;
     void DetachTitle() override;

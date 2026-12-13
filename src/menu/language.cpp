@@ -25,7 +25,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__ANDROID__)
 #include <SDL3/SDL_locale.h>
 #include <SDL3/SDL_stdinc.h>
 #endif
@@ -144,8 +144,8 @@ namespace sst::lang
         return 0;
       }
 
-#if defined(__APPLE__)
-      // An app started from Finder or the Dock gets no LANG: the macOS preferred languages ("fr-CA", "de", ...)
+#if defined(__APPLE__) || defined(__ANDROID__)
+      // An app started from Finder or the Dock (or any Android app) gets no LANG: the system's preferred languages ("fr-CA", "de", ...)
       int count = 0;
 
       if (SDL_Locale **locales = SDL_GetPreferredLocales(&count))

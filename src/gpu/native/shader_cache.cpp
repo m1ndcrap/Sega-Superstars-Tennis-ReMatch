@@ -7,6 +7,9 @@
 #include "platform/cvars.h"
 #include <format>
 #include "platform/paths.h"
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
 #include <rex/logging/log_category.h>
 
 #include "gpu/native/dxc.h"
@@ -15,6 +18,15 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#endif
+
+// Phones: a pack is unpacked once into a cache file and mapped read-only, not kept on the heap
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+#define SST_MAPPED_PACKS 1
+#endif
+
+#if defined(__ANDROID__)
+#include <SDL3/SDL_iostream.h>
 #endif
 
 #include <algorithm>
@@ -36,7 +48,7 @@ SST_CVAR(std::string, shader_override, "", "Native renderer debug: folder (next 
                                            "adds DXC arguments to every shader. Overridden shaders are compiled at startup / first use, not "
                                            "taken from the exe's shader pack");
 
-SST_CVAR(std::string, ios_shader_quality, "fast", "iOS: the shader quality - fast (plain multiplies, the SHADER PRECISION: FAST pack) or accurate (the Xbox 360 / D3D9 multiply rule); anything else follows sst_fast_shaders. Documents/renderer.txt can say fast / accurate");
+SST_CVAR(std::string, ios_shader_quality, "fast", "Phones (iOS and Android): the shader quality - fast (plain multiplies, the SHADER PRECISION: FAST pack) or accurate (the Xbox 360 / D3D9 multiply rule); anything else follows sst_fast_shaders. On iOS, Documents/renderer.txt can say fast / accurate");
 SST_CVAR(bool, fast_shaders, false, "SHADER PRECISION: FAST (VIDEO page): plain IEEE multiplies instead of the Xbox 360 / D3D9 rule "
                                     "(0 x anything = 0). Cheaper on weak GPUs. Read at startup (the exe carries a shader pack for each)");
 
@@ -163,8 +175,8 @@ namespace sst::native
 #endif
     }
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    // iOS: the unpacked pack is a cache-folder file mapped read-only (clean pages don't count toward the memory limit: ~190 MB less), made after an install / update and reused while its name matches
+#if defined(SST_MAPPED_PACKS)
+    // Phones: the unpacked pack is a cache-folder file mapped read-only (clean pages don't count toward iOS's memory limit, and Android can drop them: ~190 MB less), made after an install / update and reused while its name matches
     const uint8_t *MapFile(const std::filesystem::path &path, size_t size)
     {
       const int fd = open(path.c_str(), O_RDONLY);
@@ -185,7 +197,7 @@ namespace sst::native
     bool OpenMappedPack(pack::View &view, const std::filesystem::path &path, size_t file_size, uint64_t raw_size, uint32_t version, std::vector<uint8_t> *unpacked)
     {
       std::error_code ec;
-      const std::filesystem::path dir = sst::paths::DataDir() / "cache" / "packs";
+      const std::filesystem::path dir = sst::paths::FastCacheDir() / "packs";
       const std::filesystem::path mapped = dir / std::format("{}.{}.{}.raw", path.filename().string(), file_size, raw_size);
 
       if (unpacked)
@@ -224,34 +236,72 @@ namespace sst::native
     }
 #endif
 
-    // A pack file next to the exe (shaders/spirv*.pack), CompressPlanar or raw, unpacked into `storage`, which lives as long as the cache
-    bool LoadPackFile(pack::View &view, std::vector<uint8_t> &storage, const std::filesystem::path &path, uint32_t version)
+    // A pack's size and first bytes ('head', at most its size), or its whole content ('all'): a file, or on Android an asset of the APK (a relative path, which SDL reads from the APK's assets)
+    bool ReadPack(const std::filesystem::path &path, uint64_t &size, void *head, size_t head_size, std::vector<uint8_t> *all)
     {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__ANDROID__)
+      SDL_IOStream *io = SDL_IOFromFile(path.generic_string().c_str(), "rb");
+
+      if (!io)
+        return false;
+
+      const Sint64 n = SDL_GetIOSize(io);
+      bool ok = n > 0;
+      size = ok ? uint64_t(n) : 0;
+
+      if (ok && all)
       {
-        // Already unpacked by an earlier start: map it, and don't read the pack at all
-        std::error_code ec;
-        const auto file_size = std::filesystem::file_size(path, ec);
-        pack::CompressedHeader head = {};
-
-        if (!ec)
-        {
-          std::ifstream h(path, std::ios::binary);
-          h.read(reinterpret_cast<char *>(&head), sizeof(head));
-
-          if (h && head.magic == pack::kCompressedMagic && OpenMappedPack(view, path, size_t(file_size), head.raw_size, version, nullptr))
-            return true;
-        }
+        all->resize(size_t(size));
+        ok = SDL_ReadIO(io, all->data(), all->size()) == all->size();
       }
-#endif
+      else if (ok && head)
+      {
+        ok = size >= head_size && SDL_ReadIO(io, head, head_size) == head_size;
+      }
 
+      SDL_CloseIO(io);
+      return ok;
+#else
       std::ifstream in(path, std::ios::binary);
 
       if (!in)
         return false;
 
+      if (all)
+      {
+        all->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        size = all->size();
+        return true;
+      }
+
+      std::error_code ec;
+      size = std::filesystem::file_size(path, ec);
+      in.read(static_cast<char *>(head), std::streamsize(head_size));
+      return !ec && in;
+#endif
+    }
+
+    // A pack file next to the exe (shaders/spirv*.pack; Android: in the APK's assets), CompressPlanar or raw, unpacked into `storage`, which lives as long as the cache
+    bool LoadPackFile(pack::View &view, std::vector<uint8_t> &storage, const std::filesystem::path &path, uint32_t version)
+    {
+#if defined(SST_MAPPED_PACKS)
+      {
+        // Already unpacked by an earlier start: map it, and don't read the pack at all
+        uint64_t file_size = 0;
+        pack::CompressedHeader head = {};
+
+        if (ReadPack(path, file_size, &head, sizeof(head), nullptr) && head.magic == pack::kCompressedMagic && OpenMappedPack(view, path, size_t(file_size), head.raw_size, version, nullptr))
+          return true;
+      }
+#endif
+
       const auto start = std::chrono::steady_clock::now();
-      const std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      std::vector<uint8_t> file;
+      uint64_t file_size = 0;
+
+      if (!ReadPack(path, file_size, nullptr, 0, &file))
+        return false;
+
       pack::CompressedHeader ch = {};
 
       if (file.size() >= sizeof(ch))
@@ -280,7 +330,7 @@ namespace sst::native
 
       REXLOG_INFO("[sst-native] shader pack: {:.1f} MB unpacked from {} in {:.0f} ms", double(storage.size()) / (1 << 20), path.string(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(SST_MAPPED_PACKS)
       // Into the file and mapped from there; the heap copy goes (else it stays, as on the other platforms)
       if (ch.magic == pack::kCompressedMagic)
       {
@@ -323,14 +373,14 @@ namespace sst::native
     format_ = format;
     fast_ = sst::cvars::fast_shaders.Get();
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    // (phones have no SHADER QUALITY row: it's `sst_ios_shader_quality`, FAST; Documents/renderer.txt "accurate" goes back)
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+    // (phones have no SHADER QUALITY row: it's `sst_ios_shader_quality`, FAST; iOS's Documents/renderer.txt "accurate" goes back)
     if (sst::cvars::ios_shader_quality.Get() == "fast")
       fast_ = true;
     else if (sst::cvars::ios_shader_quality.Get() == "accurate")
       fast_ = false;
 
-    REXLOG_INFO("[sst-native] shader quality {} (iOS: sst_ios_shader_quality / renderer.txt)", fast_ ? "FAST" : "ACCURATE");
+    REXLOG_INFO("[sst-native] shader quality {} (phones: sst_ios_shader_quality)", fast_ ? "FAST" : "ACCURATE");
 #endif
     const bool spirv = format == gfx::ShaderFormat::kSpirv;
 
@@ -431,9 +481,9 @@ namespace sst::native
 
     if (FAILED(dxc::CreateInstance(format_, CLSID_DxcCompiler, __uuidof(IDxcCompiler3), probe.put())))
     {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
       if (spirv)
-        REXLOG_WARN("[sst-native] no shader compiler on iOS: only shaders in the pack are drawn. Ones missing from it are saved to {} (copy them to the build machine's SST_SHADER_HARVEST_DIR and rebuild the packs)", containers_dir_.string());
+        REXLOG_WARN("[sst-native] no shader compiler on phones: only shaders in the pack are drawn. Ones missing from it are saved to {} (copy them to the build machine's SST_SHADER_HARVEST_DIR and rebuild the packs)", containers_dir_.string());
 #else
       if (spirv)
         REXLOG_ERROR("[sst-native] {} not found: shaders can't be compiled for Vulkan. It comes from a DirectXShaderCompiler release (the build copies it next to the exe)", dxc::LibraryName(format_));
@@ -672,6 +722,9 @@ namespace sst::native
   void ShaderCache::WorkerMain(unsigned index)
   {
     SetCompilePriority(false); // background
+#if defined(__ANDROID__)
+    sst::android::HelperThread("shader");
+#endif
 #ifdef _WIN32
     // SetThreadDescription is Windows 10 1607+; look it up so older systems (and older SDK headers) still work
     using SetThreadDescriptionFn = HRESULT(WINAPI *)(HANDLE, PCWSTR);

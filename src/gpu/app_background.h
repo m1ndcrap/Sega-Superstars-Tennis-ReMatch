@@ -1,4 +1,4 @@
-// Blocks GPU submissions and presentation while iOS is in the background. Keeps the main run loop active while waiting for foreground. No GPU gating on other platforms.
+// Blocks GPU submissions and presentation while a phone app is in the background (iOS; Android, whose surface is gone meanwhile). Keeps iOS's main run loop active while waiting for foreground. No GPU gating on other platforms.
 
 #pragma once
 
@@ -15,6 +15,8 @@
 #include <pthread.h>
 #define SST_GPU_BACKGROUND_GATE 1
 #endif
+#elif defined(__ANDROID__)
+#define SST_GPU_BACKGROUND_GATE 1
 #endif
 
 namespace sst::gpu::background
@@ -47,6 +49,7 @@ namespace sst::gpu::background
     if (!InBackground())
       return false;
 
+#if defined(__APPLE__)
     if (pthread_main_np())
     {
       // Process foreground notifications on the main thread
@@ -55,6 +58,7 @@ namespace sst::gpu::background
 
       return true;
     }
+#endif
 
     std::unique_lock lock(g_mutex);
     g_wake.wait(lock, []

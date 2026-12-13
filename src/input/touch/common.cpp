@@ -31,9 +31,9 @@ namespace sst::input::touch::detail
   std::atomic<bool> g_physical_pad{false};
   std::atomic<bool> g_driver_made{false};
 
-  bool OnIos()
+  bool OnPhone()
   {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
     return true;
 #else
     return false;

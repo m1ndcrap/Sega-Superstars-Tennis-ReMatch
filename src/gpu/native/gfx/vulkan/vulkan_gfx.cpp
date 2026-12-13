@@ -1,5 +1,8 @@
 // The Vulkan backend of gfx
 
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
 #include "gpu/native/gfx/vulkan/vulkan_gfx.h"
 #include "gpu/native/gfx/hlsl_kernels.h"
 #include "gpu/native/app_memory.h"
@@ -183,6 +186,11 @@ namespace
 #include "platform/cvars.h"
 
 SST_CVAR(bool, pipeline_cache_file, true, "Vulkan: read the saved pipeline cache (cache/pipelines.vulkan.bin) at start; false deletes it and starts a new one");
+#if defined(__ANDROID__)
+SST_CVAR(bool, vk_fence_thread, true, "Vulkan: a thread of its own follows the GPU's progress (waits on the timeline semaphore), so the render thread never asks the driver (Turnip on KGSL: asking right after a submit waited for the GPU to finish that frame)");
+#else
+SST_CVAR(bool, vk_fence_thread, false, "Vulkan: a thread of its own follows the GPU's progress (waits on the timeline semaphore), so the render thread never asks the driver (Turnip on KGSL: asking right after a submit waited for the GPU to finish that frame)");
+#endif
 SST_CVAR(bool, vk_skip_redundant, true, "Vulkan: skip binding the pipeline / index buffer already bound (less MoltenVK encoding)");
 SST_CVAR(bool, vk_clears_per_image, true, "Vulkan: a barrier or copy only runs the deferred clears of its own image (others stay deferred until their target's next render pass)");
 SST_CVAR(bool, vk_discard_loads, true, "Vulkan: a render pass that starts by overwriting its whole target (a full-size copy) doesn't load the old contents (tile-based GPUs: no read of the target into tile memory)");
@@ -768,6 +776,13 @@ namespace sst::gfx::vulkan
 
       std::unique_ptr<CommandList> CreateCommandList(uint32_t slots) override;
       uint64_t Submit(CommandList &list, CommandList *first) override;
+
+      struct SubmitStats
+      {
+        double lock_ms = 0, call_ms = 0, call_max_ms = 0, gate_ms = 0, setup_lock_ms = 0, setup_ms = 0, collect_ms = 0, collect_max_ms = 0;
+        uint64_t behind = 0, freed = 0;
+        uint32_t count = 0;
+      } submit_stats_; // (Submit: the render thread only)
       uint64_t CompletedFence() override;
       void WaitFence(uint64_t value) override;
 
@@ -899,7 +914,7 @@ namespace sst::gfx::vulkan
       static inline const TargetView kNoTarget = {};
 
       bool Load();
-      void Collect();
+      size_t Collect(); // (returns how many it freed)
       VkShaderModule Module(const ShaderCode &code);
 
       const VulkanDevice &vk_;
@@ -933,6 +948,16 @@ namespace sst::gfx::vulkan
 
       VkSemaphore timeline_ = VK_NULL_HANDLE;
       std::atomic<uint64_t> submitted_{0};
+
+      // vk_fence_thread: the GPU's progress, followed by fence_thread_ (CompletedFence reads completed_)
+      void FenceThread();
+      void NoteCompleted(uint64_t value);
+      std::atomic<uint64_t> completed_{0};
+      std::thread fence_thread_;
+      std::mutex fence_mutex_;
+      std::condition_variable fence_cv_;
+      bool fence_stop_ = false;
+      std::atomic<bool> fence_thread_on_{false};
 
       std::mutex garbage_mutex_;
       std::vector<std::pair<uint64_t, std::function<void()>>> garbage_;
@@ -2381,6 +2406,17 @@ namespace sst::gfx::vulkan
     {
       alive->store(false);
 
+      if (fence_thread_.joinable())
+      {
+        {
+          std::lock_guard lock(fence_mutex_);
+          fence_stop_ = true;
+        }
+
+        fence_cv_.notify_all();
+        fence_thread_.join();
+      }
+
       if (!loaded_)
         return; // (Initialize failed before anything was created)
 
@@ -2602,6 +2638,14 @@ namespace sst::gfx::vulkan
 
       if (fn_.vkCreateSemaphore(device_, &si, nullptr, &timeline_) != VK_SUCCESS)
         return false;
+
+      if (sst::cvars::vk_fence_thread.Get())
+      {
+        fence_thread_on_ = true;
+        fence_thread_ = std::thread([this]
+                                    { FenceThread(); });
+        REXLOG_INFO("[sst-native] Vulkan: the GPU's progress is followed on a thread of its own (vk_fence_thread)");
+      }
 
       // D24S8 isn't a depth target everywhere (AMD): D32S8 stands in
       if (!(Features(VK_FORMAT_D24_UNORM_S8_UINT) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
@@ -2955,7 +2999,7 @@ namespace sst::gfx::vulkan
       garbage_.emplace_back(submitted_.load(std::memory_order_acquire) + 1, std::move(destroy));
     }
 
-    void Dev::Collect()
+    size_t Dev::Collect()
     {
       const uint64_t done = CompletedFence();
       std::vector<std::function<void()>> ready;
@@ -2985,6 +3029,8 @@ namespace sst::gfx::vulkan
 
       for (auto &f : ready)
         f();
+
+      return ready.size();
     }
 
     void Dev::FreeReleased()
@@ -4381,9 +4427,11 @@ namespace sst::gfx::vulkan
       const uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
       VkCommandBuffer cbs[3];
       uint32_t n = 0;
+      const auto t_setup = std::chrono::steady_clock::now();
 
       {
         auto lock = SetupLock();
+        submit_stats_.setup_lock_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_setup).count();
 
         if (setup_.cb)
         {
@@ -4409,22 +4457,117 @@ namespace sst::gfx::vulkan
       si.signalSemaphoreCount = 1;
       si.pSignalSemaphores = &timeline_;
       VkResult result;
+
+      // Track submit setup, queue wait, driver submission and GPU backlog (logged every 600 submits).
+      const auto t0 = std::chrono::steady_clock::now();
+      submit_stats_.setup_ms += std::chrono::duration<double, std::milli>(t0 - t_setup).count();
+      std::chrono::steady_clock::time_point t1, t2;
       {
-        const sst::gpu::background::SubmitScope gate; // (iOS: no GPU work in the background - gpu/app_background.h)
+        const sst::gpu::background::SubmitScope gate; // Block background GPU work on iOS (gpu/app_background.h)
         auto queue = vk_.AcquireQueue(family_, 0);
+        t1 = std::chrono::steady_clock::now();
         result = fn_.vkQueueSubmit(queue.GetQueue(), 1, &si, VK_NULL_HANDLE);
+        t2 = std::chrono::steady_clock::now();
       }
+
+      const auto t3 = std::chrono::steady_clock::now(); // (after the background gate's exit)
 
       if (result != VK_SUCCESS)
         REXLOG_ERROR("[sst-native] Vulkan: vkQueueSubmit failed ({})", int32_t(result));
 
+      {
+        submit_stats_.lock_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        submit_stats_.call_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        submit_stats_.call_max_ms = std::max(submit_stats_.call_max_ms, std::chrono::duration<double, std::milli>(t2 - t1).count());
+        if (fence_thread_on_)
+          submit_stats_.behind += value - 1 - std::min<uint64_t>(value - 1, completed_.load(std::memory_order_acquire)); // (submits the GPU hasn't finished yet; asking the driver here waited for the GPU on Turnip / KGSL)
+        submit_stats_.gate_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+        if (++submit_stats_.count == 600)
+        {
+          const double n = double(submit_stats_.count);
+          REXLOG_INFO("[sst-native] Vulkan submits: setup list {:.2f} ms avg (waiting for its lock {:.2f}), waiting for the queue {:.2f} ms avg, vkQueueSubmit {:.2f} ms avg / {:.2f} max, leaving the background gate {:.2f} ms avg, freeing finished resources {:.2f} ms avg ({:.1f} a submit, {:.2f} ms max), GPU behind by {:.2f} submits avg",
+                      submit_stats_.setup_ms / n, submit_stats_.setup_lock_ms / n, submit_stats_.lock_ms / n, submit_stats_.call_ms / n, submit_stats_.call_max_ms, submit_stats_.gate_ms / n, submit_stats_.collect_ms / n, double(submit_stats_.freed) / n, submit_stats_.collect_max_ms, double(submit_stats_.behind) / n);
+          submit_stats_ = {};
+        }
+      }
+
       submitted_.store(value, std::memory_order_release);
-      Collect();
+
+      if (fence_thread_on_)
+      {
+        {
+          std::lock_guard lock(fence_mutex_);
+        }
+
+        fence_cv_.notify_one();
+      }
+
+      const auto t4 = std::chrono::steady_clock::now();
+      submit_stats_.freed += Collect();
+      const double collect_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t4).count();
+      submit_stats_.collect_ms += collect_ms;
+      submit_stats_.collect_max_ms = std::max(submit_stats_.collect_max_ms, collect_ms);
       return value;
+    }
+
+    void Dev::NoteCompleted(uint64_t value)
+    {
+      uint64_t seen = completed_.load(std::memory_order_relaxed);
+
+      while (seen < value && !completed_.compare_exchange_weak(seen, value, std::memory_order_acq_rel))
+      {
+      }
+    }
+
+    // Waits for each submit in turn (vkWaitSemaphores may be called from any thread) and publishes it in completed_
+    void Dev::FenceThread()
+    {
+#if defined(__ANDROID__)
+      sst::android::HelperThread("GPU progress");
+#endif
+      bool failed_logged = false;
+
+      for (;;)
+      {
+        uint64_t target;
+
+        {
+          std::unique_lock lock(fence_mutex_);
+          fence_cv_.wait(lock, [&]
+                         { return fence_stop_ || submitted_.load(std::memory_order_acquire) > completed_.load(std::memory_order_acquire); });
+
+          if (fence_stop_)
+            return;
+
+          target = completed_.load(std::memory_order_acquire) + 1;
+        }
+
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &timeline_;
+        wi.pValues = &target;
+        const VkResult r = fn_.vkWaitSemaphores(device_, &wi, 100'000'000ull); // (100 ms, so stopping is never held up long)
+
+        if (r == VK_SUCCESS)
+          NoteCompleted(target);
+        else if (r != VK_TIMEOUT)
+        {
+          if (!failed_logged)
+            REXLOG_ERROR("[sst-native] Vulkan: waiting on the timeline semaphore failed ({}); the GPU's progress is asked for directly from now on", int32_t(r));
+
+          failed_logged = true;
+          fence_thread_on_ = false; // (CompletedFence / WaitFence go back to asking the driver)
+          return;
+        }
+      }
     }
 
     uint64_t Dev::CompletedFence()
     {
+      if (fence_thread_on_)
+        return completed_.load(std::memory_order_acquire);
+
       uint64_t value = 0;
       fn_.vkGetSemaphoreCounterValue(device_, timeline_, &value);
       return value;
@@ -4434,6 +4577,19 @@ namespace sst::gfx::vulkan
     {
       if (!value || CompletedFence() >= value)
         return;
+
+      if (fence_thread_on_)
+      {
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &timeline_;
+        wi.pValues = &value;
+
+        if (fn_.vkWaitSemaphores(device_, &wi, UINT64_MAX) == VK_SUCCESS)
+          NoteCompleted(value);
+
+        return;
+      }
 
       VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
       wi.semaphoreCount = 1;

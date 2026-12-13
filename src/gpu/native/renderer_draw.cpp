@@ -21,6 +21,7 @@ SST_CVAR_DECLARE(double, main_menu_swoosh_dx);
 SST_CVAR_DECLARE(bool, native_wait_for_textures);
 SST_CVAR(bool, title_movie_cover, true, "Phones: the title screen's movie (the clouds) covers the whole screen - scaled up evenly, cropped above and below - instead of fitting the 16:9 frame between black bars");
 SST_CVAR(bool, racket_shadows, true, "Below SHADOWS HIGH (court shadows off): the players' rackets (the unskinned parts of the characters' own model files) still cast shadows, as the characters do");
+SST_CVAR(bool, ui_fit_tall, sst::menu::video::kPhone, "Screens narrower than 16:9 (16:10 tablets): the 2D layer and the movies keep their proportions (fitted to the screen's width; bars on the top or bottom edge stay on it, full-screen backgrounds and fades still cover the screen) instead of being stretched 11% taller");
 SST_CVAR(bool, main_menu_movie_fill, true, "Phones: the movie behind the main menu reaches the screen's right edge (stretched across, its left edge kept on the swoosh's curve) instead of ending at the 16:9 frame's edge");
 
 namespace sst::native
@@ -826,7 +827,9 @@ namespace sst::native
     // - Edge-touching layers anchor to the screen edge.
     // - Clip fitted 2D in the scene target to the 16:9 box.
     bool ui_fit = false, box_clip = false;
-    float edge_a = 0.0f, edge_b = 0.0f; // Edge transform: x' = a x + b (0 if unused)
+    float edge_a = 0.0f, edge_b = 0.0f;   // Edge transform: x' = a x + b (0 if unused)
+    float edge_ay = 0.0f, edge_by = 0.0f; // (taller than 16:9) y' = a y + b (0 if unused)
+    bool right_side = false;              // (measured: flat, from inside the left edge to the right edge)
 
     if ((ui_fit_x_ != 1.0f || ui_fit_y_ != 1.0f) && sst::cvars::native_ui_fit.Get() && color_rt && !color_rt->depth && color_rt->width * 10 >= width_ * 9 && !shadow_surfaces_.count(rt0))
     {
@@ -881,6 +884,7 @@ namespace sst::native
       else if (measure)
       {
         ext = MeasureDraw(base, call, vs_obj, vs_entry, first_vertex, vertex_count, data_hash);
+        right_side = ext.ok && ext.flat && ext.x0 > -0.98f && ext.x1 >= 0.98f;
 
         if (known && ext.ok)
         {
@@ -924,6 +928,45 @@ namespace sst::native
             edge_b = 1.0f - edge_a;
           }
         }
+
+        // Fit flat UI layers to the 16:9 area on taller screens. Keep full-screen backgrounds stretched and edge-aligned layers anchored.
+        if (ui_fit_y_ < 1.0f && ext.flat && !draw_movie_ && (full || ui_fit))
+        {
+          // Allow larger layers to extend slightly beyond the screen edges.
+          const bool big = ext.y1 - ext.y0 >= 0.3f;
+          const bool touch_b = ext.y0 <= -0.98f && (ext.y0 >= -1.02f || (big && ext.y0 >= -1.4f));
+          const bool touch_t = ext.y1 >= 0.98f && (ext.y1 <= 1.02f || (big && ext.y1 <= 1.4f));
+
+          if (!(full && touch_b && touch_t))
+          {
+            ui_fit = true;
+            const float k = ui_fit_y_;
+
+            // Extend simple edge-aligned layers while keeping their inner edges aligned with the UI.
+            if ((touch_b || touch_t) && vertex_count <= 64 && ext.y1 - ext.y0 >= 0.02f)
+            {
+              if (touch_b && touch_t)
+              {
+                edge_ay = 1.0f; // Preserve full screen height
+                edge_by = 0.0f;
+              }
+              else if (touch_b)
+              {
+                edge_ay = (ext.y1 * k + 1.0f) / (ext.y1 + 1.0f);
+                edge_by = edge_ay - 1.0f;
+              }
+              else
+              {
+                edge_ay = (1.0f - ext.y0 * k) / (1.0f - ext.y0);
+                edge_by = 1.0f - edge_ay;
+              }
+            }
+          }
+        }
+
+        // Letterbox movies on taller screens, except title screen clouds.
+        if (ui_fit_y_ < 1.0f && ext.flat && draw_movie_)
+          ui_fit = true;
       }
       else
       {
@@ -947,12 +990,12 @@ namespace sst::native
     bool movie_fill = false, cover = false;
 
     // Phone title clouds fill the screen with vertical cropping; other movies keep their aspect
-    if (ui_fit && draw_movie_ && edge_a == 0.0f && ui_fit_x_ < 1.0f && sst::menu::video::kPhone && sst::cvars::title_movie_cover.Get() && sst::input::TitleScreenUp() && sst::movie::CloudsPlaying())
+    if (ui_fit && draw_movie_ && edge_a == 0.0f && (ui_fit_x_ < 1.0f || ui_fit_y_ < 1.0f) && sst::menu::video::kPhone && sst::cvars::title_movie_cover.Get() && sst::input::TitleScreenUp() && sst::movie::CloudsPlaying())
     {
       cover = true;
 
       if (LogOnce(0xD200000000000002ull))
-        REXLOG_INFO("[sst-native] title screen: the movie covers the screen (x{:.3f}, cropped above and below)", 1.0f / ui_fit_x_);
+        REXLOG_INFO("[sst-native] title screen: the movie covers the screen (x{:.3f}, cropped {})", 1.0f / std::min(ui_fit_x_, ui_fit_y_), ui_fit_x_ < 1.0f ? "above and below" : "at the sides");
     }
     else if (ui_fit && draw_movie_ && edge_a == 0.0f && ui_fit_x_ < 1.0f && sst::menu::video::kPhone && sst::input::touch::OnMenus())
     {
@@ -977,10 +1020,28 @@ namespace sst::native
       }
     }
 
+    // Scale menu movies to fill taller screens, keeping right-side movies anchored and full-width movies centered.
+    if (ui_fit && draw_movie_ && !cover && edge_a == 0.0f && ui_fit_y_ < 1.0f && ui_fit_x_ >= 1.0f && sst::menu::video::kPhone && sst::cvars::main_menu_movie_fill.Get() && sst::input::touch::OnMenus())
+    {
+      const float a = 1.0f / ui_fit_y_;
+      const bool right = right_side;
+      edge_a = a;
+      edge_b = right ? 1.0f - a : 0.0f;
+      edge_ay = 1.0f; // Preserve full screen height
+      edge_by = 0.0f;
+
+      if (LogOnce(0xD200000000000003ull ^ uint64_t(right)))
+        REXLOG_INFO("[sst-native] menus: the movie covers the screen's height (x{:.3f}, {})", a, right ? "kept on the right edge" : "centred, cropped at the sides");
+    }
+
     if (capture_active_ && color_rt && color_rt->width * 10 < width_ * 9 && vertex_count <= 64)
       REXLOG_INFO("[sst-native] fit (small target {}x{}): draw {} rt {:08X} prim {} verts {} vs {:016X} depthctl {:08X}{}", color_rt->width, color_rt->height, draw_seq_, rt0, call.prim, vertex_count, vs_entry ? vs_entry->hash : 0, depthcontrol, draw_textures_);
 
-    return {ui_fit, edge_a, edge_b, movie_fill, cover};
+    if (ui_fit_y_ < 1.0f && (ui_fit || draw_movie_) && LogOnce(0xD300000000000000ull ^ (uint64_t(edge_ay != 0.0f) << 1) ^ uint64_t(draw_movie_)))
+      REXLOG_INFO("[sst-native] aspect: 2D fitted to the 16:9 box's height ({:.3f}){}", ui_fit_y_, edge_ay != 0.0f ? ", a layer kept on the top / bottom edge" : draw_movie_ ? ", a movie"
+                                                                                                                                                                             : "");
+
+    return {ui_fit, edge_a, edge_b, edge_ay, edge_by, movie_fill, cover};
   }
 
   // Bind constants (256 big-endian float4s per stage + shared), textures, UI fit, viewport and scissor
@@ -1124,6 +1185,9 @@ namespace sst::native
           if (edge_a != 0.0f)
             ct[0] = edge_a, ct[2] = edge_b; // Full-frame viewport
 
+          if (fit.edge_ay != 0.0f)
+            ct[1] = fit.edge_ay, ct[3] = fit.edge_by; // (full-frame viewport)
+
           // Scale title movie to full width, cropping vertically
           if (fit.cover)
           {
@@ -1181,7 +1245,7 @@ namespace sst::native
         }
 
         // Fit UI scissors; extend frame-edge sides to target edges for wide layouts
-        if (ui_fit && edge_a == 0.0f && !fit.cover)
+        if (ui_fit && edge_a == 0.0f && fit.edge_ay == 0.0f && !fit.cover)
         {
           const LONG fw = std::min(LONG(target_w), LONG(width_));
           const LONG fh = std::min(LONG(target_h), LONG(height_));

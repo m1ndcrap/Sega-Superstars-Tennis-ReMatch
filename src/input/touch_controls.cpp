@@ -37,7 +37,7 @@
 #include <unordered_map>
 
 SST_CVAR_DECLARE(bool, touch_diagnostics);
-SST_CVAR(std::string, touch_controls, "auto", "On-screen touch controls (a DualSense on 1P): auto (iOS: while no controller is connected), on, off");
+SST_CVAR(std::string, touch_controls, "auto", "On-screen touch controls (a DualSense on 1P): auto (phones: while no controller is connected), on, off");
 SST_CVAR(bool, touch_point_aim, true, "Touch, Virtua Squad ball game: the reticle sits under the finger (the Wii version's pointer aiming) and there is no stick; off: the stick aims");
 SST_CVAR(bool, touch_menus, true, "Touch controls: the on-screen pad shows only in matches (and on menus that can't be tapped yet); a tap on the intro / title screen is Start, a tap on a menu item picks it");
 
@@ -404,7 +404,7 @@ namespace sst::input::touch
   bool Supported()
   {
     const std::string mode = Mode();
-    return mode == "on" || (mode == "auto" && OnIos());
+    return mode == "on" || (mode == "auto" && OnPhone());
   }
 
   bool Start()

@@ -1,4 +1,4 @@
-// The phone's vibration (iOS: Core Haptics, loaded with dlopen, called through objc_msgSend) for the game's rumble on touch controls: one continuous haptic following the motors' intensity. Elsewhere: nothing.
+// The phone's vibration (iOS: Core Haptics, loaded with dlopen, called through objc_msgSend; Android: the vibrator as SDL's haptic device) for the game's rumble on touch controls: one continuous haptic following the motors' intensity. Elsewhere: nothing.
 
 #include "input/haptics.h"
 
@@ -14,7 +14,7 @@
 #include <TargetConditionals.h>
 #endif
 
-SST_CVAR(bool, touch_haptics, true, "Touch controls: the game's rumble plays on the phone's own vibration (Core Haptics) while no controller is connected");
+SST_CVAR(bool, touch_haptics, true, "Touch controls: the game's rumble plays on the phone's own vibration (iOS Core Haptics, Android's vibrator) while no controller is connected");
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 
@@ -225,6 +225,85 @@ namespace sst::input::haptics
     void *pool = objc_autoreleasePoolPush();
     SetLocked(level);
     objc_autoreleasePoolPop(pool);
+  }
+}
+
+#elif defined(__ANDROID__)
+
+#include <SDL3/SDL_haptic.h>
+#include <SDL3/SDL_init.h>
+
+#include <string>
+
+namespace sst::input::haptics
+{
+  namespace
+  {
+    std::mutex g_mutex;
+    bool g_tried = false;
+    SDL_Haptic *g_haptic = nullptr;
+    float g_level = 0.0f;
+
+    // The phone's vibrator: SDL's haptic device that isn't a controller's
+    bool ReadyLocked()
+    {
+      if (g_tried)
+        return g_haptic != nullptr;
+
+      g_tried = true;
+
+      if (!SDL_InitSubSystem(SDL_INIT_HAPTIC))
+      {
+        REXLOG_INFO("[sst-input] haptics: {}", SDL_GetError());
+        return false;
+      }
+
+      int count = 0;
+
+      if (SDL_HapticID *ids = SDL_GetHaptics(&count))
+      {
+        for (int i = 0; i < count && !g_haptic; ++i)
+        {
+          SDL_Haptic *h = SDL_OpenHaptic(ids[i]);
+
+          if (h && SDL_InitHapticRumble(h))
+            g_haptic = h;
+          else if (h)
+            SDL_CloseHaptic(h);
+        }
+
+        SDL_free(ids);
+      }
+
+      REXLOG_INFO("[sst-input] haptics: {}", g_haptic ? std::string("the phone's vibrator (") + (SDL_GetHapticName(g_haptic) ? SDL_GetHapticName(g_haptic) : "") + ")" : std::string("no vibrator"));
+      return g_haptic != nullptr;
+    }
+  }
+
+  void Set(float low, float high)
+  {
+    // Both motors as one: the stronger, the big motor's weight a little less (it is the softer rumble)
+    float level = std::clamp(std::max(low * 0.85f, high), 0.0f, 1.0f);
+
+    if (!sst::cvars::touch_haptics.Get())
+      level = 0;
+
+    std::lock_guard lock(g_mutex);
+
+    // Only changes worth a call: the game re-sends the same speeds every frame
+    if (std::fabs(level - g_level) < 0.04f && (level > 0) == (g_level > 0))
+      return;
+
+    g_level = level;
+
+    if (!ReadyLocked())
+      return;
+
+    // A long one-shot at the new strength, replaced at the next change (the game ends a rumble with zero speeds)
+    if (level > 0.0f)
+      SDL_PlayHapticRumble(g_haptic, level, 4000);
+    else
+      SDL_StopHapticRumble(g_haptic);
   }
 }
 

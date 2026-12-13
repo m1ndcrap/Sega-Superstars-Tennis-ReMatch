@@ -16,6 +16,9 @@
 #include "platform/cvars.h"
 #include "platform/guest_space.h"
 #include "platform/paths.h"
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
 #include "window/window_fit.h"
 
 #include <cstdio>
@@ -68,6 +71,23 @@ public:
     }
 #endif
 #endif
+#if defined(__ANDROID__)
+    // Android SDL settings (environment values the player sets take priority):
+    // - Back is a key (Esc: back / pause / quit), not the end of the activity
+    // - Touch input, not mouse clicks
+    setenv("SDL_ANDROID_TRAP_BACK_BUTTON", "1", 0);
+    setenv("SDL_TOUCH_MOUSE_EVENTS", "0", 0);
+    setenv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight", 0);
+
+    // Capture native errors in the app folder's logs/stderr.log
+    {
+      std::error_code ec;
+      const std::filesystem::path logs = sst::paths::DataDir() / "logs";
+      std::filesystem::create_directories(logs, ec);
+      std::freopen((logs / "stderr.log").string().c_str(), "w", stderr);
+      std::setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+#endif
   }
 
 protected:
@@ -83,8 +103,8 @@ protected:
     sst::cvars::SetDefault("gpu.driver", "sst");
     sst::cvars::SetDefault("hid.drivers", "sst");
     (void)settings.SetText(rex::SettingLayer::kLock, "hid.mnk_mode", "false"); // Custom keyboard input
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    // iOS: buffer 24 audio frames (128 ms) to cover short stalls
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+    // Phones: buffer 24 audio frames (128 ms) to cover short stalls
     sst::cvars::SetDefault("apu.max_queued_frames", "24");
 #endif
 #ifdef _WIN32
@@ -116,8 +136,12 @@ protected:
   rex::Result<void> OnInit() override
   {
     REXLOG_INFO("[sst] version {} (compiled {} {}), ReXGlue SDK 0.12.0 with the edits of sdk/", SST_VERSION, __DATE__, __TIME__);
+#if defined(__ANDROID__)
+    sst::android::LogDevice();
+#endif
     rex::ui::IUISystem &ui = GetUI();
     (void)ui.GetSettings().title.Set("Sega Superstars Tennis Rematch");
+    (void)ui.GetSettings().achievement_toasts.Set(!sst::ach::UseGameUi()); // (the game-styled popups replace the SDK's toasts: sdk/ edit)
 
     // Apply window settings through the UI task queue
     sst::menu::Initialize([&ui](const sst::window::Request &request)
@@ -153,7 +177,7 @@ private:
     if (sst::paths::InAppBundle())
     {
       const std::filesystem::path data = sst::paths::DataDir();
-      // iOS: Documents/assets only
+      // iOS: Documents/assets only. Android: Android/data/<package>/files/assets only
       const std::filesystem::path parent = sst::paths::BundleParentDir();
       const std::filesystem::path beside = parent / "assets";
       std::error_code ec;
