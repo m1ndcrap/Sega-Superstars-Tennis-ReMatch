@@ -7,6 +7,7 @@
 #include "platform/cvars.h"
 #include <format>
 #include "platform/paths.h"
+#include "gpu/native/gfx/hlsl_kernels.h"
 #if defined(__ANDROID__)
 #include "platform/android_app.h"
 #endif
@@ -424,6 +425,40 @@ namespace sst::native
     std::filesystem::create_directories(cache_dir_ / "failed", ec);
     containers_dir_ = cache_dir.parent_path() / "containers";
     std::filesystem::create_directories(containers_dir_, ec);
+
+    // Load prebuilt GPU memexport kernels from shaders/spirv_kernels.pack. Without a compiler, save missing kernels to containers/kernels for the next bake.
+    if (spirv)
+    {
+      std::unordered_map<uint64_t, std::vector<uint8_t>> kernels;
+      std::vector<uint8_t> file;
+      uint64_t file_size = 0;
+
+      if (ReadPack(sst::paths::ResourceDir() / "shaders/spirv_kernels.pack", file_size, nullptr, 0, &file) && file.size() >= 12 && std::memcmp(file.data(), "SSTKRN01", 8) == 0)
+      {
+        uint32_t count = 0;
+        std::memcpy(&count, file.data() + 8, 4);
+        size_t at = 12;
+
+        for (uint32_t i = 0; i < count && at + 12 <= file.size(); ++i)
+        {
+          uint64_t key = 0;
+          uint32_t bytes = 0;
+          std::memcpy(&key, file.data() + at, 8);
+          std::memcpy(&bytes, file.data() + at + 8, 4);
+          at += 12;
+
+          if (at + bytes > file.size())
+            break;
+
+          kernels[key].assign(file.data() + at, file.data() + at + bytes);
+          at += bytes;
+        }
+
+        REXLOG_INFO("[sst-native] kernel pack: {} compute kernels (memexport on the GPU)", kernels.size());
+      }
+
+      gfx::HlslKernels::SetPrebuilt(std::move(kernels), containers_dir_ / "kernels");
+    }
 
     REXLOG_INFO("[sst-native] shader precision: {}", fast_ ? "FAST (plain multiplies)" : "ACCURATE (Xbox 360 multiply rule)");
 

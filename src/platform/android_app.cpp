@@ -1,5 +1,6 @@
 // Android: the phone, its big CPU cores, thread priorities and the Java activity's services
 
+#include <cstring>
 #include "platform/android_app.h"
 
 #include "platform/cvars.h"
@@ -28,6 +29,7 @@
 
 SST_CVAR(int32_t, android_helpers_little, -1, "Android: helper threads (morph / memexport workers, vertex decoding, pipeline and shader workers, the GPU progress thread) stay off the big cores so the game's and the render thread have them; -1 = when the phone has 2 big cores or fewer, 0 = never, 1 = always");
 SST_CVAR(bool, android_perf_hint, true, "Android 13+: tell the system's power manager (ADPF performance hints) how long each game frame's work took against 1/60 s, so it raises the CPU clocks when frames run long");
+SST_CVAR(int32_t, android_own_core, -1, "Android: the render thread and the game's rendering thread each get a big core of their own, so a wake-up of one never lands on the other's core and takes turns with it (run 009: the game thread ran only 57% of its frame); -1 = when the phone has 2 or more big cores, 0 = never (both on all big cores), 1 = always");
 SST_CVAR(bool, android_big_cores, true, "Android: the game's rendering thread and the render thread stay on the phone's big CPU cores (Snapdragon 845: cpu4-7); false leaves them to the scheduler");
 
 namespace sst::android
@@ -159,17 +161,29 @@ namespace sst::android
     if (!big || !sst::cvars::android_big_cores.Get())
       return;
 
+    // One big core each: the render thread the highest, the game's rendering thread the next (both wake each other every batch; sharing a core they'd take turns)
+    uint64_t mask = big;
+    const int own = sst::cvars::android_own_core.Get();
+
+    if (own != 0 && std::popcount(big) >= 2)
+    {
+      const unsigned top = 63u - unsigned(std::countl_zero(big));
+      const uint64_t rest = big & ~(1ull << top);
+      const unsigned next = 63u - unsigned(std::countl_zero(rest));
+      mask = std::strcmp(what, "render") == 0 ? (1ull << top) : (1ull << next);
+    }
+
     cpu_set_t set;
     CPU_ZERO(&set);
 
     for (unsigned i = 0; i < 64; ++i)
     {
-      if (big & (1ull << i))
+      if (mask & (1ull << i))
         CPU_SET(i, &set);
     }
 
     const bool ok = sched_setaffinity(0, sizeof(set), &set) == 0;
-    REXLOG_INFO("[sst-android] {} thread on the big cores ({}){}", what, CoreList(big), ok ? "" : ": refused");
+    REXLOG_INFO("[sst-android] {} thread on {} ({}){}", what, mask == big ? "the big cores" : "a big core of its own", CoreList(mask), ok ? "" : ": refused");
   }
 
   namespace

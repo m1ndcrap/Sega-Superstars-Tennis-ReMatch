@@ -8,6 +8,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,12 @@ namespace sst::gfx
 
     HlslKernels(const HlslKernels &) = delete;
     HlslKernels &operator=(const HlslKernels &) = delete;
+
+    // Kernels baked on the build machine (shaders/spirv_kernels.pack since phones have no DXC) and where to save the ones missing from it for the next bake
+    static void SetPrebuilt(std::unordered_map<uint64_t, std::vector<uint8_t>> kernels, std::filesystem::path harvest_dir);
+
+    // A kernel's identity in the pack
+    static uint64_t Key(std::string_view source, std::string_view entry);
 
     // Get the pipeline by source address and entry point.
     // Caller must keep source alive; returns null while compiling or on failure.

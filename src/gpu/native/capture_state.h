@@ -155,6 +155,7 @@ namespace sst::native::capture
     std::vector<Arena *> free_arenas;
     uint64_t frames_done = 0;
     bool stop = false;
+    bool render_waiting = false; // Wake only when the render thread is sleeping to avoid unnecessary syscalls
     std::thread thread;
   };
 

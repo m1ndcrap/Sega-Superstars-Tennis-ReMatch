@@ -587,7 +587,7 @@ if(SST_NATIVE_IOS OR SST_NATIVE_ANDROID)
 
   # The SPIR-V shader packs
   set(_sst_ios_packs "")
-  foreach(_p IN ITEMS spirv.pack spirv_fast.pack)
+  foreach(_p IN ITEMS spirv.pack spirv_fast.pack spirv_kernels.pack)
     if(EXISTS "${SST_SPIRV_PACK_DIR}/${_p}")
       list(APPEND _sst_ios_packs "${SST_SPIRV_PACK_DIR}/${_p}")
     endif()
@@ -957,6 +957,23 @@ if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS AND NOT SST_NATIVE_ANDROID)
       )
     endif()
 
+    # Compute kernels (memexport on the GPU) saved by phones, which have no DXC: <phone>/files/cache/containers/kernels/*.hlsl -> shaders/spirv_kernels.pack
+    set(SST_KERNEL_HARVEST_DIR "${CMAKE_BINARY_DIR}/cache/containers/kernels" CACHE PATH "Folder of compute kernels (*.hlsl) saved by Android / iOS runs, baked into shaders/spirv_kernels.pack")
+    file(GLOB _kernel_files CONFIGURE_DEPENDS "${SST_KERNEL_HARVEST_DIR}/*.hlsl")
+
+    if(_kernel_files)
+      list(LENGTH _kernel_files _kernel_count)
+      message(STATUS "sst_rematch: baking ${_kernel_count} saved compute kernel(s) from ${SST_KERNEL_HARVEST_DIR} into shaders/spirv_kernels.pack")
+      list(APPEND _spv_packs "${_xr_gen}/spirv_kernels.pack")
+      add_custom_command(
+        OUTPUT "${_xr_gen}/spirv_kernels.pack"
+        COMMAND sst_shader_bake --spirv --kernels "${SST_KERNEL_HARVEST_DIR}" --out "${_xr_gen}/spirv_kernels.pack" --dxc "${_dxs_bin}"
+        DEPENDS sst_shader_bake ${_kernel_files}
+        COMMENT "Compiling saved compute kernels for Vulkan (sst_shader_bake --kernels)"
+        VERBATIM
+      )
+    endif()
+
     add_custom_target(sst_shader_pack_spirv DEPENDS ${_spv_packs})
     add_dependencies(sst_rematch sst_shader_pack_spirv)
     add_custom_command(TARGET sst_rematch POST_BUILD
@@ -989,6 +1006,8 @@ if(SST_NATIVE_MAC)
   set(SST_HOST_CXX "" CACHE FILEPATH "iOS / macOS for another CPU: the build machine's C++ compiler, for tools run during the build (default: c++ / g++ / clang++ on PATH)")
   set(SST_MSL_REQUESTS_DIR "" CACHE PATH "Metal: one more folder with msl_requests*.txt for the MSL pack (a run's cache folder: the shaders it converted itself, e.g. a Mac's ~/Library/Application Support/SST Rematch/cache)")
   set(_sst_msl_pack_file "")
+
+  list(FILTER _sst_msl_packs EXCLUDE REGEX "spirv_kernels\\.pack$") # (compute kernels: not shader packs)
 
   if(SST_MSL_PACK AND _sst_msl_packs)
     set(_host_cxx "${SST_HOST_CXX}")

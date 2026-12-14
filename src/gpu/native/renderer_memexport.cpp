@@ -87,8 +87,10 @@ namespace sst::native
         return fail("index buffer memory gone");
 
       thread_local std::vector<uint8_t> raw; // kept by the thread, not zero-filled per draw
+
       if (raw.size() < aligned_end - aligned_begin)
-          raw.resize(aligned_end - aligned_begin);
+        raw.resize(aligned_end - aligned_begin);
+
       SwapVertexData(index_endian, GuestPtr(base, ib_addr + aligned_begin), raw.data(), aligned_end - aligned_begin);
       const uint8_t *src = raw.data() + (first_byte - aligned_begin);
 
@@ -212,6 +214,11 @@ namespace sst::native
       job->verify_size = streams[0].size;
       job->verify_inputs = false; // (the GPU ran on its own copies)
     }
+
+#if defined(__ANDROID__)
+    // Collect missing GPU kernels once per shader for offline baking; validate before use
+    HarvestGpuKernels(vs_entry->hash, job->ucode);
+#endif
 
     // (on the GPU too in the frame: same conditions, every run. The frame is begun here if it hasn't been - the characters' memexports come before its first drawing)
     if (sst::cvars::gpu_memexport.Get() == "frame" && !recording_ && GpuComputeAvailable())

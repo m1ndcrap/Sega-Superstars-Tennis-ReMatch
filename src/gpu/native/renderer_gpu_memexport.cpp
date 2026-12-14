@@ -177,6 +177,24 @@ namespace sst::native
     return slot;
   }
 
+  void Renderer::HarvestGpuKernels(uint64_t vs_hash, const std::vector<uint32_t> &ucode)
+  {
+    if (sst::cvars::gpu_memexport.Get() != "frame" || gpu_probe_ == GpuProbe::kPassed || !gfx_ || gfx_->kernel_language() != gfx::KernelLanguage::kHlslSpirv || !kernel_harvested_.insert(vs_hash).second)
+      return;
+
+    const auto *kernel = static_cast<const GpuShaderKernel *>(GpuKernelFor(vs_hash, ucode).get());
+    const std::string &generic = memexport_gpu::KernelSource(KernelLanguage(gfx_->kernel_language()));
+
+    if (kernel && kernel->program.ok && !kernel->specialised.empty())
+      gfx_->ComputeKernel(&kernel->specialised, "sst_memexport");
+
+    if (kernel_harvested_.size() == 1)
+    {
+      gfx_->ComputeKernel(&generic, "sst_memexport");
+      gfx_->ComputeKernel(&memexport_gpu::VertexDecodeSource(KernelLanguage(gfx_->kernel_language())), "sst_vdecode");
+    }
+  }
+
   // Sample the first run, then once per second per shader
   bool Renderer::WantGpuMemexportCheck(uint64_t vs_hash)
   {

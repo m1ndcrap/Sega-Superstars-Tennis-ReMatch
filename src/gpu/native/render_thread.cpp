@@ -171,8 +171,15 @@ namespace sst::native::capture
         {
           std::unique_lock lock(q.mutex);
 
-          q.work_cv.wait(lock, [&]
-                         { return q.stop || !q.batches.empty(); });
+          if (!q.stop && q.batches.empty())
+          {
+            q.render_waiting = true;
+
+            q.work_cv.wait(lock, [&]
+                           { return q.stop || !q.batches.empty(); });
+
+            q.render_waiting = false;
+          }
 
           if (q.batches.empty())
             return; // stopping
