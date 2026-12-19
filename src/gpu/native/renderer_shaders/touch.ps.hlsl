@@ -1,4 +1,4 @@
-// Touch overlay: one control per draw. offset.xy = top-left, z = size (px), w = shape | pressed << 8 | no label << 9; rect.xy = stick knob offset
+// Touch overlay: one control per draw. offset.xy = top-left, z = size (px), w = shape | pressed << 8 | no label << 9 | (1 - squash) * 1000 << 24; rect.xy = stick knob offset
 // Shapes: 0 cross (green TOPSPIN), 1 circle, 2 square (red SLICE), 3 triangle; 4-7 L1/L2/R1/R2; 8 options, 9 create; 10-13 d-pad U/D/L/R; 14 stick, 15 superstar, 16 partner, 17 camera, 18 back
 static const uint kGlyphs[4] = {0x4927, 0x6BAD, 0x2C97, 0x73E7}; // L, R, 1, 2 (3x5 bitmaps)
 static const uint kLetters[9] = {0x7492, 0x7B6F, 0x7BE4, 0x79CF, 0x7497, 0x5FFD, 0x4927, 0x7927, 0x79E7}; // T O P S I N L C E
@@ -55,7 +55,8 @@ bool FontBit(uint g, int2 cell)
 float4 Shade(float4 pos)
 {
   const float size = max(float(offset.z), 1.0);
-  const float2 c = ((pos.xy - float2(offset.xy)) / size) * 2.0 - 1.0; // -1..1 across the box
+  const float squash = 1.0 - float(uint(offset.w) >> 24) / 1000.0; // (the box's height / its width on the frame: a 16:10 screen shows the 16:9 frame 1/squash taller)
+  const float2 c = ((pos.xy - float2(offset.xy)) / float2(size, size * squash)) * 2.0 - 1.0; // -1..1 across the box
   const uint shape = uint(offset.w) & 0xFF;
   const float keep = 1.0 - float((uint(offset.w) >> 16) & 0xFF) / 255.0; // Text fade follows game alpha
   const bool pressed = (uint(offset.w) & 0x100) != 0;

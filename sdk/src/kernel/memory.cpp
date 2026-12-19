@@ -258,7 +258,8 @@ namespace rex::kernel
       return false;
     }
 
-    if ((system_page_size_ > 0x1000) != rex::memory::detail::kPhysicalOffsetInCode)
+    // A build that adds the 0x1000 offset in code runs on any page size (Android: 4 KiB and 16 KiB devices); one that maps it needs 4 KiB pages
+    if (system_page_size_ > 0x1000 && !rex::memory::detail::kPhysicalOffsetInCode)
     {
       REXSYS_ERROR("The host page size is 0x{:X}, which does not match how this build applies the 0xE0000000 "
                    "view offset. Rebuild with the CMake option REX_PHYSICAL_OFFSET_IN_CODE {}.",
@@ -476,7 +477,8 @@ namespace rex::kernel
   int GuestAddressSpace::MapViews(u8 *mapping_base)
   {
     REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
-    u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
+    // With the offset added in code the 0xE0000000 view starts at physical 0 whatever the page size (on 4 KiB pages the mask alone would keep the 0x1000)
+    u64 page_mask = rex::memory::detail::kPhysicalOffsetInCode ? ~static_cast<u64>(std::max<u32>(system_page_size_, 0x10000) - 1) : ~static_cast<u64>(system_page_size_ - 1);
 
     for (size_t n = 0; n < rex::CountOf(kViewRanges); n++)
     {

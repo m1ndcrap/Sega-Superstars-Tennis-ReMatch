@@ -238,7 +238,7 @@ namespace sst::input::touch::detail
   extern std::atomic<bool> g_watching;
   extern std::atomic<bool> g_touch_preferred;
   extern std::atomic<bool> g_driver_made;
-  bool OnIos();
+  bool OnPhone();
   std::string Mode();
   void ToFrame(SDL_WindowID window_id, float wx, float wy, float &fx, float &fy);
   float LayoutX(float x);

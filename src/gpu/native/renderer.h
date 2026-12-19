@@ -143,7 +143,7 @@ namespace sst::native
       std::vector<UploadPage> pages;
       size_t page = 0, offset = 0;
       bool alloc_failed = false; // a new upload page couldn't be made this frame (not retried until the next frame)
-      uint32_t idle_frames = 0; // frames in a row that left pages unused (freed after a while, so a match start's burst doesn't keep them)
+      uint32_t idle_frames = 0;  // frames in a row that left pages unused (freed after a while, so a match start's burst doesn't keep them)
     };
 
     struct Upload
@@ -295,18 +295,18 @@ namespace sst::native
     {
       uint64_t hash = 0; // XXH3 of the guest source data last stored
       uint64_t offset = 0, generation = 0;
-      uint32_t size = 0;           // bytes stored (0 = nothing yet)
-      uint32_t changes = 0;        // times the source data changed
-      uint32_t vmin = 0, vmax = 0; // index entries: referenced vertex range
-      bool dynamic = false;        // changes too often to cache
-      uint32_t stable = 0;         // consecutive checks with unchanged data
-      uint64_t checked_frame = 0;  // frame of the last hash check
-      uint32_t stamp = 0;          // write-watch stamp of the guest source taken before the last unchanged hash check
-      bool armed = false;          // its pages are watched and `stamp` is valid
-      bool no_watch = false;       // its pages are written often while the data stays the same: hashed every frame instead
-      uint8_t false_alarms = 0;    // stamp changed, data didn't
-      uint64_t verified_frame = 0; // frame of the last hash check that found the data unchanged
-      uint64_t pending_frame = ~0ull; // stored this frame: the copy into the pool runs at the frame's end (FlushGeoCopies)...
+      uint32_t size = 0;               // bytes stored (0 = nothing yet)
+      uint32_t changes = 0;            // times the source data changed
+      uint32_t vmin = 0, vmax = 0;     // index entries: referenced vertex range
+      bool dynamic = false;            // changes too often to cache
+      uint32_t stable = 0;             // consecutive checks with unchanged data
+      uint64_t checked_frame = 0;      // frame of the last hash check
+      uint32_t stamp = 0;              // write-watch stamp of the guest source taken before the last unchanged hash check
+      bool armed = false;              // its pages are watched and `stamp` is valid
+      bool no_watch = false;           // its pages are written often while the data stays the same: hashed every frame instead
+      uint8_t false_alarms = 0;        // stamp changed, data didn't
+      uint64_t verified_frame = 0;     // frame of the last hash check that found the data unchanged
+      uint64_t pending_frame = ~0ull;  // stored this frame: the copy into the pool runs at the frame's end (FlushGeoCopies)...
       gfx::GpuAddress pending_gpu = 0; // ...so until then draws read the frame's upload it came from
     };
     struct GeoCopy
@@ -379,8 +379,10 @@ namespace sst::native
 
     // --sst_gpu_memexport=verify (memexport_gpu.h): samples of the CPU runs repeated on the GPU and compared (renderer_memexport.cpp)
     struct GpuMemexportCheck;
-    std::shared_ptr<GpuMemexportCheck> gpu_check_;                       // (shared with the GPU completion handlers)
-    std::unordered_map<uint64_t, std::shared_ptr<void>> gpu_programs_;   // memexport_gpu::Program by shader
+    std::shared_ptr<GpuMemexportCheck> gpu_check_;                                       // Shared with the GPU completion handlers
+    std::unordered_map<uint64_t, std::shared_ptr<void>> gpu_programs_;                   // memexport_gpu::Program by shader
+    std::unordered_set<uint64_t> kernel_harvested_;                                      // On mobile devices, memexport shaders whose GPU kernels were asked for, so missing ones get saved for the bake
+    void HarvestGpuKernels(uint64_t vs_hash, const std::vector<uint32_t> &ucode);        // On mobile devices, ask for its GPU kernels so missing ones are saved
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> gpu_check_last_; // per shader: when last sampled
     std::chrono::steady_clock::time_point gpu_check_any_{};
     bool GpuComputeAvailable() const; // (the backend runs compute kernels and passed the probe: GPU memexport)
@@ -394,6 +396,7 @@ namespace sst::native
       kFailed,
     };
     GpuProbe gpu_probe_ = GpuProbe::kNotRun;
+    uint32_t gpu_probe_retries_ = 0; // Probe runs whose output was never written
     uint32_t gpu_probe_slot_ = 0;
     const uint32_t *gpu_probe_out_ = nullptr;
     std::vector<uint32_t> gpu_probe_params_;
@@ -462,13 +465,13 @@ namespace sst::native
       gfx::GpuAddress gpu = 0; // 0: this run wasn't on the GPU (the CPU's output, in guest memory, is the latest)
       bool gpu_only = false;   // the CPU didn't run it: guest memory has older output (written back later)
     };
-    std::vector<GpuMorphOutput> gpu_outputs_;                   // this frame's memexport runs, in order
+    std::vector<GpuMorphOutput> gpu_outputs_; // this frame's memexport runs, in order
     // Last frame's output pages, kept untouched this frame: a draw reading last frame's morph output (replays) reads it here exactly instead of from stale guest memory
     std::vector<GpuMorphOutput> gpu_outputs_prev_;
     const GpuMorphOutput *PrevGpuOutput(uint64_t begin, uint64_t end) const; // (the latest of last frame's runs writing into [begin, end))
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> gpu_decode_check_last_;
     std::chrono::steady_clock::time_point gpu_decode_check_any_{};
-    const uint8_t *gpu_decode_pending_ = nullptr;              // (the sampled draw's GPU output, for GpuDecodeCheck)
+    const uint8_t *gpu_decode_pending_ = nullptr; // (the sampled draw's GPU output, for GpuDecodeCheck)
     uint64_t gpu_decode_pending_vs_ = 0;
     struct GpuDecodeSample
     {
@@ -476,10 +479,10 @@ namespace sst::native
       uint32_t size = 0;
       uint64_t vs = 0;
     };
-    std::unordered_map<uint32_t, std::vector<GpuDecodeSample>> gpu_decode_checks_; // by frame slot
+    std::unordered_map<uint32_t, std::vector<GpuDecodeSample>> gpu_decode_checks_;    // by frame slot
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<void>>> gpu_frame_runs_; // by frame slot (GpuFrameRun)
-    uint32_t gpu_frame_dispatches_ = 0;                                                // this frame's
-    std::string GpuMemexportCheckText(); // this period's figures for the log, then reset ("" when off)
+    uint32_t gpu_frame_dispatches_ = 0;                                               // this frame's
+    std::string GpuMemexportCheckText();                                              // this period's figures for the log, then reset ("" when off)
     const char *LoadVsState(const uint8_t *base, uint32_t dev, uint32_t vs_obj, const ShaderEntry *vs_entry, std::vector<uint32_t> &ucode, float *constants, uint32_t bools[8], uint32_t fetch[192], uint32_t loops[32], uint32_t *literals);
     bool ComputeFetchRecords(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count);
     std::unordered_map<uint32_t, std::vector<int32_t>> fetch_records_;
@@ -587,7 +590,11 @@ namespace sst::native
         float v[4] = {};
       };
       std::vector<Uniform> uniform;
-      void Ununiform(uint32_t slice) { if (slice < uniform.size()) uniform[slice].valid = false; }
+      void Ununiform(uint32_t slice)
+      {
+        if (slice < uniform.size())
+          uniform[slice].valid = false;
+      }
       void UnuniformAll() { uniform.clear(); }
 
       // What the texture cache samples for this page: this texture, or the 3D scene's target itself (SceneDirect); swap = red / blue swapped against the page's fetch
@@ -613,7 +620,7 @@ namespace sst::native
     void RestoreDrawState();
     void PresentRenderTargets();
     void FillGlowDepth(HostRT &d, const ResolvedTexture &src); // (glow occlusion: sst_native_glow_occlusion)
-    uint32_t scene_depth_page_ = 0;                          // this frame's full-size scene depth resolve (glow occlusion)
+    uint32_t scene_depth_page_ = 0;                            // this frame's full-size scene depth resolve (glow occlusion)
     uint64_t scene_depth_frame_ = ~0ull;
     // The scene depth's copy at 1/2 or 1/4 size when its readers are no larger (the glow layer, 320x180 of 1280x720): when a wider reader last sampled it, and the copy's size
     uint64_t depth_copy_full_frame_ = 0, depth_copy_half_frame_ = 0;
@@ -710,7 +717,7 @@ namespace sst::native
     double backdrop_ms_ = 0;
     std::chrono::steady_clock::time_point backdrop_logged_{};
     gfx::GpuAddress GpuDecodeVertices(DrawContext &d, uint32_t host_stride, bool *check); // (renderer_gpu_memexport.cpp)
-    bool RunMemexportDraw(DrawContext &d); // true: a memory-export (morph) pass, run on the CPU
+    bool RunMemexportDraw(DrawContext &d);                                                // true: a memory-export (morph) pass, run on the CPU
     bool SelectRenderTarget(DrawContext &d);
     bool ChooseTopology(DrawContext &d);
     bool ResolvePixelShader(DrawContext &d);
@@ -726,10 +733,11 @@ namespace sst::native
 
     struct UiFit
     {
-      bool fit = false;             // squeezed into the centred 16:9 box
-      float edge_a = 0, edge_b = 0; // a layer on one edge of the frame: clip x' = a x + b (0: none)
-      bool fill = false;            // the movie behind the main menu, stretched to the screen's right edge (edge_a / edge_b)
-      bool cover = false;           // (phones) the title screen's movie: scaled up evenly to cover the whole screen (cropped above and below)
+      bool fit = false;               // squeezed into the centred 16:9 box
+      float edge_a = 0, edge_b = 0;   // a layer on one edge of the frame: clip x' = a x + b (0: none)
+      float edge_ay = 0, edge_by = 0; // (screens taller than 16:9) a layer on the top or bottom edge: clip y' = a y + b (0: none)
+      bool fill = false;              // the movie behind the main menu, stretched to the screen's right edge (edge_a / edge_b)
+      bool cover = false;             // (phones) the title screen's movie: scaled up evenly to cover the whole screen (cropped above and below)
     };
 
     UiFit FitUi(DrawContext &d);
@@ -772,25 +780,25 @@ namespace sst::native
     std::unordered_set<uint32_t> bloom_final_pages_, bloom_early_pages_;
     std::unordered_set<uint64_t> solid_vs_; // vertex shaders that drew solid geometry into the 3D scene this frame (FringeDepthPass)
     void FringeDepthPass(DrawContext &d);
-    bool shadows_off_ = false;            // no shadow map at all (CHAR SHADOWS and COURT SHADOWS both off)
-    bool char_shadows_off_ = false;       // SHADOWS OFF: skinned casters (characters, NPCs) left out of the shadow map
-    bool npc_shadows_off_ = false;        // SHADOWS LOW: of those, only the players' / COM's (PlayerDraw) kept
-    bool court_shadows_off_ = false;      // COURT SHADOWS OFF: the other casters left out, and the court's lit draws darkened
-    bool Skinned(const ShaderEntry *vs) const; // (a vertex shader with blend weights: characters, NPCs)
-    uint32_t FirstStreamPhys(const DrawContext &d) const; // guest physical address of the draw's first vertex stream; 0 for immediate draws
-    bool CharacterDraw(const DrawContext &d) const; // (CHAR SHADOWS: skinned, not from the court's GPU data)
-    bool PlayerDraw(const DrawContext &d) const;    // (SHADOWS LOW: skinned and not from the court's data - the players / COM; the crowd and skinned scenery are in it)
-    bool OutsideCourtData(const DrawContext &d) const; // (vertices from outside the court's GPU data: missions' objects)
+    bool shadows_off_ = false;                             // no shadow map at all (CHAR SHADOWS and COURT SHADOWS both off)
+    bool char_shadows_off_ = false;                        // SHADOWS OFF: skinned casters (characters, NPCs) left out of the shadow map
+    bool npc_shadows_off_ = false;                         // SHADOWS LOW: of those, only the players' / COM's (PlayerDraw) kept
+    bool court_shadows_off_ = false;                       // COURT SHADOWS OFF: the other casters left out, and the court's lit draws darkened
+    bool Skinned(const ShaderEntry *vs) const;             // (a vertex shader with blend weights: characters, NPCs)
+    uint32_t FirstStreamPhys(const DrawContext &d) const;  // guest physical address of the draw's first vertex stream; 0 for immediate draws
+    bool CharacterDraw(const DrawContext &d) const;        // (CHAR SHADOWS: skinned, not from the court's GPU data)
+    bool PlayerDraw(const DrawContext &d) const;           // (SHADOWS LOW: skinned and not from the court's data - the players / COM; the crowd and skinned scenery are in it)
+    bool OutsideCourtData(const DrawContext &d) const;     // (vertices from outside the court's GPU data: missions' objects)
     bool RigidSkinned(DrawContext &d, bool probe = false); // (one bone for all its vertices: a tree's piece on OutRun's / Monkey Ball's court)
     std::unordered_map<uint64_t, bool> rigid_cache_;
     int rigid_logged_ = 0, rigid_probes_ = 0;
-    uint32_t rigid_court_ = 0; // sst::court::CourtLoads() they are for
+    uint32_t rigid_court_ = 0;                                // sst::court::CourtLoads() they are for
     uint32_t afterburner_court_ = 0, afterburner_frames_ = 0; // (the After Burner court's automatic render-target trace)
     void LogMissionCaster(const DrawContext &d);
     std::unordered_set<uint32_t> mission_caster_logged_;
     void LogShadowCaster(const DrawContext &d, bool skinned);
     std::unordered_set<uint64_t> caster_logged_;
-    bool SamplesVolume(const ShaderEntry *ps); // (a pixel shader with a 3D fetch: the shadow map)
+    bool SamplesVolume(const ShaderEntry *ps);            // (a pixel shader with a 3D fetch: the shadow map)
     bool bloom_off_ = false;                              // VIDEO > BLOOM OFF: the quarter-size glow / bloom targets stay black
     bool fxaa_ = false;                                   // VIDEO > ANTI-ALIASING FXAA: on the 3D scene's colour resolves
     uint32_t msaa_ = 1;                                   // VIDEO > ANTI-ALIASING MSAA: samples of the 3D scene's targets
@@ -854,9 +862,9 @@ namespace sst::native
     std::unordered_set<uint64_t> top_shaders_saved_; // (the heaviest vertex shaders' containers written to cache/top_shaders)
     bool draw_composite_ = false;
     bool draw_texture_deferred_ = false; // this draw samples a texture whose upload waits for a later frame (BindTextures): not drawn
-    bool draw_movie_ = false; // this draw samples a movie's Y plane (1280x720, k_8: CRI's textures)
-    std::string draw_textures_;                    // F9 capture: textures this draw samples
-    bool trace_draw_ = false;                      // --sst_native_trace_vs matched this draw
+    bool draw_movie_ = false;            // this draw samples a movie's Y plane (1280x720, k_8: CRI's textures)
+    std::string draw_textures_;          // F9 capture: textures this draw samples
+    bool trace_draw_ = false;            // --sst_native_trace_vs matched this draw
     uint32_t traced_draws_ = 0;
     std::array<Scale2, kOutputs> output_scale_{};
     Scale2 depth_scale_;
@@ -1046,7 +1054,7 @@ namespace sst::native
     std::unordered_map<uint64_t, PipelineEntry> pipelines_;
     uint64_t pipelines_evicted_ = 0;
     std::unordered_set<uint64_t> remade_; // pipelines freed for memory this session (asked for again: made ahead of the queue, waited for)
-    double frame_remade_wait_ms_ = 0;      // this frame's waiting for those
+    double frame_remade_wait_ms_ = 0;     // this frame's waiting for those
     static constexpr double kRemadeWaitMs = 50;
     void EvictPipelines();
     std::unordered_set<uint64_t> failed_pipelines_;
@@ -1059,7 +1067,7 @@ namespace sst::native
     uint32_t skip_hidden_run_ = 0; // frames in a row kept off screen for a missing draw (mid-match)
     std::atomic<bool> hold_game_{false};
     std::atomic<int> pipelines_outstanding_{0}; // queued or compiling (PipelineWorkers)
-    std::atomic<int64_t> hold_spent_ms_{0};      // this arrival's holds so far
+    std::atomic<int64_t> hold_spent_ms_{0};     // this arrival's holds so far
     std::unordered_map<uint64_t, std::shared_ptr<PipelineJob>> pending_pipelines_;
     std::unordered_map<const ShaderVariant *, uint64_t> dxil_hashes_;
     uint64_t DxilHash(const ShaderVariant *v);
@@ -1073,8 +1081,8 @@ namespace sst::native
     // Frame pacing at the hand-off (slot_mutex_): frames finished vs taken by the driver at the guest's swaps; repeats = taken twice, skips = never taken
     uint64_t latest_seq_ = 0, acquired_seq_ = 0;
     int acquired_slot_ = -1;
-    int prev_acquired_slot_ = -1; // the frame shown before: a paint taken just before the newest frame may still read it
-    uint32_t draw_free_serial_ = 0; // the draw being recorded's DrawCall::free_serial
+    int prev_acquired_slot_ = -1;      // the frame shown before: a paint taken just before the newest frame may still read it
+    uint32_t draw_free_serial_ = 0;    // the draw being recorded's DrawCall::free_serial
     std::condition_variable frame_cv_; // a new frame finished (latest_seq_)
     uint64_t acquires_ = 0, acquire_repeats_ = 0, acquire_skips_ = 0;
 
@@ -1108,26 +1116,28 @@ namespace sst::native
       uint64_t shimmer_occluded = 0; // (After Burner heat shimmer draws given the scene depth)
       uint64_t shadow_char_draws = 0, shadow_court_draws = 0, shadow_left_out = 0, court_darkened = 0, shadow_mission_objects = 0, shadow_rigid_left = 0, shadow_rackets = 0;
       uint64_t rect_clears_deferred = 0, rect_clears_dropped = 0, rect_clears_merged = 0, rect_clears_run = 0;
-      uint64_t layout_cache_hits = 0, layout_cache_misses = 0; // vertex layout cache
+      uint64_t layout_cache_hits = 0, layout_cache_misses = 0;                                                                 // vertex layout cache
       uint64_t lod_jobs = 0, lod_built = 0, lod_useless = 0, lod_draws = 0, lod_triangles_before = 0, lod_triangles_after = 0; // MODEL DETAIL (model_lod.h): builds asked / finished / not worth it; draws given lighter indices and their triangles before / after
-      uint64_t lod_simplified[3] = {}, lod_unknown_files = 0, lod_kept[4] = {}; // court / animated people & scenery / characters; alpha-tested, blended, no depth write, depth bias
+      uint64_t lod_simplified[3] = {}, lod_unknown_files = 0, lod_kept[4] = {};                                                // court / animated people & scenery / characters; alpha-tested, blended, no depth write, depth bias
       double lod_build_ms = 0;
       uint64_t geo_vertex_hits = 0, geo_index_hits = 0, geo_stores = 0, geo_store_bytes = 0, geo_dynamic = 0, geo_flushes = 0, geo_trusted = 0, geo_watch_trusted = 0, geo_watch_arms = 0, geo_watch_false = 0;
       // Where the vertex phase goes (CPU load): hashing for the geometry cache, and decoding by why the data wasn't cached
       double vtx_hash_ms = 0, vtx_decode_ms = 0;
-      uint64_t vtx_parallel_draws = 0; // (big draws decoded on several threads)
-      uint64_t geo_store_later = 0; // (past the frame's geometry copies)
-      uint64_t upload_prepass_frames = 0; // (frames whose texture uploads ran ahead of the drawing)
+      uint64_t vtx_parallel_draws = 0;                              // (big draws decoded on several threads)
+      uint64_t geo_store_later = 0;                                 // (past the frame's geometry copies)
+      uint64_t upload_prepass_frames = 0;                           // (frames whose texture uploads ran ahead of the drawing)
       uint64_t vtx_morph_reused = 0, vtx_morph_reused_vertices = 0; // (morph output decoded earlier in the frame, used again)
-      uint64_t pipelines_remade = 0, pipelines_remade_in_time = 0; // (freed earlier, asked for again: waited for / ready within the wait)
-      double submit_targets_ms = 0, submit_call_ms = 0; // (frame end: presenting the render targets / the driver's submit)
+      uint64_t pipelines_remade = 0, pipelines_remade_in_time = 0;  // (freed earlier, asked for again: waited for / ready within the wait)
+      double submit_targets_ms = 0, submit_call_ms = 0;             // (frame end: presenting the render targets / the driver's submit)
+      double submit_end_ms = 0, submit_uploads_ms = 0;
+      double one_ahead_wait_ms = 0;
       uint64_t vtx_hash_bytes = 0, vtx_decoded_morph = 0, vtx_decoded_dynamic = 0, vtx_decoded_miss = 0, vtx_decoded_uncacheable = 0, vtx_decoded_computed = 0, vtx_decoded_fast = 0;
       uint64_t scissored_draws = 0;
       uint64_t pipelines_created = 0, pipelines_failed = 0, pipelines_from_cache = 0, skip_pipeline_pending = 0;
       double pipeline_ms = 0;
       uint64_t pipelines_urgent = 0; // built at once for a UI-like draw instead of in the background
       double pipeline_urgent_ms = 0;
-      std::unordered_map<uint32_t, uint64_t> prims;          // xenos prim -> draws
+      std::unordered_map<uint32_t, uint64_t> prims; // xenos prim -> draws
       // (the 3D scene's and the shadow maps' draws by vertex shader - draws and vertices - to find the heavy ones)
       struct VsLoad
       {

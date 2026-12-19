@@ -178,6 +178,13 @@ if (WIN32)
   else ()
     message(FATAL_ERROR "Unsupported Windows architecture: ${REX_TARGET_PROCESSOR}")
   endif ()
+elseif (ANDROID)
+  # Android reuses the Linux paths (REX_PLATFORM_ANDROID with REX_PLATFORM_LINUX), arm64-v8a only. Codegen runs on the build machine, as for iOS
+  if (NOT REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+    message(FATAL_ERROR "ReXGlue on Android supports arm64-v8a only (ANDROID_ABI=arm64-v8a)")
+  endif ()
+  set(REX_PLATFORM "android-arm64")
+  set(REXGLUE_ANDROID ON)
 elseif (UNIX AND NOT APPLE)
   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
     set(REX_PLATFORM "linux-amd64")
@@ -213,7 +220,7 @@ elseif (APPLE)
     set(REXGLUE_MAC_CROSS ON)
   endif ()
 else ()
-  message(FATAL_ERROR "Unsupported platform. ReXGlue supports Windows, Linux, and macOS only.")
+  message(FATAL_ERROR "Unsupported platform. ReXGlue supports Windows, Linux, macOS, iOS and Android only.")
 endif ()
 
 # Define build configuration at build time.
@@ -326,15 +333,15 @@ add_subdirectory(src/kernel)
 add_subdirectory(src/xam)
 add_subdirectory(src/xbdm)
 add_subdirectory(src/app)
-if (NOT REXGLUE_IOS AND NOT REXGLUE_MAC_CROSS)
+if (NOT REXGLUE_IOS AND NOT REXGLUE_MAC_CROSS AND NOT REXGLUE_ANDROID)
   add_subdirectory(src/codegen)
   add_subdirectory(src/rexglue)
 else ()
-  # Use a host rexglue tool from REXGLUE_HOST_REXGLUE or out/ for iOS codegen (and a macOS build for another CPU).
+  # Use a host rexglue tool from REXGLUE_HOST_REXGLUE or out/ for iOS and Android codegen (and a macOS build for another CPU).
   # If unavailable, reuse the existing generated/ code.
   set(REXGLUE_HOST_REXGLUE
       ""
-      CACHE FILEPATH "iOS / macOS for another CPU: a macOS / Linux build of the rexglue tool for the build machine, run for codegen during the build"
+      CACHE FILEPATH "iOS, Android / macOS for another CPU: a macOS / Linux build of the rexglue tool for the build machine, run for codegen during the build"
   )
   set(_rexglue_host "${REXGLUE_HOST_REXGLUE}")
   if (NOT _rexglue_host)

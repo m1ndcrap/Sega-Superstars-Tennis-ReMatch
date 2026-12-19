@@ -96,7 +96,7 @@ namespace
 
   struct Options
   {
-    fs::path out, dxc, work;
+    fs::path out, dxc, work, kernels; // --kernels: compute kernels saved by phones (containers/kernels/*.hlsl) -> spirv_kernels.pack
     std::vector<fs::path> game, dump;
     bool no_compress = false;
     bool fast = false;  // SHADER PRECISION: FAST pack (-DSST_FAST_MATH)
@@ -142,6 +142,8 @@ namespace
         o.game.push_back(v);
       else if (a == "--dump")
         o.dump.push_back(v);
+      else if (a == "--kernels")
+        o.kernels = v;
       else
         return false;
     }
@@ -156,7 +158,7 @@ int main(int argc, char **argv)
 
   if (!ParseArgs(argc, argv, opt))
   {
-    std::fprintf(stderr, "usage: sst_shader_bake --out <pack> --dxc <dir> [--fast] [--spirv] [--work <dir>] [--game <dir>]... [--dump <dir>]...\n");
+    std::fprintf(stderr, "usage: sst_shader_bake --out <pack> --dxc <dir> [--fast] [--spirv] [--work <dir>] [--game <dir>]... [--dump <dir>]...\n       sst_shader_bake --spirv --kernels <dir of *.hlsl> --out <spirv_kernels.pack> --dxc <dir>\n");
     return 2;
   }
 
@@ -188,6 +190,75 @@ int main(int argc, char **argv)
   {
     std::fprintf(stderr, "sst_shader_bake: can't load %s\n", dxc_path.string().c_str());
     return 1;
+  }
+
+  // Compute kernels saved by phones (no DXC there): each file is "// sst-kernel entry=<name>" + the exact source, named by the runtime's key (HlslKernels::Key). Compiled with the runtime's arguments
+  if (!opt.kernels.empty())
+  {
+    Ref<IDxcCompiler3> compiler;
+
+    if (FAILED(create(CLSID_DxcCompiler, __uuidof(IDxcCompiler3), compiler.put())))
+    {
+      std::fprintf(stderr, "sst_shader_bake: no DXC compiler\n");
+      return 1;
+    }
+
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> out;
+    uint32_t failed = 0;
+    std::error_code ec;
+
+    for (const auto &f : fs::directory_iterator(opt.kernels, ec))
+    {
+      if (f.path().extension() != ".hlsl")
+        continue;
+
+      std::ifstream in(f.path(), std::ios::binary);
+      std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      const std::string tag = "// sst-kernel entry=";
+      const size_t eol = text.find('\n');
+
+      if (text.rfind(tag, 0) != 0 || eol == std::string::npos)
+        continue;
+
+      const std::string entry = text.substr(tag.size(), eol - tag.size());
+      const std::string source = text.substr(eol + 1);
+      const uint64_t key = std::strtoull(f.path().stem().string().c_str(), nullptr, 16);
+      const std::wstring went(entry.begin(), entry.end());
+      std::vector<LPCWSTR> args = {L"-E", went.c_str(), L"-HV", L"2021", L"-O3", L"-T", L"cs_6_2", L"-spirv", L"-fspv-target-env=vulkan1.2"};
+      DxcBuffer buffer = {source.data(), source.size(), DXC_CP_UTF8};
+      Ref<IDxcResult> result;
+      HRESULT status = E_FAIL;
+      Ref<IDxcBlob> object;
+
+      if (SUCCEEDED(compiler->Compile(&buffer, args.data(), UINT32(args.size()), nullptr, __uuidof(IDxcResult), result.put())) && SUCCEEDED(result->GetStatus(&status)) && SUCCEEDED(status) && SUCCEEDED(result->GetOutput(DXC_OUT_OBJECT, __uuidof(IDxcBlob), object.put(), nullptr)) && object && object->GetBufferSize())
+      {
+        const auto *b = static_cast<const uint8_t *>(object->GetBufferPointer());
+        out.emplace_back(key, std::vector<uint8_t>(b, b + object->GetBufferSize()));
+      }
+      else
+      {
+        ++failed;
+        std::fprintf(stderr, "sst_shader_bake: kernel %s (%s) failed to compile\n", f.path().filename().string().c_str(), entry.c_str());
+      }
+    }
+
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    fs::create_directories(opt.out.parent_path(), ec);
+    std::ofstream o(opt.out, std::ios::binary);
+    const uint32_t count = uint32_t(out.size());
+    o.write("SSTKRN01", 8);
+    o.write(reinterpret_cast<const char *>(&count), 4);
+
+    for (const auto &[key, code] : out)
+    {
+      const uint32_t bytes = uint32_t(code.size());
+      o.write(reinterpret_cast<const char *>(&key), 8);
+      o.write(reinterpret_cast<const char *>(&bytes), 4);
+      o.write(reinterpret_cast<const char *>(code.data()), std::streamsize(bytes));
+    }
+
+    std::printf("sst_shader_bake: %u compute kernels (%u failed) -> %s\n", count, failed, opt.out.string().c_str());
+    return o ? 0 : 1;
   }
 
   // Collect unique containers

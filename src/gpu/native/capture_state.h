@@ -155,6 +155,7 @@ namespace sst::native::capture
     std::vector<Arena *> free_arenas;
     uint64_t frames_done = 0;
     bool stop = false;
+    bool render_waiting = false; // Wake only when the render thread is sleeping to avoid unnecessary syscalls
     std::thread thread;
   };
 
@@ -215,13 +216,13 @@ namespace sst::native::capture
       bool armed = false, no_watch = false;
       uint8_t false_alarms = 0;
       uint32_t stamp = 0;
-      uint32_t bulk = 0;          // write_watch::BulkCount() with the stamp
+      uint32_t bulk = 0; // write_watch::BulkCount() with the stamp
       uint64_t verified_frame = 0;
       uint64_t rewatch_frame = 0; // no_watch: watched again from this frame
     };
     static constexpr uint64_t kTextureReverifyFrames = 60;
     static constexpr uint64_t kTextureRewatchFrames = 1800; // (30 s)
-    bool watch_off = false; // a change the watch missed: hashed every time again
+    bool watch_off = false;                                 // a change the watch missed: hashed every time again
     uint64_t checks_by_watch = 0;
 
     // Write watch false alarms this period (pages written, bytes the same): the texture's own pages / memory released anywhere; textures given up on
@@ -293,6 +294,7 @@ namespace sst::native::capture
       kIndexScan,
       kTextures,
       kVertices,
+      kHandOff,
       kParts
     };
 

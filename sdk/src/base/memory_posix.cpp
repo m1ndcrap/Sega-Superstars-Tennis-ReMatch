@@ -56,6 +56,7 @@ static_assert(sizeof(off_t) == 8);
 #include <dlfcn.h>
 #include <sys/ioctl.h>
 
+#include <android/sharedmem.h>
 #include <linux/ashmem.h>
 
 #endif
@@ -65,7 +66,7 @@ namespace rex
   namespace memory
   {
     // Builds a shm_open name from a path, hashing long names on macOS (31 character limit)
-    static std::string BuildSHMName(const std::filesystem::path &path)
+    [[maybe_unused]] static std::string BuildSHMName(const std::filesystem::path &path)
     {
       std::string name = path.string();
 
@@ -96,36 +97,11 @@ namespace rex
     }
 
 #if REX_PLATFORM_ANDROID
-    static void *libandroid_;
+    static int (*android_ASharedMemory_create_)(const char *name, size_t size) = &ASharedMemory_create;
 
-    // Android API 26 and later
-    static int (*android_ASharedMemory_create_)(const char *name, size_t size);
-
-    void AndroidInitialize()
-    {
-      if (rex::GetAndroidAPILevel() >= 26)
-      {
-        libandroid_ = dlopen("libandroid.so", RTLD_NOW);
-        REX_ASSERT(libandroid_ != nullptr);
-
-        if (libandroid_)
-        {
-          android_ASharedMemory_create_ = reinterpret_cast<decltype(android_ASharedMemory_create_)>(dlsym(libandroid_, "ASharedMemory_create"));
-          REX_ASSERT(android_ASharedMemory_create_ != nullptr);
-        }
-      }
-    }
-
-    void AndroidShutdown()
-    {
-      android_ASharedMemory_create_ = nullptr;
-
-      if (libandroid_)
-      {
-        dlclose(libandroid_);
-        libandroid_ = nullptr;
-      }
-    }
+    // Nothing to load since API 26 is the floor
+    void AndroidInitialize() {}
+    void AndroidShutdown() {}
 #endif
 
     size_t GetPageSize()
@@ -478,6 +454,8 @@ namespace rex
       ios_mapping_is_file_ = true;
       return static_cast<FileMappingHandle>(fd);
 #elif REX_PLATFORM_ANDROID
+      (void)access;
+
       if (android_ASharedMemory_create_)
       {
         int sharedmem_fd = android_ASharedMemory_create_(path.c_str(), length);
@@ -603,6 +581,8 @@ namespace rex
 #if !REX_PLATFORM_ANDROID
       auto full_path = BuildSHMName(path);
       shm_unlink(full_path.c_str());
+#else
+      (void)path;
 #endif
     }
 

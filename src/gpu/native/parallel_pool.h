@@ -3,6 +3,9 @@
 
 #pragma once
 
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -77,6 +80,9 @@ namespace sst::native
 
     void Worker()
     {
+#if defined(__ANDROID__)
+      sst::android::HelperThread("vertex decoding");
+#endif
       uint64_t seen = 0;
 
       for (;;)

@@ -52,8 +52,8 @@ namespace sst::native::capture
         other_ms -= part_ms[i];
       }
 
-      REXLOG_INFO("[sst-native] perf: capture split per frame: device block {:.2f} ms, VS microcode {:.2f} ms, index scan {:.2f} ms, texture copies {:.2f} ms, vertex copies {:.2f} ms, other {:.2f} ms",
-                  part_ms[CapturePerf::kDevice] / frames, part_ms[CapturePerf::kMicrocode] / frames, part_ms[CapturePerf::kIndexScan] / frames, part_ms[CapturePerf::kTextures] / frames, part_ms[CapturePerf::kVertices] / frames, other_ms / frames);
+      REXLOG_INFO("[sst-native] perf: capture split per frame: device block {:.2f} ms, VS microcode {:.2f} ms, index scan {:.2f} ms, texture copies {:.2f} ms, vertex copies {:.2f} ms, hand-off to the render thread {:.2f} ms, other {:.2f} ms",
+                  part_ms[CapturePerf::kDevice] / frames, part_ms[CapturePerf::kMicrocode] / frames, part_ms[CapturePerf::kIndexScan] / frames, part_ms[CapturePerf::kTextures] / frames, part_ms[CapturePerf::kVertices] / frames, part_ms[CapturePerf::kHandOff] / frames, other_ms / frames);
     }
 
     void LogVertexCopies(const VertexCapture &v, double frames)

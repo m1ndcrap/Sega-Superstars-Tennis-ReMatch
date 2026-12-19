@@ -4,6 +4,8 @@
 #include "input/touch_controls.h"
 #include "menu/video_settings.h"
 
+SST_CVAR(double, touch_tablet_scale, 0.8, "Touch controls on a screen taller than 16:9 (a 16:10 tablet): the pad's buttons and stick this size (1 = as on phones; 0.5-1)");
+
 namespace sst::native
 {
   using namespace renderer_detail;
@@ -348,6 +350,11 @@ namespace sst::native
       return;
 
     touch::SetFrameAspect(float(w) / float(h));
+
+    // Fit the touch overlay within the 16:9 UI area on taller screens, preserving item proportions and touch alignment. Scale down tablet controls using touch_tablet_scale.
+    const float squash = std::clamp(DisplayStretch(), 0.75f, 1.0f);
+    const uint32_t squash_bits = uint32_t(std::lround((1.0f - squash) * 1000.0f)) << 24;
+    const float tablet = squash < 0.99f ? float(std::clamp(sst::cvars::touch_tablet_scale.Get(), 0.5, 1.0)) : 1.0f;
     touch::DrawItem items[320];
     const size_t n = touch::GetDrawItems(items, std::size(items));
 
@@ -403,16 +410,19 @@ namespace sst::native
         it.shape = it.fallback, it.width = 0; // Center the square fallback glyph
 
       const float scale = it.shape == 14 ? 1.45f : 1.0f; // Leave room for the stick knob
-      const int32_t size = std::max<int32_t>(4, int32_t(it.radius * scale * 2.0f * float(h)));
-      const int32_t cx = int32_t(float(output.left) + it.x * float(w)), cy = int32_t(float(output.top) + it.y * float(h));
-      D3D12_RECT box = {cx - size / 2, cy - size / 2, cx - size / 2 + size, cy - size / 2 + size};
+      const bool round = it.width <= 0 && it.shape < 21; // (the pad's controls: buttons, stick, d-pad, camera, pause)
+      const float k = round ? tablet : 1.0f;
+      const int32_t size = std::max<int32_t>(4, int32_t(it.radius * k * scale * 2.0f * float(h))); // (width in frame pixels; it.radius is in box heights)
+      const int32_t size_y = std::max<int32_t>(4, int32_t(float(size) * squash));
+      const int32_t cx = int32_t(float(output.left) + it.x * float(w)), cy = int32_t(float(output.top) + (0.5f + (it.y - 0.5f) * squash) * float(h));
+      D3D12_RECT box = {cx - size / 2, cy - size_y / 2, cx - size / 2 + size, cy - size_y / 2 + size_y};
 
       if (it.shape == 21)
         box = output; // Dim the full frame in the layout editor
       else if (it.width > 0)
       {
         // Panel/button half-extents in frame-height units
-        const int32_t hw = int32_t(it.width * float(h)), hh = int32_t(it.radius * float(h));
+        const int32_t hw = int32_t(it.width * float(h)), hh = int32_t(it.radius * float(h) * squash);
         box = {cx - hw, cy - hh, cx + hw, cy + hh};
       }
       const D3D12_RECT clipped = {std::max(box.left, output.left), std::max(box.top, output.top), std::min(box.right, output.right), std::min(box.bottom, output.bottom)};
@@ -420,8 +430,8 @@ namespace sst::native
       if (clipped.right <= clipped.left || clipped.bottom <= clipped.top)
         continue;
 
-      const uint32_t flags = it.shape | (it.pressed ? 0x100u : 0u) | (it.no_label ? 0x200u : 0u) | (it.panel ? 0x400u : 0u) | (uint32_t(it.style & 3) << 11) | (it.disabled ? 0x2000u : 0u) | (uint32_t(it.fade) << 16);
-      int32_t c[8] = {int32_t(box.left), int32_t(box.top), size, int32_t(flags), int32_t(it.knob_x * float(h)), int32_t(it.knob_y * float(h)), int32_t(box.right - box.left), int32_t(box.bottom - box.top)};
+      const uint32_t flags = (it.shape == 21 ? 0u : squash_bits) | it.shape | (it.pressed ? 0x100u : 0u) | (it.no_label ? 0x200u : 0u) | (it.panel ? 0x400u : 0u) | (uint32_t(it.style & 3) << 11) | (it.disabled ? 0x2000u : 0u) | (uint32_t(it.fade) << 16);
+      int32_t c[8] = {int32_t(box.left), int32_t(box.top), size, int32_t(flags), int32_t(it.knob_x * k * float(h)), int32_t(it.knob_y * k * float(h)), int32_t(box.right - box.left), int32_t(box.bottom - box.top)};
 
       if (it.shape == 24) // Glyph rectangle: x0 | y0 << 16, x1 | y1 << 16
         c[4] = int32_t(uint32_t(it.glyph[0]) | uint32_t(it.glyph[1]) << 16), c[5] = int32_t(uint32_t(it.glyph[2]) | uint32_t(it.glyph[3]) << 16);

@@ -104,12 +104,18 @@ namespace sst::native::capture
     if (s_.batch.commands.empty() && !s_.batch.arena)
       return;
 
+    auto t = Time(CapturePerf::kHandOff);
+
+    bool wake;
+
     {
       std::lock_guard lock(s_.queue.mutex);
       s_.queue.batches.push_back(std::move(s_.batch));
+      wake = s_.queue.render_waiting;
     }
 
-    s_.queue.work_cv.notify_one();
+    if (wake)
+      s_.queue.work_cv.notify_one();
     s_.batch = Batch();
     s_.batch.commands.reserve(kBatchCommands);
   }

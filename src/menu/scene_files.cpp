@@ -377,8 +377,10 @@ extern "C" REX_FUNC(sub_82595158)
   // Phones: move score card above touch stick
   if (video::kPhone && dat_name == "hud.dat" && s.dat && s.dat_size && !video::Boot().four_three)
   {
-    const int moved = hud::MoveScoreCard(s.Dat(), s.dat_size, kPhoneScoreCardDx, kPhoneScoreCardDy, nullptr);
-    REXLOG_INFO("[sst-menu] hud.dat: score card to the top left ({} elements, x {:+.3f}, y {:+.3f})", moved, kPhoneScoreCardDx, kPhoneScoreCardDy);
+    // Adjust the score card's left offset for narrower screens, targeting a 0.044 margin
+    const float dx = std::min(kPhoneScoreCardDx + std::max(0.0f, 0.109f - hud::ShiftFor(CameraAspect())), -0.010f);
+    const int moved = hud::MoveScoreCard(s.Dat(), s.dat_size, dx, kPhoneScoreCardDy, nullptr);
+    REXLOG_INFO("[sst-menu] hud.dat: score card to the top left ({} elements, x {:+.3f}, y {:+.3f})", moved, dx, kPhoneScoreCardDy);
   }
 
   // Phones: scale results rows (251819A4 / 00B467C7 / 841C8A16) and box 97A4C027 by 1.25 around their centres (results::MenuScale).

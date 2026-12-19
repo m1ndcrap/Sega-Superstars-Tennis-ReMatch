@@ -32,9 +32,41 @@
 #else
 #include <dlfcn.h>
 #include <cxxabi.h>
-#include <execinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#if defined(__ANDROID__) && __ANDROID_API__ < 33
+// Bionic's backtrace() arrived in API 33: below it, the unwinder's own walk
+#include <unwind.h>
+
+namespace
+{
+  struct UnwindWalk
+  {
+    void **frames;
+    int count, max;
+  };
+
+  _Unwind_Reason_Code UnwindFrame(_Unwind_Context *context, void *arg)
+  {
+    auto *walk = static_cast<UnwindWalk *>(arg);
+
+    if (const uintptr_t pc = _Unwind_GetIP(context); pc && walk->count < walk->max)
+      walk->frames[walk->count++] = reinterpret_cast<void *>(pc);
+
+    return walk->count < walk->max ? _URC_NO_REASON : _URC_END_OF_STACK;
+  }
+
+  int backtrace(void **frames, int max)
+  {
+    UnwindWalk walk = {frames, 0, max};
+    _Unwind_Backtrace(UnwindFrame, &walk);
+    return walk.count;
+  }
+}
+#else
+#include <execinfo.h>
+#endif
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>

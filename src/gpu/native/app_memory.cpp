@@ -13,6 +13,10 @@
 #if defined(SST_APP_MEMORY_LIMITED)
 #include <SDL3/SDL_events.h>
 #endif
+#if defined(__ANDROID__)
+#include <cstdio>
+#include <unistd.h>
+#endif
 
 namespace sst::native
 {
@@ -68,6 +72,54 @@ namespace sst::native
 #endif
   }
 
+#if defined(__ANDROID__)
+  uint64_t AndroidMemoryHeadroom()
+  {
+    static std::atomic<int64_t> read_ms{-1000};
+    static std::atomic<uint64_t> headroom{4ull << 30};
+    const int64_t now = NowMs();
+    int64_t last = read_ms.load(std::memory_order_relaxed);
+
+    if (now - last >= 250 && read_ms.compare_exchange_strong(last, now, std::memory_order_relaxed))
+    {
+      if (FILE *f = std::fopen("/proc/meminfo", "r"))
+      {
+        char line[128];
+
+        while (std::fgets(line, sizeof(line), f))
+        {
+          unsigned long long kb = 0;
+
+          if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+          {
+            headroom.store(uint64_t(kb) * 1024 + (700ull << 20), std::memory_order_relaxed);
+            break;
+          }
+        }
+
+        std::fclose(f);
+      }
+    }
+
+    return headroom.load(std::memory_order_relaxed);
+  }
+
+  uint64_t AndroidFootprint()
+  {
+    unsigned long long pages = 0, resident = 0;
+
+    if (FILE *f = std::fopen("/proc/self/statm", "r"))
+    {
+      if (std::fscanf(f, "%llu %llu", &pages, &resident) != 2)
+        resident = 0;
+
+      std::fclose(f);
+    }
+
+    return uint64_t(resident) * uint64_t(sysconf(_SC_PAGESIZE));
+  }
+#endif
+
   void InstallMemoryGuards()
   {
 #if defined(SST_APP_MEMORY_LIMITED)
@@ -76,7 +128,7 @@ namespace sst::native
     if (installed.exchange(true))
       return;
 
-    // Commit reserve pages so freeing them restores iOS memory headroom
+    // Commit reserve pages so freeing them restores memory headroom (iOS's limit, Android's low memory killer)
     if (void *p = std::malloc(kReserveBytes))
     {
       std::memset(p, 1, kReserveBytes);

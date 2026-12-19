@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SST Rematch for Android (package.cmake fills in the @...@ values) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.sstrematch.sst_rematch"
+    android:versionCode="@SST_VERSION_CODE@"
+    android:versionName="@SST_VERSION@"
+    android:installLocation="internalOnly">
+
+    <uses-sdk android:minSdkVersion="@SST_MIN_SDK@" android:targetSdkVersion="@SST_TARGET_SDK@" />
+
+    <!-- Vulkan (the renderer needs 1.3: the phone's driver or Turnip, see README.txt), touch, controllers -->
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+    <!-- The touch controls' rumble -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- extractNativeLibs: adrenotools loads its hook libraries from the native library folder. hasFragileUserData: uninstalling asks whether to keep the app's data (the game files copied into Android/data) -->
+    <application
+        android:label="SST Rematch"
+        android:icon="@drawable/ic_launcher"
+        android:theme="@style/AppTheme"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hasFragileUserData="true"
+        android:isGame="true"
+        android:appCategory="game"
+        android:hardwareAccelerated="true"
+        android:resizeableActivity="false">
+
+        <activity
+            android:name="org.sstrematch.app.SSTActivity"
+            android:label="SST Rematch"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleInstance"
+            android:alwaysRetainTaskState="true"
+            android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:preferMinimalPostProcessing="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="org.sstrematch.app.RestartActivity"
+            android:process=":restart"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="false" />
+    </application>
+</manifest>
