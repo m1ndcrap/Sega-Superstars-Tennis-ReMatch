@@ -396,6 +396,7 @@ namespace sst::native
       kFailed,
     };
     GpuProbe gpu_probe_ = GpuProbe::kNotRun;
+    uint32_t gpu_probe_retries_ = 0; // Probe runs whose output was never written
     uint32_t gpu_probe_slot_ = 0;
     const uint32_t *gpu_probe_out_ = nullptr;
     std::vector<uint32_t> gpu_probe_params_;
@@ -1128,7 +1129,8 @@ namespace sst::native
       uint64_t vtx_morph_reused = 0, vtx_morph_reused_vertices = 0; // (morph output decoded earlier in the frame, used again)
       uint64_t pipelines_remade = 0, pipelines_remade_in_time = 0;  // (freed earlier, asked for again: waited for / ready within the wait)
       double submit_targets_ms = 0, submit_call_ms = 0;             // (frame end: presenting the render targets / the driver's submit)
-      double submit_end_ms = 0, submit_uploads_ms = 0;              // (parts of submit_call_ms: ending the frame's command list / the upload list and GPU decodes)
+      double submit_end_ms = 0, submit_uploads_ms = 0;
+      double one_ahead_wait_ms = 0;
       uint64_t vtx_hash_bytes = 0, vtx_decoded_morph = 0, vtx_decoded_dynamic = 0, vtx_decoded_miss = 0, vtx_decoded_uncacheable = 0, vtx_decoded_computed = 0, vtx_decoded_fast = 0;
       uint64_t scissored_draws = 0;
       uint64_t pipelines_created = 0, pipelines_failed = 0, pipelines_from_cache = 0, skip_pipeline_pending = 0;

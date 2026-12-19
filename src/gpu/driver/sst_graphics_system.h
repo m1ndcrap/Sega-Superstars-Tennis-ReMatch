@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 
@@ -111,6 +115,11 @@ namespace sst::gpu
     SstGraphicsDriver &driver() const { return static_cast<SstGraphicsDriver &>(GetGraphicsDriver()); }
     void LogSwapPacing(int64_t start);
 
+    // Get the newest native frame, copy it to the guest output, paint and present. On the guest's GPU thread, or with vk_present_thread on a thread of its own so the presenter's waits don't hold up the guest
+    void PresentFrame();
+    void PresentThread();
+    void StopPresentThread();
+
 #if defined(_WIN32)
     bool WaitForFrameSlot(uint32_t slot);
     bool SetupD3D12();
@@ -142,11 +151,20 @@ namespace sst::gpu
     uint64_t fence_value_ = 0;
 #endif
     uint64_t frame_ = 0;
+    uint64_t present_frame_ = 0; // frames presented (PresentFrame)
+    int present_threaded_ = -1;  // vk_present_thread, read at the first swap
+    std::thread present_thread_;
+    std::mutex present_mutex_;
+    std::condition_variable present_cv_;
+    bool present_pending_ = false, present_quit_ = false;
+    uint32_t presents_coalesced_ = 0; // swaps that came while the previous one was still waiting to be presented
 
     // Swap pacing stats every 600 swaps: vblank intervals, frame timing, and swap duration
     uint64_t last_swap_ticks_ = 0;
     uint32_t swaps_ = 0, swaps_multi_vblank_ = 0, swaps_late_phase_ = 0;
     double phase_sum_ms_ = 0, phase_max_ms_ = 0, issue_sum_ms_ = 0, issue_max_ms_ = 0;
+    // "presenting" split: getting the native frame, the copy's fence wait and submit, and the presenter's own work (its submit, swapchain acquire, paint, present)
+    double split_frame_ms_ = 0, split_frame_max_ = 0, split_fence_ms_ = 0, split_fence_max_ = 0, split_submit_ms_ = 0, split_submit_max_ = 0, split_paint_ms_ = 0, split_paint_max_ = 0;
   };
 
   // Native frame with source locked until release

@@ -203,6 +203,39 @@ public class SSTActivity extends SDLActivity {
     boot("onCreate");
     super.onCreate(savedInstanceState);
     boot("onCreate done (libraries " + (mBrokenLibraries ? "FAILED: SDL shows the error" : "loaded") + ")");
+    preferSixtyHz();
+  }
+
+  // Prefer 60 Hz at the current resolution to avoid missed vblanks and uneven
+  // frame pacing.
+  private void preferSixtyHz() {
+    try {
+      android.view.Display display = getWindowManager().getDefaultDisplay();
+      android.view.Display.Mode current = display.getMode();
+      android.view.Display.Mode best = null;
+
+      for (android.view.Display.Mode m : display.getSupportedModes()) {
+        if (m.getPhysicalWidth() != current.getPhysicalWidth() || m.getPhysicalHeight() != current.getPhysicalHeight())
+          continue;
+
+        if (Math.abs(m.getRefreshRate() - 60f) < 1.5f
+            && (best == null || Math.abs(m.getRefreshRate() - 60f) < Math.abs(best.getRefreshRate() - 60f)))
+          best = m;
+      }
+
+      android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+      lp.preferredRefreshRate = 60f;
+
+      if (best != null)
+        lp.preferredDisplayModeId = best.getModeId();
+
+      getWindow().setAttributes(lp);
+      boot("display: " + current.getRefreshRate() + " Hz now; asked for "
+          + (best != null ? "mode " + best.getModeId() + " (" + best.getRefreshRate() + " Hz)"
+              : "60 Hz (no 60 Hz mode listed)"));
+    } catch (Throwable t) {
+      boot("display: asking for 60 Hz failed: " + t);
+    }
   }
 
   @Override
@@ -246,6 +279,7 @@ public class SSTActivity extends SDLActivity {
   protected void onResume() {
     boot("onResume");
     super.onResume();
+    preferSixtyHz();
   }
 
   // Native restart request (platform/android_app.cpp): relaunch after this

@@ -41,6 +41,7 @@ namespace sst::android
   {
     void RegisterHotThread();             // (below, with the ADPF session)
     std::atomic<uint64_t> g_hot_cores{0}; // the cores the hot threads were pinned to
+    std::atomic<int32_t> g_ui_tid{0};     // SDL_main's thread (the UI / event loop)
 
     // A CPU's top clock in kHz, 0 if unknown
     uint64_t MaxFreq(unsigned cpu)
@@ -139,6 +140,7 @@ namespace sst::android
 
   void LogDevice()
   {
+    g_ui_tid.store(int32_t(gettid()));
     const std::string model = Property("ro.product.model"), maker = Property("ro.product.manufacturer");
     std::string soc = Property("ro.soc.model");
 
@@ -431,7 +433,10 @@ namespace sst::android
                 mask |= 1ull << i;
             }
 
-            if (mask && (mask & ~hot_cores) == 0)
+            // The UI loop's thread too: it pumps SDL's events and can land on a hot core
+            const bool ui = tid == g_ui_tid.load() && (mask & hot_cores) != 0;
+
+            if (mask && ((mask & ~hot_cores) == 0 || ui))
             {
               CPU_ZERO(&set);
 

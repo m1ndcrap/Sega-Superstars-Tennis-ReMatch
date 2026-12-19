@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -886,8 +887,14 @@ namespace rex
         swapchain_create_info.pNext = nullptr;
         swapchain_create_info.flags = 0;
         swapchain_create_info.surface = surface;
+#if defined(__ANDROID__)
+        // SST: Android - two images beyond the paints in flight (the one on screen and the one queued for it), so the image a paint gets back was released long ago: a paint that waits for its image's release on the GPU holds up every later submission on the queue, the game's frames included
+        swapchain_create_info.minImageCount =
+            std::max(kSubmissionCount + 2, surface_capabilities.minImageCount);
+#else
         swapchain_create_info.minImageCount =
             std::max(kSubmissionCount, surface_capabilities.minImageCount);
+#endif
         if (surface_capabilities.maxImageCount)
         {
           swapchain_create_info.minImageCount =
@@ -974,11 +981,12 @@ namespace rex
         }
         REXUI_INFO(
             "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
-            "{}, presentation mode {}",
+            "{}, presentation mode {}, {} images asked (the surface allows {} to {})",
             swapchain_create_info.imageExtent.width, swapchain_create_info.imageExtent.height,
             static_cast<u32>(swapchain_create_info.imageFormat),
             static_cast<u32>(swapchain_create_info.imageColorSpace),
-            static_cast<u32>(swapchain_create_info.presentMode));
+            static_cast<u32>(swapchain_create_info.presentMode), swapchain_create_info.minImageCount,
+            surface_capabilities.minImageCount, surface_capabilities.maxImageCount);
 
         present_queue_family_out = queue_family_index_present;
         image_format_out = swapchain_create_info.imageFormat;
@@ -1101,8 +1109,52 @@ namespace rex
         return true;
       }
 
+      // SST: where a paint's time goes, logged every 600 paints (avg / max ms): waiting for an old paint's GPU work, the swapchain acquire, waiting for the guest output image's last paint, the submit (with the queue lock), the present (with the queue lock)
+      namespace
+      {
+        struct PaintTimings
+        {
+          enum
+          {
+            kOldPaint,
+            kAcquire,
+            kImageWait,
+            kSubmit,
+            kPresent,
+            kTotal,
+            kCount
+          };
+          double sum[kCount] = {}, max[kCount] = {};
+          uint32_t paints = 0;
+          void Add(int what, std::chrono::steady_clock::time_point from)
+          {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+            sum[what] += ms;
+            max[what] = std::max(max[what], ms);
+          }
+          void Finish(std::chrono::steady_clock::time_point start)
+          {
+            Add(kTotal, start);
+            if (++paints < 600)
+              return;
+            REXUI_INFO("VulkanPresenter: paints {} (avg / max ms): old paint's GPU work {:.2f} / {:.2f}, swapchain image {:.2f} / {:.2f}, guest image's last paint {:.2f} / {:.2f}, submit {:.2f} / {:.2f}, present {:.2f} / {:.2f}, whole paint {:.2f} / {:.2f}",
+                       paints, sum[kOldPaint] / paints, max[kOldPaint], sum[kAcquire] / paints, max[kAcquire], sum[kImageWait] / paints, max[kImageWait],
+                       sum[kSubmit] / paints, max[kSubmit], sum[kPresent] / paints, max[kPresent], sum[kTotal] / paints, max[kTotal]);
+            *this = PaintTimings();
+          }
+        };
+        PaintTimings g_paint_timings;
+        struct PaintTimingScope
+        {
+          std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+          ~PaintTimingScope() { g_paint_timings.Finish(start); }
+        };
+      } // namespace
+
       Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers)
       {
+        const PaintTimingScope paint_timing_scope;
+        auto timing_from = std::chrono::steady_clock::now();
         u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
         u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
         if (current_paint_submission_index >= paint_submission_count)
@@ -1110,6 +1162,7 @@ namespace rex
           paint_context_.submission_tracker.AwaitSubmissionCompletion(current_paint_submission_index -
                                                                       paint_submission_count);
         }
+        g_paint_timings.Add(PaintTimings::kOldPaint, timing_from);
         const PaintContext::Submission &paint_submission =
             *paint_context_.submissions[current_paint_submission_index % paint_submission_count];
 
@@ -1140,9 +1193,11 @@ namespace rex
 
         VkSemaphore acquire_semaphore = paint_submission.GetAcquireSemaphore();
         u32 swapchain_image_index;
+        timing_from = std::chrono::steady_clock::now();
         VkResult acquire_result =
             dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
                                       VK_NULL_HANDLE, &swapchain_image_index);
+        g_paint_timings.Add(PaintTimings::kAcquire, timing_from);
         switch (acquire_result)
         {
         case VK_SUCCESS:
@@ -1254,9 +1309,11 @@ namespace rex
                     guest_output_image_paint_ref_new_index = i;
                   }
                 }
+                timing_from = std::chrono::steady_clock::now();
                 paint_context_.submission_tracker.AwaitSubmissionCompletion(
                     paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_new_index]
                         .first);
+                g_paint_timings.Add(PaintTimings::kImageWait, timing_from);
               }
               guest_output_image_paint_ref_index = guest_output_image_paint_ref_new_index;
               // The submission index is set when the image is used and not discarded on error.
@@ -1531,6 +1588,7 @@ namespace rex
           {
             ui_fence_acquisition = ui_submission_tracker_.AcquireFenceToAdvanceSubmission();
           }
+          timing_from = std::chrono::steady_clock::now();
           VkResult submit_result;
           {
             const VulkanDevice::Queue::Acquisition queue_acquisition =
@@ -1546,6 +1604,7 @@ namespace rex
               }
             }
           }
+          g_paint_timings.Add(PaintTimings::kSubmit, timing_from);
           if (submit_result != VK_SUCCESS)
           {
             REXUI_ERROR("VulkanPresenter: Failed to submit command buffers");
@@ -1572,11 +1631,13 @@ namespace rex
         present_info.pImageIndices = &swapchain_image_index;
         present_info.pResults = nullptr;
         VkResult present_result;
+        timing_from = std::chrono::steady_clock::now();
         {
           const VulkanDevice::Queue::Acquisition queue_acquisition =
               vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
           present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
         }
+        g_paint_timings.Add(PaintTimings::kPresent, timing_from);
         switch (present_result)
         {
         case VK_SUCCESS:

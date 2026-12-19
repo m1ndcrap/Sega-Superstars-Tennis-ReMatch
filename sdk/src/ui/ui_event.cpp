@@ -13,6 +13,7 @@
 
 namespace rex::ui
 {
+
   void UISystem::State::Dispatcher::OnUIEvent(const ui::UIEvent &event)
   {
     state.OnEvent(const_cast<ui::UIEvent &>(event));
@@ -29,12 +30,10 @@ namespace rex::ui
     {
       return false;
     }
-
     if (!overlays || !overlays->IsAnyVisible())
     {
       return true;
     }
-
     return !imgui->GetInputCapture().WantsMouse();
   }
 
@@ -44,7 +43,6 @@ namespace rex::ui
     {
       return false;
     }
-
     const ui::InputCapture &capture = imgui->GetInputCapture();
     return keyboard ? capture.WantsKeyboard() : capture.WantsMouse();
   }
@@ -55,12 +53,13 @@ namespace rex::ui
     {
       return;
     }
-
     driver->SetPointerMode(mode);
     applied_pointer_mode = mode;
-    driver->SetCursorShape(mode == PointerMode::kFree && !cursor_hidden_by_timeout, rex::ui::CursorShape::kArrow);
-    REXUI_DEBUG("pointer mode {}", mode == PointerMode::kFree ? "free" : mode == PointerMode::kHidden ? "hidden"
-                                                                                                      : "locked");
+    driver->SetCursorShape(mode == PointerMode::kFree && !cursor_hidden_by_timeout,
+                           rex::ui::CursorShape::kArrow);
+    REXUI_DEBUG("pointer mode {}", mode == PointerMode::kFree     ? "free"
+                                   : mode == PointerMode::kHidden ? "hidden"
+                                                                  : "locked");
   }
 
   void UISystem::State::RefreshCapture()
@@ -69,7 +68,6 @@ namespace rex::ui
     {
       return;
     }
-
     input->SetInputCaptured(IsCaptureActive());
     ApplyPointerMode(input->GetPointerModeToApply());
   }
@@ -77,14 +75,12 @@ namespace rex::ui
   void UISystem::State::UpdateCursorTimeout()
   {
     const f64 seconds = owner.GetSettings().cursor_timeout.Get();
-
-    if (!window_open.load() || seconds <= 0.0 || cursor_hidden_by_timeout || applied_pointer_mode != PointerMode::kFree)
+    if (!window_open.load() || seconds <= 0.0 || cursor_hidden_by_timeout ||
+        applied_pointer_mode != PointerMode::kFree)
     {
       return;
     }
-
     const auto idle = std::chrono::steady_clock::now() - last_pointer_motion;
-
     if (idle >= std::chrono::duration<f64>(seconds))
     {
       cursor_hidden_by_timeout = true;
@@ -95,21 +91,15 @@ namespace rex::ui
   bool UISystem::State::IsHeldByOverlay(const InputEvent &event) const
   {
     using Type = InputEvent::Type;
-
     switch (event.type)
     {
     case Type::kKeyDown:
-
     case Type::kKeyChar:
       return IsOverlayCapturingInput(true);
-
     case Type::kButtonDown:
-
     case Type::kMotion:
-
     case Type::kWheel:
       return IsOverlayCapturingInput(false);
-
     default:
       return false;
     }
@@ -118,23 +108,19 @@ namespace rex::ui
   void UISystem::State::OnInputEvent(InputEvent &event)
   {
     using Type = InputEvent::Type;
-
     if (!IsHeldByOverlay(event))
     {
       std::lock_guard delivery(delivery_mutex);
       std::vector<rex::ui::IUIEventListener *> snapshot;
-
       {
         std::lock_guard lock(listener_mutex);
         snapshot = listeners;
       }
-
       for (rex::ui::IUIEventListener *listener : snapshot)
       {
         listener->OnInputEvent(event);
       }
     }
-
     if (event.type == Type::kMotion || event.type == Type::kButtonDown)
     {
       last_pointer_motion = std::chrono::steady_clock::now();
@@ -147,22 +133,18 @@ namespace rex::ui
         }
       }
     }
-
     if (imgui)
     {
       imgui->HandleEvent(event);
     }
-
     if (event.type == Type::kKeyDown && !event.handled)
     {
       event.handled = binds.Process(event);
     }
-
     if (!input)
     {
       return;
     }
-
     switch (event.type)
     {
     case Type::kKeyDown:
@@ -170,58 +152,45 @@ namespace rex::ui
       {
         input->OnInputEvent(event);
       }
-
       RefreshCapture();
       break;
-
     case Type::kKeyUp:
       input->OnInputEvent(event);
       RefreshCapture();
       break;
-
     case Type::kKeyChar:
       if (!event.handled && !IsOverlayCapturingInput(true))
       {
         input->OnInputEvent(event);
       }
-
       break;
-
     case Type::kButtonDown:
       if (event.button != MouseButton::kNone && !IsOverlayCapturingInput(false))
       {
         input->OnInputEvent(event);
       }
-
       RefreshCapture();
       break;
-
     case Type::kButtonUp:
       if (event.button != MouseButton::kNone)
       {
         input->OnInputEvent(event);
       }
-
       RefreshCapture();
       break;
-
     case Type::kMotion:
       RefreshCapture();
       if (!IsOverlayCapturingInput(false))
       {
         input->OnInputEvent(event);
       }
-
       break;
-
     case Type::kWheel:
       if (!IsOverlayCapturingInput(false))
       {
         input->OnInputEvent(event);
       }
-
       break;
-
     default:
       break;
     }
@@ -231,7 +200,6 @@ namespace rex::ui
   {
     using Type = ui::UIEvent::Type;
     bool gained = false;
-
     switch (event.GetType())
     {
     case Type::kResize:
@@ -242,37 +210,29 @@ namespace rex::ui
       content_scale = driver->GetContentScale();
       break;
     }
-
     case Type::kDPIChanged:
-
     case Type::kMonitorUpdate:
       content_scale = driver->GetContentScale();
       break;
-
     case Type::kFocus:
       gained = driver->HasFocus();
       focused = gained;
       break;
-
     default:
       break;
     }
-
     {
       std::lock_guard delivery(delivery_mutex);
       std::vector<rex::ui::IUIEventListener *> snapshot;
-
       {
         std::lock_guard lock(listener_mutex);
         snapshot = listeners;
       }
-
       for (rex::ui::IUIEventListener *listener : snapshot)
       {
         listener->OnUIEvent(event);
       }
     }
-
     switch (event.GetType())
     {
     case Type::kResize:
@@ -281,45 +241,38 @@ namespace rex::ui
       {
         resize_handler(window_width, window_height);
       }
-
       if (input)
       {
-        InputEvent resized{.type = InputEvent::Type::kResize, .width = window_width, .height = window_height};
+        InputEvent resized{
+            .type = InputEvent::Type::kResize, .width = window_width, .height = window_height};
         input->OnInputEvent(resized);
       }
-
       break;
     }
-
     case Type::kFocus:
     {
       if (audio)
       {
         audio->SetFocused(gained);
       }
-
       if (input)
       {
-        InputEvent focus{.type = gained ? InputEvent::Type::kFocusGained : InputEvent::Type::kFocusLost};
+        InputEvent focus{.type = gained ? InputEvent::Type::kFocusGained
+                                        : InputEvent::Type::kFocusLost};
         input->OnInputEvent(focus);
       }
-
       RefreshCapture();
       break;
     }
-
     case Type::kClose:
       RequestClose();
       break;
-
     case Type::kTouch:
       if (imgui)
       {
         imgui->HandleEvent(event);
       }
-
       break;
-
     default:
       break;
     }
@@ -331,17 +284,13 @@ namespace rex::ui
     s.ExecutePosts();
     u32 wait = timeout_ms;
     const f64 cursor_seconds = settings_.cursor_timeout.Get();
-
     if (s.window_open.load() && cursor_seconds > 0.0 && !s.cursor_hidden_by_timeout)
     {
       wait = std::min<u32>(wait, 250);
     }
-
     bool alive = true;
-
     if (s.window_open.load())
     {
-
       {
         std::lock_guard lock(s.post_mutex);
         if (!s.posts.empty())
@@ -349,23 +298,35 @@ namespace rex::ui
           wait = 0;
         }
       }
-
+#if defined(__ANDROID__)
+      // SDL's Android video driver has no event wait: SDL_WaitEventTimeout pumps the events every 1 ms until one comes, which
+      // kept this thread busy ~90% of a core. Pump once, then sleep until work is posted, for up to 8 ms (touches reach the
+      // queue from Java's thread and are read on the next pump; the game reads input once a frame)
+      alive = s.driver->WaitEvents(s.dispatcher, 0);
+      if (alive && wait > 0)
+      {
+        std::unique_lock lock(s.post_mutex);
+        s.post_wake.wait_for(lock, std::chrono::milliseconds(std::min<u32>(wait, 8)),
+                             [&]
+                             { return !s.posts.empty() || s.quit.load(); });
+      }
+#else
       alive = s.driver->WaitEvents(s.dispatcher, wait);
+#endif
     }
     else
     {
       std::unique_lock lock(s.post_mutex);
-      s.post_wake.wait_for(lock, std::chrono::milliseconds(wait), [&]
+      s.post_wake.wait_for(lock, std::chrono::milliseconds(wait),
+                           [&]
                            { return !s.posts.empty() || s.quit.load(); });
     }
-
     s.ExecutePosts();
     s.UpdateCursorTimeout();
     if (!alive)
     {
       s.RequestClose();
     }
-
     return !s.quit.load();
   }
 
@@ -398,14 +359,13 @@ namespace rex::ui
     State &s = *state_;
     const bool ran = RunSynchronous([&s, &info, &achievements]
                                     {
-      s.title_info = info;
-      s.achievements = &achievements;
-      s.CreateToast(); });
+    s.title_info = info;
+    s.achievements = &achievements;
+    s.CreateToast(); });
     if (!ran)
     {
       return Err(ErrorCategory::kRuntime, "the UI system stopped");
     }
-
     return {};
   }
 
@@ -414,8 +374,8 @@ namespace rex::ui
     State &s = *state_;
     (void)RunSynchronous([&s]
                          {
-      s.ReleaseToast();
-      s.achievements = nullptr; });
+    s.ReleaseToast();
+    s.achievements = nullptr; });
   }
 
   void UISystem::State::CreateToast()
@@ -424,28 +384,24 @@ namespace rex::ui
     {
       return;
     }
-
-    // Skip SDK toasts when the app handles achievement notifications.
+    // (SST edit) ui.achievement_toasts off: the app shows unlocks itself
     if (!owner.GetSettings().achievement_toasts.Get())
     {
       return;
     }
-
     std::lock_guard lock(toast_mutex);
     if (toast)
     {
       return;
     }
-
     toast = std::make_unique<ui::AchievementToastDialog>(*overlay_context);
     imgui->AddDialog(*toast);
     toast_listener = achievements->OnAchievementUnlocked([this](const Achievement &achievement)
                                                          {
-      std::lock_guard callback_lock(toast_mutex);
-      if (toast)
-      {
-        toast->Push(achievement);
-      } });
+    std::lock_guard callback_lock(toast_mutex);
+    if (toast) {
+      toast->Push(achievement);
+    } });
   }
 
   void UISystem::State::ReleaseToast()
@@ -456,7 +412,7 @@ namespace rex::ui
     {
       imgui->RemoveDialog(*toast);
     }
-
     toast.reset();
   }
+
 } // namespace rex::ui
