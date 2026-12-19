@@ -43,6 +43,8 @@
 #include <TargetConditionals.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#elif defined(__ANDROID__)
+#include "platform/android_app.h"
 #endif
 
 #include <algorithm>
@@ -719,6 +721,10 @@ namespace sst::native
 #elif defined(__APPLE__)
         // macOS: the user-interactive QoS class (no privileges needed) keeps the thread on the performance cores
         const bool ok = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
+#elif defined(__ANDROID__)
+        // Android: the big cores and the display threads' priority (apps may raise their own threads)
+        sst::android::BoostCurrentThread("game rendering");
+        const bool ok = true;
 #else
         const bool ok = false; // (raising a thread's priority needs privileges on Linux)
 #endif
@@ -727,6 +733,10 @@ namespace sst::native
     }
 
     NoteSwap(s);
+
+#if defined(__ANDROID__)
+    sst::android::GameFrameDone(); // (ADPF frame time, thread load)
+#endif
     cap.New(Command::kSwap);
     cap.Submit();
     cap.EndFrame();

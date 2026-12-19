@@ -2,6 +2,7 @@
 //
 // Dispatch in the frame pre-pass, decode morph output on the GPU, and cache static inputs. CPU provides reference and fallback.
 
+#include <algorithm>
 #include "game/heap_frees.h"
 #include "gpu/native/renderer_internal.h"
 #include "gpu/native/draw_context.h"
@@ -131,6 +132,17 @@ namespace sst::native
     if (gpu_probe_ != GpuProbe::kRunning || slot != gpu_probe_slot_)
       return;
 
+    // Retry the GPU probe if its output was never written
+    if (std::all_of(gpu_probe_out_, gpu_probe_out_ + memexport_gpu::kProbeOutputWords, [](uint32_t w)
+                    { return w == 0xCDCDCDCDu; }) &&
+        ++gpu_probe_retries_ <= 5)
+    {
+      REXLOG_INFO("[sst-native] memexport GPU probe: its output wasn't written (its frame never ran on the GPU) - running it again ({} of 5)", gpu_probe_retries_);
+      gpu_probe_ = GpuProbe::kNotRun;
+      gpu_probe_out_ = nullptr;
+      return;
+    }
+
     const std::string wrong = memexport_gpu::CheckProbe(gpu_probe_params_.data(), gpu_probe_out_);
     gpu_probe_ = wrong.empty() ? GpuProbe::kPassed : GpuProbe::kFailed;
     gpu_probe_out_ = nullptr;
@@ -175,6 +187,24 @@ namespace sst::native
 
     slot = kernel;
     return slot;
+  }
+
+  void Renderer::HarvestGpuKernels(uint64_t vs_hash, const std::vector<uint32_t> &ucode)
+  {
+    if (sst::cvars::gpu_memexport.Get() != "frame" || gpu_probe_ == GpuProbe::kPassed || !gfx_ || gfx_->kernel_language() != gfx::KernelLanguage::kHlslSpirv || !kernel_harvested_.insert(vs_hash).second)
+      return;
+
+    const auto *kernel = static_cast<const GpuShaderKernel *>(GpuKernelFor(vs_hash, ucode).get());
+    const std::string &generic = memexport_gpu::KernelSource(KernelLanguage(gfx_->kernel_language()));
+
+    if (kernel && kernel->program.ok && !kernel->specialised.empty())
+      gfx_->ComputeKernel(&kernel->specialised, "sst_memexport");
+
+    if (kernel_harvested_.size() == 1)
+    {
+      gfx_->ComputeKernel(&generic, "sst_memexport");
+      gfx_->ComputeKernel(&memexport_gpu::VertexDecodeSource(KernelLanguage(gfx_->kernel_language())), "sst_vdecode");
+    }
   }
 
   // Sample the first run, then once per second per shader

@@ -23,6 +23,11 @@ SST_CVAR(bool, native_vertex_fast_path, true, "Native renderer: decode all-float
 SST_CVAR(bool, native_quads, true, "Native renderer: draw QUADLIST / TRIFAN primitives (converted to triangle lists). Off until textures work: full-screen passes would cover the scene");
 SST_CVAR(bool, native_debug_shading, false, "Native renderer: replace the game's pixel shaders with distance bands (checks geometry independently of lighting / textures)");
 SST_CVAR(bool, native_half_pixel, true, "Native renderer: shift geometry by half a pixel (D3D9 pixel centres)");
+#if defined(__ANDROID__)
+SST_CVAR(bool, native_gpu_one_ahead, true, "Native renderer: before submitting a frame, wait until the GPU has finished the previous one, so at most one frame is queued ahead of the GPU and the presenter's copy and paint are not stuck behind several frames (GPU latency); false: up to three frames queued");
+#else
+SST_CVAR(bool, native_gpu_one_ahead, false, "Native renderer: before submitting a frame, wait until the GPU has finished the previous one, so at most one frame is queued ahead of the GPU and the presenter's copy and paint are not stuck behind several frames (GPU latency); false: up to three frames queued");
+#endif
 SST_CVAR(bool, native_memexport, true, "Native renderer: run memory-export (morph) vertex shaders on the CPU so characters' faces and morphing meshes appear");
 SST_CVAR(bool, native_present_queue, true, "Native renderer (render thread): show every frame once, in order, keeping one in reserve after a late frame (smooth, ~1 frame more latency). false = always show the newest frame");
 SST_CVAR(bool, native_geo_copy_at_end, true, "Native renderer: geometry stored in the cache this frame is copied into it at the frame's end, all together (not one copy in the middle of the drawing each - every one breaks the GPU's render pass)");
@@ -595,8 +600,8 @@ namespace sst::native
       const float s = DisplayStretch();
       ui_fit_x_ = s > 1.0f ? 1.0f / s : 1.0f;
 
-      // Narrower than 16:9 (16:10): the 2D layer is stretched to full height (11% taller) instead of fitted, so bars stay with their texts and no bands are left uncovered
-      ui_fit_y_ = 1.0f;
+      // Narrower than 16:9 (16:10): with sst_ui_fit_tall the 2D layer keeps its proportions (fitted to the 16:9 box's height, renderer_draw.cpp FitUi), else it is stretched to full height (11% taller)
+      ui_fit_y_ = s < 1.0f && sst::cvars::ui_fit_tall.Get() ? s : 1.0f;
 
       if (aspect != aspect_)
         REXLOG_INFO("[sst-native] aspect ratio {} ({:.4f}): UI fit {:.3f} x {:.3f}", sst::menu::video::kPhone ? "the screen's" : std::array<const char *, 5>{"4:3", "16:9", "16:10", "21:9", "32:9"}[aspect], DisplayStretch() * 16.0f / 9.0f, ui_fit_x_, ui_fit_y_);
@@ -864,8 +869,19 @@ namespace sst::native
       }
     }
 
+    if (sst::cvars::native_gpu_one_ahead.Get())
+    {
+      // Recording this frame overlapped the GPU's work on the previous one; hand this one over only once that is done
+      const uint64_t t0 = Tick();
+      const auto c0 = std::chrono::steady_clock::now();
+      gfx_->WaitFence(frames_[(frame_res_ + kSlots - 1) % kSlots].fence_value);
+      prof_.ticks[kPhFenceWait] += Tick() - t0;
+      stats_.one_ahead_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    }
+
     const auto t_submit = std::chrono::steady_clock::now();
     list_->End();
+    const auto t_ended = std::chrono::steady_clock::now();
     gfx::CommandList *uploads = nullptr;
 
     if (upload_open_)
@@ -882,8 +898,12 @@ namespace sst::native
       }
     }
 
+    const auto t_queued = std::chrono::steady_clock::now();
     frames_[frame_res_].fence_value = gfx_->Submit(*list_, uploads);
-    stats_.submit_call_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_submit).count();
+    const auto t_done = std::chrono::steady_clock::now();
+    stats_.submit_call_ms += std::chrono::duration<double, std::milli>(t_done - t_submit).count();
+    stats_.submit_end_ms += std::chrono::duration<double, std::milli>(t_ended - t_submit).count();
+    stats_.submit_uploads_ms += std::chrono::duration<double, std::milli>(t_queued - t_ended).count();
 
 #if defined(_WIN32)
     if (sst::gpu::DumpDeviceRemoved())
@@ -1295,7 +1315,7 @@ namespace sst::native
 
       // (the submit phase: how much is the driver turning the frame into Metal, how much our own work)
       const std::string driver = gfx_->SubmitStats();
-      REXLOG_INFO("[sst-native]   frame end (per frame): render targets {:.2f} ms, driver submit {:.2f} ms{}{}", s.submit_targets_ms / frames, s.submit_call_ms / frames, driver.empty() ? "" : "; driver (per call): ", driver);
+      REXLOG_INFO("[sst-native]   frame end (per frame): waiting for the GPU to finish the previous frame {:.2f} ms (sst_native_gpu_one_ahead), render targets {:.2f} ms, driver submit {:.2f} ms (ending the command list {:.2f}, upload list and GPU decodes {:.2f}, the submit {:.2f}){}{}", s.one_ahead_wait_ms / frames, s.submit_targets_ms / frames, s.submit_call_ms / frames, s.submit_end_ms / frames, s.submit_uploads_ms / frames, (s.submit_call_ms - s.submit_end_ms - s.submit_uploads_ms) / frames, driver.empty() ? "" : "; driver (per call): ", driver);
 
       // (on Metal, each pass / copy's GPU time from its own stage timestamps: the per-pass marks above smear passes together on a tile-based GPU)
       if (const std::string enc = gfx_->EncoderStats(); !enc.empty())

@@ -11,6 +11,9 @@
 #include <bit>
 #include <chrono>
 #include <exception>
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -155,6 +158,9 @@ namespace sst::native::capture
 
       double frame_busy_ms = 0, window_busy_ms = 0;
       uint32_t window_frames = 0, slow_frames = 0;
+#elif defined(__ANDROID__)
+      // Android: the big cores and the display threads' priority, as the game's rendering thread
+      sst::android::BoostCurrentThread("render");
 #endif
       CommandQueue &q = s->queue;
 
@@ -165,8 +171,15 @@ namespace sst::native::capture
         {
           std::unique_lock lock(q.mutex);
 
-          q.work_cv.wait(lock, [&]
-                         { return q.stop || !q.batches.empty(); });
+          if (!q.stop && q.batches.empty())
+          {
+            q.render_waiting = true;
+
+            q.work_cv.wait(lock, [&]
+                           { return q.stop || !q.batches.empty(); });
+
+            q.render_waiting = false;
+          }
 
           if (q.batches.empty())
             return; // stopping
@@ -191,6 +204,11 @@ namespace sst::native::capture
               Execute(*s, c);
           }
         }
+
+#if defined(__ANDROID__)
+        if (batch.arena)
+          sst::android::RenderFrameDone();
+#endif
 
 #if defined(__APPLE__)
         frame_busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - busy_from).count();

@@ -11,6 +11,8 @@
 #include <os/proc.h>
 #define SST_APP_MEMORY_LIMITED 1
 #endif
+#elif defined(__ANDROID__)
+#define SST_APP_MEMORY_LIMITED 1
 #endif
 
 namespace sst::native
@@ -21,14 +23,25 @@ namespace sst::native
   void RestoreMemoryReserve(); // Restore when memory is available
   bool MemoryShortRecently();  // Shortage within 15 s
   void ReportMemoryShortage(); // Release reserve and trigger memory cleanup
+
   // Release reserve and unused textures, not pipelines
   void ReportTextureShortage();
   uint32_t PipelineShortages(); // Non-texture shortages
   bool PipelineShortRecently(); // Pipeline shortage within 15 s
 
+#if defined(__ANDROID__)
+  // Android memory headroom: MemAvailable + 700 MB, refreshed at most every 250 ms.
+  uint64_t AndroidMemoryHeadroom();
+
+  // App resident memory (RSS) for compile logs.
+  uint64_t AndroidFootprint();
+#endif
+
   inline uint64_t AppMemoryHeadroom()
   {
-#if defined(SST_APP_MEMORY_LIMITED)
+#if defined(SST_APP_MEMORY_LIMITED) && defined(__ANDROID__)
+    return AndroidMemoryHeadroom();
+#elif defined(SST_APP_MEMORY_LIMITED)
     return uint64_t(os_proc_available_memory());
 #else
     return 0;

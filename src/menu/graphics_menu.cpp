@@ -1,5 +1,9 @@
 // The port's menu changes: startup and the switches for each of them (menu_internal.h lists where each one lives)
 
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
+#include <bit>
 #include "menu/graphics_menu.h"
 #include "menu/extras_settings.h"
 #include "menu/menu_internal.h"
@@ -66,7 +70,7 @@ namespace sst::menu
 
     video::Apply(s);
     REXLOG_INFO("[sst-menu] video settings{}: {}", g_loaded_from_file ? " (sst_settings.ini)" : "", video::Describe(s));
-    extras::Load(); // Settings > EXTRAS
+    extras::Load();             // Settings > EXTRAS
     ApplyCameraAspect(nullptr); // scenes loaded at boot already see the aspect
 
     if (boot.four_three)
@@ -99,10 +103,36 @@ namespace sst::menu
       return;
 
     // First boot (no sst_settings.ini): a preset from the GPU's memory
-    const int preset = video_memory_mb < 3000 ? video::kLow : video_memory_mb < 7000 ? video::kMedium : video::kHigh;
+    const int preset = video_memory_mb < 3000 ? video::kLow : video_memory_mb < 7000 ? video::kMedium
+                                                                                     : video::kHigh;
 
     video::Settings &s = video::Current();
     video::ApplyPreset(s, preset);
+
+#if defined(__ANDROID__)
+    // Android: 1080p at 60 fps on a Snapdragon 845 (Pixel 3) is the floor to hold, so the first boot is 1080p, full scale, no AA, with the cheaper shadows and models (the VIDEO page changes any of it)
+    video::ApplyPreset(s, video::kMedium);
+    s.v[video::kAaType] = video::kAaOff;
+    s.v[video::kShadows] = 2;       // 512
+    s.v[video::kShadowQuality] = 1; // LOW: the players' and COM's
+    s.v[video::kModelDetail] = 1;   // MEDIUM: simpler court models
+    s.v[video::kCourtDetail] = 2;   // MEDIUM: the PS2's courts with the singles court's crowd
+    s.v[video::kPreset] = video::kCustom;
+
+    // For devices with 2 big cores or fewer, the LOW preset at 720p with the LOW courts, which this class of phone holds near 60
+    const int big_cores = std::popcount(sst::android::BigCores());
+
+    if (big_cores > 0 && big_cores <= 2)
+    {
+      video::ApplyPreset(s, video::kLow);
+      s.v[video::kAaType] = video::kAaOff;
+      s.v[video::kShadows] = 2;       // 512
+      s.v[video::kShadowQuality] = 1; // LOW
+      s.v[video::kBloom] = 0;
+      s.v[video::kModelDetail] = 0; // LOW
+      s.v[video::kCourtDetail] = 1; // LOW
+    }
+#endif
 
     // LOW (integrated GPUs, small video memory): FAST shaders too, set before the renderer starts so this run uses them
     s.v[video::kShaderPrecision] = preset == video::kLow && !video::kPhone ? 1 : 0;
@@ -110,7 +140,11 @@ namespace sst::menu
     video::Apply(s);
     video::Save(s);
     g_loaded_from_file = true;
+#if defined(__ANDROID__)
+    REXLOG_INFO("[sst-menu] first boot: {} with {} MB video memory -> Android's 1080p defaults ({})", name, video_memory_mb, video::Describe(s));
+#else
     static const char *kNames[] = {"LOW", "MEDIUM", "HIGH"};
     REXLOG_INFO("[sst-menu] first boot: {} with {} MB video memory -> {} preset ({})", name, video_memory_mb, kNames[preset], video::Describe(s));
+#endif
   }
 }

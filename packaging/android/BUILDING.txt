@@ -1,0 +1,68 @@
+Building SST Rematch for Android (arm64-v8a)
+
+The Android build is made on Linux / WSL (Ubuntu 24.04 or newer) with the Android NDK, from the same tree as the Linux build. It produces sst_rematch_android.apk, which installs on Android 10 or newer (API 29+).
+
+The renderer draws with Vulkan 1.3 (dynamic rendering, 64-bit shader integers, buffer device addresses, bindless descriptors, timeline semaphores). Many phones' own drivers have that. Older Adreno phones (the Pixel 3's Adreno 630 stops at Vulkan 1.1) use Mesa's Turnip driver instead, which the app loads through adrenotools: bundle one in the APK (step 5) or put one on the phone (README.txt).
+
+
+1. Install the tools
+    sudo apt install cmake ninja-build git python3 zip unzip openjdk-17-jdk-headless
+
+CMake 3.25 or newer is needed.
+
+2. Install the Android SDK and NDK (no Android Studio needed)
+- Download the "Command line tools only" package for Linux from https://developer.android.com/studio#command-line-tools-only
+- Unpack it so that sdkmanager ends up in ~/android-sdk/cmdline-tools/latest/bin:
+    mkdir -p ~/android-sdk/cmdline-tools
+    unzip commandlinetools-linux-*.zip -d ~/android-sdk/cmdline-tools
+    mv ~/android-sdk/cmdline-tools/cmdline-tools ~/android-sdk/cmdline-tools/latest
+- Install the NDK (r29 or newer: the SDK needs Clang 20+), the build tools and a platform:
+    ~/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=$HOME/android-sdk "ndk;29.0.14206865" "build-tools;35.0.0" "platforms;android-35" "platform-tools"
+- Add these to ~/.bashrc:
+    export ANDROID_HOME=$HOME/android-sdk
+    export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865
+    export PATH=$ANDROID_HOME/platform-tools:$PATH
+
+3. The ReXGlue SDK (the same checkout as the Linux and iOS builds)
+    git clone --recurse-submodules --branch v0.12.0 https://github.com/rexglue/rexglue-sdk.git ~/rexglue-sdk
+
+The project's SDK edits in sdk/ are applied to a copy in the build folder; the checkout itself is left as it is.
+
+4. The Linux build first
+The Android build can't run anything it builds, so two things come from a Linux build of the same tree with the same game files:
+- generated/ (the recompiled code), which the Linux build writes into the tree. If the Linux build's rexglue tool is in out/build/*/, the Android build finds it and runs codegen itself.
+- the SPIR-V shader packs (spirv.pack, spirv_fast.pack) in out/build/linux-amd64-release/shaders, the default SST_SPIRV_PACK_DIR.
+So build linux-amd64-release first (see the Linux instructions). After playing new characters and courts, the shaders the phone saved in Android/data/org.sstrematch.sst_rematch/files/cache/containers can be copied into the Linux build's cache/containers: the next Linux build bakes them into the packs.
+
+WSL: keep the tree in the Linux filesystem (~/sst_rematch), not under /mnt/c/.
+
+5. A Turnip driver for Adreno phones (optional here, needed on a Pixel 3)
+Download an adrenotools driver package (a .zip with meta.json and the driver library) of Mesa Turnip with Adreno 6xx support, for example from:
+    https://github.com/K11MCH1/AdrenoToolsDrivers/releases
+    https://github.com/Weab-chan/freedreno_turnip-CI/releases
+Pick a Mesa Turnip package for Adreno 6xx, e.g. Turnip_v26.0.0_R3_CB_Perf_Fix.zip from K11MCH1's releases (not the _Gmem build, which is for Adreno 710/720). Any adrenotools package works, including ones that carry extra libraries (notgsl.so, notadreno_utils.so ...): the whole .zip goes into the APK and the app unpacks it on first start.
+To check a .zip: unzip -p turnip.zip meta.json ("vendor": "Mesa" is Turnip)
+Pass it to the build with -DSST_ANDROID_GPU_DRIVER=<the .zip> to bundle it in the APK. A driver put in the app's gpu_driver/ folder on the phone takes precedence (README.txt), so the driver can be swapped without rebuilding.
+
+6. Configure, build and package
+From the SST Rematch tree:
+    cmake --preset android-arm64-release -DREXSDK_DIR=$HOME/rexglue-sdk -DSST_ANDROID_GPU_DRIVER=$HOME/turnip.zip
+    cmake --build out/build/android-arm64-release
+    cmake --build out/build/android-arm64-release --target sst_package_android
+
+The APK is out/build/android-arm64-release/package/sst_rematch_android.apk. The first configure downloads DXC's headers and compiler (the renderer's own shaders are compiled on the build machine) and libadrenotools (git).
+Other options: -DSST_SPIRV_PACK_DIR=<folder with the packs>, -DSST_ANDROID_KEYSTORE=<keystore> (its password in SST_ANDROID_KEYSTORE_PASS), -DSST_ADRENOTOOLS_DIR=<a libadrenotools checkout with its submodule>.
+
+Signing: without SST_ANDROID_KEYSTORE the APK is signed with a debug key made once in package/sst_debug.keystore. Keep that file: Android only installs an update over the app when it is signed with the same key, and uninstalling first would also delete the game files copied into the app's folder (Android asks whether to keep them).
+
+7. Install
+With the phone in developer mode and USB debugging on:
+    adb install -r out/build/android-arm64-release/package/sst_rematch_android.apk
+From WSL, the Windows adb (platform-tools for Windows) reaches the phone more easily than WSL's own: adb.exe install -r "\\wsl$\Ubuntu\home\<you>\sst_rematch\out\build\android-arm64-release\package\sst_rematch_android.apk"
+Or copy the APK to the phone and open it there (allow installs from that app).
+
+Then follow README.txt to copy the game files.
+
+Logs: Android/data/org.sstrematch.sst_rematch/files/logs (the newest sst_rematch_NNN.log, and stderr.log). Over adb:
+    adb pull /sdcard/Android/data/org.sstrematch.sst_rematch/files/logs
+Without adb: see "If the game doesn't start" in README.txt (the app records its own start-up in that folder, reachable over USB file transfer).

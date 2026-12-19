@@ -51,10 +51,28 @@ namespace sst::menu::scene_files
       REXLOG_ERROR("[sst-menu] sstmainmenu.dat: QUIT row not added ({})", error.empty() ? std::string("too large") : error);
   }
 
-  // Phone swoosh horizontal offset
+  // How much of a 19.5:9 phone's extra width this screen has (1 = all of it, 0 = none: 16:9 or taller, a 16:10 tablet)
+  float PhoneRoom()
+  {
+    return std::clamp(hud::ShiftFor(CameraAspect()) / 0.109f, 0.0f, 1.0f);
+  }
+
+  // Phone swoosh horizontal offset. A screen without the extra width (16:10) no longer moves it further right (0.03 in a9 and 0.01 in a10 opened a gap at the panel's top; the 10% smaller labels clear it)
   float SwooshDx()
   {
-    return float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05));
+    return float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05)) + 0.0f * (1.0f - PhoneRoom());
+  }
+
+  // The labels' row scissors reach this much further right: the labels' own extra shift (0.045 on 16:10) on top
+  float ScissorDx()
+  {
+    return kMainMenuScissorDx + 0.045f * (1.0f - PhoneRoom());
+  }
+
+  // Phone label and cursor shift left. kMainMenuTextDx fits a 19.5:9 phone, whose screen reaches 0.109 past the 16:9 box on each side; a screen with no such room (a 16:10 tablet) gets 0.045 less, so the cursor's ball stays on the screen
+  float MainMenuTextDx()
+  {
+    return kMainMenuTextDx - 0.045f * (1.0f - PhoneRoom());
   }
 
   // Phones: enlarge and shift labels left (B7644FB8, 501460C2); move swoosh (52CB841F, ED29880F) and movie to the right edge.
@@ -63,14 +81,15 @@ namespace sst::menu::scene_files
   void ZoomMainMenu(Scene &s)
   {
     ShiftSwoosh(s);
-    const float zoom = float(std::clamp(sst::cvars::main_menu_zoom.Get(), 1.0, 1.4));
+    // (10% smaller on a screen without a phone's extra width, so TOURNAMENT / ONLINE PLAY clear the swoosh)
+    const float zoom = std::max(1.0f, float(std::clamp(sst::cvars::main_menu_zoom.Get(), 1.0, 1.4)) * (1.0f - 0.10f * (1.0f - PhoneRoom())));
     Bytes d, r;
     std::string error;
     int scaled = 0;
-    const bool ok = s.ReplaceIfFits(scenes::ScaleTexts(s.Dat(), s.dat_size, s.Rel(), s.rel_size, kMainMenuPage, {0xB7644FB8u, 0x501460C2u}, zoom, -kMainMenuTextDx, d, r, error, scaled), d, r, error);
+    const bool ok = s.ReplaceIfFits(scenes::ScaleTexts(s.Dat(), s.dat_size, s.Rel(), s.rel_size, kMainMenuPage, {0xB7644FB8u, 0x501460C2u}, zoom, -MainMenuTextDx(), d, r, error, scaled), d, r, error);
 
     if (ok)
-      REXLOG_INFO("[sst-menu] sstmainmenu.dat: {} main menu labels x{:.2f}, {:.3f} left", scaled, zoom, kMainMenuTextDx);
+      REXLOG_INFO("[sst-menu] sstmainmenu.dat: {} main menu labels x{:.2f}, {:.3f} left", scaled, zoom, MainMenuTextDx());
     else
       REXLOG_ERROR("[sst-menu] sstmainmenu.dat: main menu labels not enlarged ({})", error.empty() ? std::string("too large") : error);
 
@@ -78,14 +97,14 @@ namespace sst::menu::scene_files
     error.clear();
     int moved = 0;
 
-    if (!s.ReplaceIfFits(scenes::ShiftObjects(s.Dat(), s.dat_size, s.Rel(), s.rel_size, {kMainMenuBall}, -kMainMenuTextDx, d, r, error, moved), d, r, error))
+    if (!s.ReplaceIfFits(scenes::ShiftObjects(s.Dat(), s.dat_size, s.Rel(), s.rel_size, {kMainMenuBall}, -MainMenuTextDx(), d, r, error, moved), d, r, error))
       REXLOG_ERROR("[sst-menu] sstmainmenu.dat: the cursor's ball not moved ({})", error.empty() ? std::string("too large") : error);
 
     error.clear();
     int stretched = 0;
 
-    if (s.ReplaceIfFits(scenes::StretchRight(s.Dat(), s.dat_size, s.Rel(), s.rel_size, {kMainMenuPage}, 0.44f, 0.56f, SwooshDx(), kMainMenuScissorDx, d, r, error, stretched), d, r, error))
-      REXLOG_INFO("[sst-menu] sstmainmenu.dat: {} main menu bars / scissors reach further right ({:.3f} / {:.3f})", stretched, SwooshDx(), kMainMenuScissorDx);
+    if (s.ReplaceIfFits(scenes::StretchRight(s.Dat(), s.dat_size, s.Rel(), s.rel_size, {kMainMenuPage}, 0.44f, 0.56f, SwooshDx(), ScissorDx(), d, r, error, stretched), d, r, error))
+      REXLOG_INFO("[sst-menu] sstmainmenu.dat: {} main menu bars / scissors reach further right ({:.3f} / {:.3f})", stretched, SwooshDx(), ScissorDx());
     else
       REXLOG_ERROR("[sst-menu] sstmainmenu.dat: main menu bars not stretched ({})", error.empty() ? std::string("too large") : error);
 

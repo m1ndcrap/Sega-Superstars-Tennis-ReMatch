@@ -404,8 +404,8 @@ namespace sst::window
   void Apply(rex::ui::IUISystem &ui, const Request &in)
   {
     Request request = in;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    request.fullscreen = true; // iOS: the app always fills the screen (a "window" would only bring back the status bar)
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+    request.fullscreen = true; // Phones: the app always fills the screen (a "window" would only bring back the status bar)
 #endif
     const float aspect = std::clamp(request.aspect, 0.5f, 8.0f);
     g_aspect = aspect;

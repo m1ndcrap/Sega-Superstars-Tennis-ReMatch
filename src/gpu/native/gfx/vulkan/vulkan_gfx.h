@@ -19,4 +19,7 @@ namespace sst::gfx::vulkan
 
   // The VkImage behind a texture as an integer, for the driver's frame hand-off. 0 when the texture isn't a Vulkan one
   uint64_t NativeImage(Texture &texture);
+
+  // vk_submit_thread: hands every submit the renderer has queued to the driver, so work put on graphics queue 0 after this (the presenter's copy of the frame) follows it
+  void FlushSubmits();
 }

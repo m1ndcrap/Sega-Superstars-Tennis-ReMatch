@@ -1,12 +1,21 @@
 // Native graphics driver, guest vblanks, and frame presentation
 
 #include "sst_graphics_system.h"
+#if SST_DRIVER_VULKAN
+#include "gpu/native/gfx/vulkan/vulkan_gfx.h"
+#endif
 
 #include "platform/cvars.h"
 #include "gpu/frame_source.h"
 #include "gpu/app_background.h"
 #if defined(SST_GPU_BACKGROUND_GATE)
 #include <SDL3/SDL_events.h>
+#endif
+#if defined(__ANDROID__)
+#include "gpu/driver/android_vulkan.h"
+
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_video.h>
 #endif
 #if SST_DRIVER_METAL
 #include "metal_presenter.h"
@@ -38,6 +47,7 @@
 #else
 #include <cerrno>
 #include <ctime>
+#include <pthread.h>
 #include <sched.h>
 #endif
 
@@ -52,11 +62,24 @@
 #include <objc/runtime.h>
 #define SST_DISPLAY_LINK 1
 #endif
+#elif defined(__ANDROID__)
+#include "platform/android_app.h"
+
+#include <android/choreographer.h>
+#include <android/looper.h>
+#define SST_DISPLAY_LINK 1
 #endif
 
 SST_CVAR(int32_t, vblank_spin_us, 400, "Apple: how long before each guest vblank the vblank thread stops sleeping and spins (microseconds)");
 SST_CVAR(int32_t, vblank, 2, "Guest vblank pacing: 0 the SDK's timer, 1 a precise 60 Hz timer, 2 locked to the display's refresh when it is ~60 Hz (else the precise timer)");
 SST_CVAR_DECLARE(bool, vsync);
+#if defined(__ANDROID__)
+SST_CVAR(bool, vk_present_thread, true, "Present on a thread of its own: the guest's swap only hands the frame over, so the presenter's waits (swapchain image, old paints, the copy) never hold up the game");
+SST_CVAR(bool, vk_mailbox_vsync, true, "VSync on: MAILBOX (the display shows the newest finished frame at each refresh; the guest vblank paces the game) instead of FIFO (presenting waits for a free swapchain image)");
+#else
+SST_CVAR(bool, vk_present_thread, false, "Present on a thread of its own: the guest's swap only hands the frame over, so the presenter's waits (swapchain image, old paints, the copy) never hold up the game");
+SST_CVAR(bool, vk_mailbox_vsync, false, "VSync on: MAILBOX (the display shows the newest finished frame at each refresh; the guest vblank paces the game) instead of FIFO (presenting waits for a free swapchain image)");
+#endif
 SST_CVAR(int32_t, vblank_lead_ms, 8, "sst.vblank 2: guest vblanks come this many ms before the display's vblank, so each new frame reaches the presenter before the repaint");
 
 namespace sst::gpu
@@ -87,9 +110,73 @@ namespace sst::gpu
     }
 
 #if defined(SST_DISPLAY_LINK)
-    // iOS: use CADisplayLink via the Objective-C runtime for refresh timestamps in Ticks() units
+    // The display's refreshes in Ticks() units: iOS's CADisplayLink, Android's Choreographer
     std::atomic<int64_t> g_link_vblank{0}, g_link_period{0};
+#endif
 
+#if defined(SST_DISPLAY_LINK) && defined(__ANDROID__)
+    // On Android, choreographer frame callbacks on a looper thread of their own. Their time is CLOCK_MONOTONIC nanoseconds, as Ticks(); the period is the shortest recent gap between them
+    void ChoreographerTick(int64_t frame_ns, void *data)
+    {
+      static int64_t last = 0, best = 0;
+      static int count = 0;
+
+      if (last && frame_ns > last)
+      {
+        const int64_t gap = frame_ns - last;
+
+        if (gap > 4'000'000 && gap < 50'000'000 && (!best || gap < best))
+          best = gap;
+
+        if (++count >= 120)
+        {
+          if (best)
+            g_link_period.store(best, std::memory_order_relaxed);
+
+          best = 0;
+          count = 0;
+        }
+        else if (!g_link_period.load(std::memory_order_relaxed) && best)
+        {
+          g_link_period.store(best, std::memory_order_relaxed);
+        }
+      }
+
+      last = frame_ns;
+
+      if (g_link_vblank.exchange(frame_ns, std::memory_order_acq_rel) == 0)
+        REXLOG_INFO("[sst-gpu] display link: first Choreographer frame");
+
+      AChoreographer_postFrameCallback64(static_cast<AChoreographer *>(data), ChoreographerTick, data);
+    }
+
+    void StartDisplayLink()
+    {
+      sst::android::RaiseCurrentThreadPriority(-8, "display link");
+
+      if (!ALooper_prepare(0))
+      {
+        REXLOG_WARN("[sst-gpu] display link: no looper");
+        return;
+      }
+
+      AChoreographer *choreographer = AChoreographer_getInstance();
+
+      if (!choreographer)
+      {
+        REXLOG_WARN("[sst-gpu] display link: no Choreographer");
+        return;
+      }
+
+      AChoreographer_postFrameCallback64(choreographer, ChoreographerTick, choreographer);
+      REXLOG_INFO("[sst-gpu] display link started (Choreographer)");
+
+      for (;;)
+        ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+    }
+#endif
+
+#if defined(SST_DISPLAY_LINK) && defined(__APPLE__)
     void LinkTick(id, SEL, id link)
     {
       const auto get = reinterpret_cast<double (*)(id, SEL)>(objc_msgSend);
@@ -156,7 +243,7 @@ namespace sst::gpu
 #endif
 
 #if defined(SST_GPU_BACKGROUND_GATE)
-    // iOS lifecycle events gate GPU submissions and presentation (gpu/app_background.h)
+    // Phone lifecycle events (iOS, Android) gate GPU submissions and presentation (gpu/app_background.h)
     bool SDLCALL OnAppEvent(void *, SDL_Event *e)
     {
       switch (e->type)
@@ -295,6 +382,10 @@ namespace sst::gpu
     if (sst::cvars::Text("gpu_api") == "vulkan")
 #endif
     {
+#if defined(__ANDROID__)
+      // The phone's own driver, or Mesa Turnip through adrenotools when the own one can't run the renderer (sst.android_gpu_driver)
+      android::ChooseVulkanDriver();
+#endif
       // Disable GPU emulation; sdk/ enables native renderer features
       auto vk = rex::gpu::vulkan::VulkanProvider::Create(false, with_presentation, vulkan_settings_.device.Get(), vulkan_settings_);
       bool too_old = false;
@@ -321,6 +412,9 @@ namespace sst::gpu
         vulkan_ = true;
         SyncPresentMode();
         SetProvider(provider_.get(), kApiVulkan);
+#if defined(SST_GPU_BACKGROUND_GATE)
+        InstallAppEventWatch();
+#endif
         REXLOG_INFO("[sst-gpu] graphics API: Vulkan");
         return;
       }
@@ -337,6 +431,35 @@ namespace sst::gpu
 #endif
   }
 
+#if defined(__ANDROID__)
+  bool SstGraphicsDriver::BeginPresent()
+  {
+    // (nothing while the app is in the background: its surface is going or gone)
+    if (background::InBackground())
+      return false;
+
+    if (const rex::NativeWindow *current = GetSurfaceWindow(); current && current->sdl)
+    {
+      // SDL keeps the activity's surface in the window's properties: null while there's none, another one after the app was in the background
+      void *anw = SDL_GetPointerProperty(SDL_GetWindowProperties(static_cast<SDL_Window *>(current->sdl)), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+
+      if (anw != current->window)
+      {
+        rex::NativeWindow next = *current;
+        next.type = anw ? rex::NativeWindow::Type::kAndroid : rex::NativeWindow::Type::kNone;
+        next.window = anw;
+        ReplaceSurfaceWindow(next);
+        REXLOG_INFO("[sst-gpu] Android: {}", anw ? "the activity's new surface: presenting into it" : "the activity's surface is gone: not presenting until there's a new one");
+      }
+
+      if (!anw)
+        return false;
+    }
+
+    return XenosGraphicsDriverBase::BeginPresent();
+  }
+#endif
+
 #if SST_DRIVER_VULKAN
   void SstGraphicsDriver::SyncPresentMode()
   {
@@ -348,9 +471,10 @@ namespace sst::gpu
 
     // Use FIFO with VSync; otherwise allow IMMEDIATE
     sst::cvars::Set("gpu.vulkan.allow_present_mode_immediate", vsync ? "false" : "true");
-    sst::cvars::Set("gpu.vulkan.allow_present_mode_mailbox", "false");
+    const bool mailbox = vsync && sst::cvars::vk_mailbox_vsync.Get();
+    sst::cvars::Set("gpu.vulkan.allow_present_mode_mailbox", mailbox ? "true" : "false");
     sst::cvars::Set("gpu.vulkan.allow_present_mode_fifo_relaxed", "false");
-    REXLOG_INFO("[sst-gpu] Vulkan present mode: {}", vsync ? "FIFO (VSync on)" : "IMMEDIATE (VSync off)");
+    REXLOG_INFO("[sst-gpu] Vulkan present mode: {}", !vsync ? "IMMEDIATE (VSync off)" : mailbox ? "MAILBOX if the surface has it, else FIFO (VSync on, sst_vk_mailbox_vsync)" : "FIFO (VSync on)");
 
     // Recreate the swapchain via a same-size resize
     if (previous >= 0 && context_)
@@ -417,13 +541,18 @@ namespace sst::gpu
 #if defined(__APPLE__)
     // Use high QoS to avoid late iOS wakeups and missed refreshes
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__ANDROID__)
+    // (the same on Android: a late wakeup misses the refresh)
+    sst::android::RaiseCurrentThreadPriority(-8, "guest vblank");
 #endif
 
 #if defined(SST_DISPLAY_LINK)
     if (sst::cvars::vblank.Get() >= 2)
       std::thread([]
                   {
+#if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         StartDisplayLink(); })
           .detach();
     else
@@ -638,7 +767,7 @@ namespace sst::gpu
 
   SstCommandProcessor::SstCommandProcessor(SstGraphicsDriver *driver, const rex::TitleInfo &info, rex::IPhysicalMemory &memory, rex::IPhysicalWriteWatch &watch, rex::IGuestInterrupts &interrupts) : CommandProcessor(driver, info, memory, watch, interrupts) {}
 
-  SstCommandProcessor::~SstCommandProcessor() = default;
+  SstCommandProcessor::~SstCommandProcessor() { StopPresentThread(); }
 
   bool SstCommandProcessor::SetupContext()
   {
@@ -669,6 +798,7 @@ namespace sst::gpu
 
   void SstCommandProcessor::ShutdownContext()
   {
+    StopPresentThread();
 #if SST_DRIVER_VULKAN
     if (vulkan_)
     {
@@ -867,9 +997,13 @@ namespace sst::gpu
     auto &vk_context = static_cast<VulkanPresenter::VulkanGuestOutputRefreshContext &>(context);
     const auto *device = static_cast<const rex::gpu::vulkan::VulkanProvider *>(driver().GetProvider())->GetVulkanDevice();
     const auto &dfn = device->GetFunctions();
-    const uint32_t slot = uint32_t(frame_ % kFramesInFlight);
+    const uint32_t slot = uint32_t(present_frame_ % kFramesInFlight);
 
+    const int64_t fence_start = Ticks();
     dfn.vkWaitForFences(device->GetDevice(), 1, &vk_fences_[slot], VK_TRUE, UINT64_MAX);
+    const double fence_ms = double(Ticks() - fence_start) * 1000.0 / TicksPerSecond();
+    split_fence_ms_ += fence_ms;
+    split_fence_max_ = std::max(split_fence_max_, fence_ms);
     dfn.vkResetFences(device->GetDevice(), 1, &vk_fences_[slot]);
     dfn.vkResetCommandPool(device->GetDevice(), vk_pools_[slot], 0);
     VkCommandBuffer cb = vk_buffers_[slot];
@@ -919,7 +1053,11 @@ namespace sst::gpu
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     auto queue = device->AcquireQueue(device->GetQueueFamilyGraphicsCompute(), 0);
+    const int64_t submit_start = Ticks();
     const VkResult result = dfn.vkQueueSubmit(queue.GetQueue(), 1, &si, vk_fences_[slot]);
+    const double submit_ms = double(Ticks() - submit_start) * 1000.0 / TicksPerSecond();
+    split_submit_ms_ += submit_ms;
+    split_submit_max_ = std::max(split_submit_max_, submit_ms);
 
     if (result != VK_SUCCESS)
     {
@@ -986,12 +1124,89 @@ namespace sst::gpu
       driver().SyncPresentMode();
 #endif
 
+#if SST_DRIVER_VULKAN
+    if (present_threaded_ < 0)
+    {
+      present_threaded_ = vulkan_ && sst::cvars::vk_present_thread.Get() ? 1 : 0;
+      REXLOG_INFO("[sst-gpu] presenting {}", present_threaded_ ? "on its own thread (sst_vk_present_thread)" : "on the guest's GPU thread");
+    }
+    if (present_threaded_ > 0)
+    {
+      if (!present_thread_.joinable())
+        present_thread_ = std::thread([this] { PresentThread(); });
+      {
+        std::lock_guard lock(present_mutex_);
+        if (present_pending_)
+          ++presents_coalesced_;
+        present_pending_ = true;
+      }
+      present_cv_.notify_one();
+      driver().NotifySwap();
+      LogSwapPacing(start);
+      return;
+    }
+#endif
+
+    PresentFrame();
+    driver().NotifySwap();
+    LogSwapPacing(start);
+  }
+
+  void SstCommandProcessor::PresentThread()
+  {
+#if defined(__ANDROID__) || defined(__linux__)
+    pthread_setname_np(pthread_self(), "sst-present");
+#endif
+    for (;;)
+    {
+      {
+        std::unique_lock lock(present_mutex_);
+        present_cv_.wait(lock, [this] { return present_pending_ || present_quit_; });
+        if (present_quit_)
+          return;
+        present_pending_ = false;
+      }
+      PresentFrame();
+    }
+  }
+
+  void SstCommandProcessor::StopPresentThread()
+  {
+    if (!present_thread_.joinable())
+      return;
+    {
+      std::lock_guard lock(present_mutex_);
+      present_quit_ = true;
+    }
+    present_cv_.notify_one();
+    present_thread_.join();
+  }
+
+  void SstCommandProcessor::PresentFrame()
+  {
+    rex::gpu::Presenter *presenter = driver().GetHostPresenter();
+    if (!presenter)
+      return;
+    ++present_frame_;
+    const int64_t start = Ticks();
+
     // Acquire the latest native frame until its copy is submitted
     NativeFrame native = AcquireNativeFrame();
-    const uint32_t width = native.image ? native.width : kOutputWidth, height = native.image ? native.height : kOutputHeight;
 
-    if (frame_ == 1 || frame_ % 600 == 0)
-      REXLOG_INFO("[sst-gpu] presented frame {} ({})", frame_, native.image ? "native renderer" : "placeholder");
+#if SST_DRIVER_VULKAN
+    // vk_submit_thread: the frame's own submit reaches the queue before the copy below
+    if (vulkan_ && native.image)
+      sst::gfx::vulkan::FlushSubmits();
+#endif
+    const uint32_t width = native.image ? native.width : kOutputWidth, height = native.image ? native.height : kOutputHeight;
+    const int64_t refresh_start = Ticks();
+    const double frame_ms = double(refresh_start - start) * 1000.0 / TicksPerSecond();
+    split_frame_ms_ += frame_ms;
+    split_frame_max_ = std::max(split_frame_max_, frame_ms);
+    double copy_ms = 0;
+
+    if (present_frame_ == 1 || present_frame_ % 600 == 0)
+      REXLOG_INFO("[sst-gpu] presented frame {} ({})", present_frame_, native.image ? "native renderer" : "placeholder");
 
     // Display the 16:9 frame at the selected aspect ratio, matching camera and UI
     presenter->RefreshGuestOutput(width, height, native.aspect_x, native.aspect_y, [&](rex::gpu::Presenter::GuestOutputRefreshContext &context) -> bool
@@ -1006,12 +1221,17 @@ namespace sst::gpu
 #endif
 #if SST_DRIVER_VULKAN
                                     if (vulkan_)
-                                      return RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height);
+                                    {
+                                      const int64_t copy_start = Ticks();
+                                      const bool ok = RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height);
+                                      copy_ms = double(Ticks() - copy_start) * 1000.0 / TicksPerSecond();
+                                      return ok;
+                                    }
 #if defined(_WIN32)
                                     using rex::gpu::d3d12::D3D12Presenter;
                                     auto &d3d12_context = static_cast<D3D12Presenter::D3D12GuestOutputRefreshContext &>(context);
                                     ID3D12Resource *guest_output = d3d12_context.GetResourceUAVCapable();
-                                    const uint32_t slot = uint32_t(frame_ % kFramesInFlight);
+                                    const uint32_t slot = uint32_t(present_frame_ % kFramesInFlight);
 
                                     if (!WaitForFrameSlot(slot))
                                       return false;
@@ -1069,9 +1289,24 @@ namespace sst::gpu
 #endif
                                   });
 
+    // The presenter's share: RefreshGuestOutput minus the copy recorded above
+    const double paint_ms = std::max(0.0, double(Ticks() - refresh_start) * 1000.0 / TicksPerSecond() - copy_ms);
+    split_paint_ms_ += paint_ms;
+    split_paint_max_ = std::max(split_paint_max_, paint_ms);
+
     // Release the frame for reuse after copy submission
     ReleaseNativeFrame(native);
-    driver().NotifySwap();
-    LogSwapPacing(start);
+
+    if (present_frame_ % 600 == 0)
+    {
+      uint32_t coalesced;
+      {
+        std::lock_guard lock(present_mutex_);
+        coalesced = presents_coalesced_;
+        presents_coalesced_ = 0;
+      }
+      REXLOG_INFO("[sst-gpu] presenting split, 600 presents (avg / max ms): getting the frame {:.2f} / {:.2f}, copy's fence wait {:.2f} / {:.2f}, copy's submit {:.2f} / {:.2f}, presenter (its submit, swapchain image, paint, present) {:.2f} / {:.2f}; swaps that replaced one not yet presented: {}", split_frame_ms_ / 600, split_frame_max_, split_fence_ms_ / 600, split_fence_max_, split_submit_ms_ / 600, split_submit_max_, split_paint_ms_ / 600, split_paint_max_, coalesced);
+      split_frame_ms_ = split_frame_max_ = split_fence_ms_ = split_fence_max_ = split_submit_ms_ = split_submit_max_ = split_paint_ms_ = split_paint_max_ = 0;
+    }
   }
 }

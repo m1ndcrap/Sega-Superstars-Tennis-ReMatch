@@ -44,6 +44,17 @@ if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CMAKE_OSX_ARCHITECTURES)
     endif()
   endif()
 endif()
+# Android: codegen runs the build machine's rexglue (from a Linux build of this tree), as for iOS; without one, generated/ is used as it is
+if(ANDROID AND NOT REXGLUE_HOST_REXGLUE)
+  file(GLOB _sst_host_rexglue "${CMAKE_CURRENT_SOURCE_DIR}/out/build/*/rexglue-sdk-sst/out/linux-amd64/rexglue" "${CMAKE_CURRENT_SOURCE_DIR}/out/build/*/rexglue-sdk-sst/out/linux-arm64/rexglue" "${REXSDK_DIR}/out/linux-*/rexglue")
+
+  if(_sst_host_rexglue)
+    list(GET _sst_host_rexglue 0 _sst_host_rexglue)
+    set(REXGLUE_HOST_REXGLUE "${_sst_host_rexglue}" CACHE FILEPATH "iOS / Android / macOS for another CPU: a macOS / Linux build of the rexglue tool for the build machine, run for codegen during the build")
+    message(STATUS "sst_rematch: Android codegen with the build machine's ${_sst_host_rexglue}")
+  endif()
+endif()
+
 include(cmake/sdk_copy.cmake)
 
 if(REXSDK_DIR)
@@ -55,8 +66,8 @@ endif()
 # Runs codegen (generated/default) as part of the build
 rexglue_project(sst_rematch OUTPUT_DIR generated/default)
 
-# iOS (and a macOS build for another CPU) can't run codegen without a host rexglue tool, so it needs generated/ from a desktop build
-if((CMAKE_SYSTEM_NAME STREQUAL "iOS" OR SST_MAC_CROSS) AND NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
+# iOS and Android (and a macOS build for another CPU) can't run codegen without a host rexglue tool, so they need generated/ from a desktop build
+if((CMAKE_SYSTEM_NAME STREQUAL "iOS" OR ANDROID OR SST_MAC_CROSS) AND NOT REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
   get_target_property(_sst_codegen_tool rex::rexglue IMPORTED_LOCATION)
   if(_sst_codegen_tool STREQUAL "/usr/bin/true")
     message(FATAL_ERROR "sst_rematch: generated/default has no recompiled code, and this build has no host rexglue tool to make it. "
@@ -118,6 +129,7 @@ set(SSTREMATCH_SOURCES
   src/movie/movie_native.cpp
   src/movie/movie_hw_apple.cpp
   src/movie/movie_hw_linux.cpp
+  src/movie/movie_hw_android.cpp
   src/movie/movie_hw_win.cpp
   src/input/devices.cpp
   src/input/key_bindings.cpp
@@ -163,10 +175,18 @@ else()
   set(SST_NATIVE_POSIX OFF)
 endif()
 
-if(SST_NATIVE_POSIX AND NOT APPLE)
+if(SST_NATIVE_POSIX AND NOT APPLE AND NOT ANDROID)
   set(SST_NATIVE_LINUX ON)
 else()
   set(SST_NATIVE_LINUX OFF)
+endif()
+
+# Android (presets android-arm64-*): the Linux C++ code paths (__linux__) plus __ANDROID__ for what differs, built as libmain.so for SDL's Java activity
+# As for iOS, nothing built here can run on the build machine: no shader baking and no runtime DXC. The SPIR-V packs come from a Linux (or Windows Vulkan / macOS) build (SST_SPIRV_PACK_DIR)
+if(SST_NATIVE_POSIX AND ANDROID)
+  set(SST_NATIVE_ANDROID ON)
+else()
+  set(SST_NATIVE_ANDROID OFF)
 endif()
 
 if(SST_NATIVE_POSIX AND APPLE)
@@ -263,10 +283,19 @@ else()
   list(APPEND SSTREMATCH_SOURCES src/gpu/native/native_stub.cpp)
 endif()
 
+# Android: the phone's GPU driver choice (stock or Turnip through adrenotools) and the launch glue
+if(SST_NATIVE_ANDROID)
+  list(APPEND SSTREMATCH_SOURCES src/platform/android_app.cpp src/gpu/driver/android_vulkan.cpp)
+endif()
+
 if(WIN32)
   list(APPEND SSTREMATCH_SOURCES icon/icon.rc)
   set_source_files_properties(icon/icon.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icon/icon.ico")
   add_executable(sst_rematch WIN32 ${SSTREMATCH_SOURCES})
+elseif(SST_NATIVE_ANDROID)
+  # SDL's Java activity loads libSDL3.so, then libmain.so, and calls its SDL_main (main.cpp includes SDL_main.h)
+  add_library(sst_rematch SHARED ${SSTREMATCH_SOURCES})
+  set_target_properties(sst_rematch PROPERTIES OUTPUT_NAME main)
 else()
   add_executable(sst_rematch ${SSTREMATCH_SOURCES})
 endif()
@@ -504,10 +533,16 @@ if(SST_NATIVE_LINUX)
 endif()
 
 # For macOS, the runtime shader compiler is libdxcompiler.dylib (SPIR-V). DirectXShaderCompiler publishes no macOS release, so it comes from SST_DXC_SPIRV_DIR. The needed files are copied next to the Windows exe.
-# For iOS, there is no runtime shader compiler, but dxc.cpp still needs DXC's headers (dxcapi.h, WinAdapter.h) from SST_DXC_SPIRV_DIR, a macOS build folder's dxc-spirv (SST_SPIRV_PACK_DIR/), the Vulkan SDK, or the headers of the Linux DXC releases
-if(SST_NATIVE_IOS)
+# For iOS and Android, there is no runtime shader compiler, but dxc.cpp still needs DXC's headers (dxcapi.h, WinAdapter.h) from SST_DXC_SPIRV_DIR, a macOS build folder's dxc-spirv (SST_SPIRV_PACK_DIR/), the Vulkan SDK, or the headers of the Linux DXC releases
+if(SST_NATIVE_IOS OR SST_NATIVE_ANDROID)
+  if(SST_NATIVE_IOS)
+    set(_sst_mobile "iOS")
+  else()
+    set(_sst_mobile "Android")
+  endif()
+
   target_include_directories(sst_rematch PRIVATE ${REXSDK_DIR}/thirdparty/renderdoc)
-  set(SST_DXC_SPIRV_DIR "" CACHE PATH "iOS: a folder with include/dxc/dxcapi.h (DXC's headers only)")
+  set(SST_DXC_SPIRV_DIR "" CACHE PATH "iOS / Android: a folder with include/dxc/dxcapi.h (DXC's headers only)")
 
   # The packs are the same files from any Vulkan build (macOS, Linux, or Windows with Vulkan on)
   if(CMAKE_HOST_APPLE)
@@ -516,7 +551,7 @@ if(SST_NATIVE_IOS)
     set(_sst_pack_default "${CMAKE_CURRENT_SOURCE_DIR}/out/build/linux-amd64-release/shaders")
   endif()
 
-  set(SST_SPIRV_PACK_DIR "${_sst_pack_default}" CACHE PATH "iOS: folder with spirv.pack / spirv_fast.pack from a macOS, Linux or Windows Vulkan build of the same game files")
+  set(SST_SPIRV_PACK_DIR "${_sst_pack_default}" CACHE PATH "iOS / Android: folder with spirv.pack / spirv_fast.pack from a macOS, Linux or Windows Vulkan build of the same game files")
   set(_dxs "")
 
   get_filename_component(_sst_pack_parent "${SST_SPIRV_PACK_DIR}" DIRECTORY)
@@ -540,35 +575,37 @@ if(SST_NATIVE_IOS)
   endif()
 
   if(NOT _dxs OR NOT EXISTS "${_dxs}/include/dxc/dxcapi.h")
-    message(FATAL_ERROR "sst_rematch: no DXC headers for the iOS build. Set SST_DXC_SPIRV_DIR to a folder with include/dxc/dxcapi.h (a macOS build's dxc-spirv folder)")
+    message(FATAL_ERROR "sst_rematch: no DXC headers for the ${_sst_mobile} build. Set SST_DXC_SPIRV_DIR to a folder with include/dxc/dxcapi.h (a Linux or macOS build's dxc-spirv folder)")
   endif()
 
-  message(STATUS "sst_rematch: DXC headers from ${_dxs} (iOS: no runtime shader compiler)")
+  message(STATUS "sst_rematch: DXC headers from ${_dxs} (${_sst_mobile}: no runtime shader compiler)")
   target_include_directories(sst_rematch PRIVATE "${_dxs}/include/dxc")
 
-  target_link_libraries(sst_rematch PRIVATE "-framework CoreText" "-framework CoreFoundation" "-framework Metal" objc)
+  if(SST_NATIVE_IOS)
+    target_link_libraries(sst_rematch PRIVATE "-framework CoreText" "-framework CoreFoundation" "-framework Metal" objc)
+  endif()
 
   # The SPIR-V shader packs
   set(_sst_ios_packs "")
-  foreach(_p IN ITEMS spirv.pack spirv_fast.pack)
+  foreach(_p IN ITEMS spirv.pack spirv_fast.pack spirv_kernels.pack)
     if(EXISTS "${SST_SPIRV_PACK_DIR}/${_p}")
       list(APPEND _sst_ios_packs "${SST_SPIRV_PACK_DIR}/${_p}")
     endif()
   endforeach()
 
   if(_sst_ios_packs)
-    message(STATUS "sst_rematch: iOS shader packs from ${SST_SPIRV_PACK_DIR}")
+    message(STATUS "sst_rematch: ${_sst_mobile} shader packs from ${SST_SPIRV_PACK_DIR}")
     add_custom_command(TARGET sst_rematch POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:sst_rematch>/shaders"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_sst_ios_packs} "$<TARGET_FILE_DIR:sst_rematch>/shaders"
       VERBATIM
     )
   else()
-    message(WARNING "sst_rematch: no spirv.pack in ${SST_SPIRV_PACK_DIR} (SST_SPIRV_PACK_DIR). iOS can't compile shaders, so the game would draw nothing: point SST_SPIRV_PACK_DIR at the shaders folder of a macOS, Linux or Windows-Vulkan build (spirv.pack, spirv_fast.pack)")
+    message(WARNING "sst_rematch: no spirv.pack in ${SST_SPIRV_PACK_DIR} (SST_SPIRV_PACK_DIR). ${_sst_mobile} can't compile shaders, so the game would draw nothing: point SST_SPIRV_PACK_DIR at the shaders folder of a macOS, Linux or Windows-Vulkan build (spirv.pack, spirv_fast.pack)")
   endif()
 
   # The renderer's own shaders, precompiled to SPIR-V with the build machine's DXC cmd compiler and embedded
-  set(SST_DXC_CLI "" CACHE FILEPATH "iOS: the build machine's dxc executable, for the renderer's own shaders (default: <DXC folder>/bin/dxc)")
+  set(SST_DXC_CLI "" CACHE FILEPATH "iOS / Android: the build machine's dxc executable, for the renderer's own shaders (default: <DXC folder>/bin/dxc)")
   set(_dxc_cli "${SST_DXC_CLI}")
 
   if(NOT _dxc_cli AND EXISTS "${_dxs}/bin/dxc")
@@ -576,7 +613,7 @@ if(SST_NATIVE_IOS)
   endif()
 
   if(NOT _dxc_cli)
-    find_program(_dxc_cli_found NAMES dxc HINTS "$ENV{VULKAN_SDK}/bin")
+    find_program(_dxc_cli_found NAMES dxc HINTS "$ENV{VULKAN_SDK}/bin" NO_CMAKE_FIND_ROOT_PATH)
     set(_dxc_cli "${_dxc_cli_found}")
   endif()
 
@@ -617,10 +654,12 @@ if(SST_NATIVE_IOS)
   set_source_files_properties(src/gpu/native/renderer.cpp PROPERTIES OBJECT_DEPENDS "${_xr_gen}/renderer_shaders_spirv.inc")
 
   # The Metal shader pack's inputs (made in the "Metal shader pack" section, shared with macOS)
-  set(_sst_msl_packs ${_sst_ios_packs})
-  set(_sst_msl_spvs ${_rs_spvs})
-  set(_sst_msl_pack_dir "${SST_SPIRV_PACK_DIR}")
-  set(_sst_msl_define SST_MSL_FOR_IOS=1)
+  if(SST_NATIVE_IOS)
+    set(_sst_msl_packs ${_sst_ios_packs})
+    set(_sst_msl_spvs ${_rs_spvs})
+    set(_sst_msl_pack_dir "${SST_SPIRV_PACK_DIR}")
+    set(_sst_msl_define SST_MSL_FOR_IOS=1)
+  endif()
 endif()
 
 if(SST_NATIVE_MAC AND NOT SST_NATIVE_IOS)
@@ -793,7 +832,7 @@ if(WIN32)
 endif()
 
 # Build-time shader compilation, for D3D12 (Windows) and Vulkan (Windows, Linux, macOS)
-if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS))
+if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS AND NOT SST_NATIVE_ANDROID))
   # Build-time shader compilation (tools/shader_bake): translates and compiles every shader in the game's ShaderCache files (and every spec variant the renderer can ask for) during the build, and embeds the DXIL in the exe as RCDATA "SST_SHADER_PACK". Players never compile these shaders: no first-launch stutter and no missing materials while a slow CPU catches up. The pack is built from your own game files, like the recompiled code itself. Shaders the game generates at runtime (not in any game file) still compile on first use, ahead of everything else
   option(SST_SHADER_BAKE "Precompile the game's shaders at build time and embed them in the exe" ON)
 
@@ -918,6 +957,23 @@ if(WIN32 OR (SST_NATIVE_POSIX AND NOT SST_NATIVE_IOS))
       )
     endif()
 
+    # Compute kernels (memexport on the GPU) saved by phones, which have no DXC: <phone>/files/cache/containers/kernels/*.hlsl -> shaders/spirv_kernels.pack
+    set(SST_KERNEL_HARVEST_DIR "${CMAKE_BINARY_DIR}/cache/containers/kernels" CACHE PATH "Folder of compute kernels (*.hlsl) saved by Android / iOS runs, baked into shaders/spirv_kernels.pack")
+    file(GLOB _kernel_files CONFIGURE_DEPENDS "${SST_KERNEL_HARVEST_DIR}/*.hlsl")
+
+    if(_kernel_files)
+      list(LENGTH _kernel_files _kernel_count)
+      message(STATUS "sst_rematch: baking ${_kernel_count} saved compute kernel(s) from ${SST_KERNEL_HARVEST_DIR} into shaders/spirv_kernels.pack")
+      list(APPEND _spv_packs "${_xr_gen}/spirv_kernels.pack")
+      add_custom_command(
+        OUTPUT "${_xr_gen}/spirv_kernels.pack"
+        COMMAND sst_shader_bake --spirv --kernels "${SST_KERNEL_HARVEST_DIR}" --out "${_xr_gen}/spirv_kernels.pack" --dxc "${_dxs_bin}"
+        DEPENDS sst_shader_bake ${_kernel_files}
+        COMMENT "Compiling saved compute kernels for Vulkan (sst_shader_bake --kernels)"
+        VERBATIM
+      )
+    endif()
+
     add_custom_target(sst_shader_pack_spirv DEPENDS ${_spv_packs})
     add_dependencies(sst_rematch sst_shader_pack_spirv)
     add_custom_command(TARGET sst_rematch POST_BUILD
@@ -950,6 +1006,8 @@ if(SST_NATIVE_MAC)
   set(SST_HOST_CXX "" CACHE FILEPATH "iOS / macOS for another CPU: the build machine's C++ compiler, for tools run during the build (default: c++ / g++ / clang++ on PATH)")
   set(SST_MSL_REQUESTS_DIR "" CACHE PATH "Metal: one more folder with msl_requests*.txt for the MSL pack (a run's cache folder: the shaders it converted itself, e.g. a Mac's ~/Library/Application Support/SST Rematch/cache)")
   set(_sst_msl_pack_file "")
+
+  list(FILTER _sst_msl_packs EXCLUDE REGEX "spirv_kernels\\.pack$") # (compute kernels: not shader packs)
 
   if(SST_MSL_PACK AND _sst_msl_packs)
     set(_host_cxx "${SST_HOST_CXX}")
@@ -1151,6 +1209,75 @@ if(SST_NATIVE_IOS)
   if(TARGET sst_msl_pack)
     add_dependencies(sst_package_ios sst_msl_pack)
   endif()
+endif()
+
+# Android: libandroid / liblog, and libadrenotools, which loads a Mesa Turnip driver in place of the phone's own Qualcomm one when that one lacks what the renderer needs (the Pixel 3's stops at Vulkan 1.1).
+# Its hook libraries (libhook_impl.so, libmain_hook.so, ...) must sit in the APK's native library folder, so they are built next to libmain.so
+if(SST_NATIVE_ANDROID)
+  target_link_libraries(sst_rematch PRIVATE android log z)
+  set(SST_ADRENOTOOLS_DIR "" CACHE PATH "Android: a libadrenotools checkout with its linkernsbypass submodule (default: fetched from GitHub at the pinned commit)")
+
+  if(SST_ADRENOTOOLS_DIR)
+    set(_sst_at_src "${SST_ADRENOTOOLS_DIR}")
+  else()
+    include(FetchContent)
+    FetchContent_Declare(sst_adrenotools
+      GIT_REPOSITORY https://github.com/bylaws/libadrenotools.git
+      GIT_TAG 8fae8ce254dfc1344527e05301e43f37dea2df80
+      GIT_SUBMODULES_RECURSE ON
+    )
+    FetchContent_GetProperties(sst_adrenotools)
+
+    if(NOT sst_adrenotools_POPULATED)
+      FetchContent_Populate(sst_adrenotools)
+    endif()
+
+    set(_sst_at_src "${sst_adrenotools_SOURCE_DIR}")
+  endif()
+
+  if(NOT EXISTS "${_sst_at_src}/lib/linkernsbypass/CMakeLists.txt")
+    message(FATAL_ERROR "sst_rematch: no libadrenotools (with lib/linkernsbypass) at ${_sst_at_src}. Clone https://github.com/bylaws/libadrenotools with --recurse-submodules and set SST_ADRENOTOOLS_DIR")
+  endif()
+
+  add_subdirectory("${_sst_at_src}" adrenotools EXCLUDE_FROM_ALL)
+  target_link_libraries(sst_rematch PRIVATE adrenotools)
+
+  foreach(_hook IN ITEMS hook_impl main_hook file_redirect_hook gsl_alloc_hook)
+    set_target_properties(${_hook} PROPERTIES LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:sst_rematch>")
+    target_compile_options(${_hook} PRIVATE -w)
+    add_dependencies(sst_rematch ${_hook})
+  endforeach()
+
+  target_compile_options(adrenotools PRIVATE -w)
+  target_compile_options(linkernsbypass PRIVATE -w)
+
+  # Android package: 'cmake --build <build> --target sst_package_android' builds <build>/package/sst_rematch_android.apk with the Android SDK build tools (packaging/android: SDL's Java activity and ours, the libraries, the shader packs as assets).
+  # SST_ANDROID_GPU_DRIVER bundles a Turnip driver (an adrenotools .zip or libvulkan_freedreno.so) in it; without one the phone's own driver is used unless a driver is put in the app's folder
+  set(SST_ANDROID_GPU_DRIVER "" CACHE FILEPATH "Android package: a Mesa Turnip driver to bundle (an adrenotools driver .zip with meta.json, or the .so itself)")
+  set(SST_ANDROID_KEYSTORE "" CACHE FILEPATH "Android package: a keystore to sign the APK with (default: a debug key made once in the build folder)")
+  set(_sst_android_sdl_java "${REXSDK_DIR}/thirdparty/sdl3/android-project/app/src/main/java")
+  string(REGEX REPLACE "^android-" "" _sst_android_min "${ANDROID_PLATFORM}")
+
+  if(NOT _sst_android_min)
+    set(_sst_android_min "${CMAKE_SYSTEM_VERSION}")
+  endif()
+
+  # The NDK (the C++ runtime, llvm-strip): the NDK toolchain file's ANDROID_NDK, or CMake's own Android support's CMAKE_ANDROID_NDK
+  set(_sst_ndk "${ANDROID_NDK}")
+
+  if(NOT _sst_ndk)
+    set(_sst_ndk "${CMAKE_ANDROID_NDK}")
+  endif()
+
+  add_custom_target(sst_package_android
+    COMMAND ${CMAKE_COMMAND} -DLIB_DIR=$<TARGET_FILE_DIR:sst_rematch> "-DLIB_DIRS=$<TARGET_FILE_DIR:rexbase>;$<TARGET_FILE_DIR:SDL3::SDL3-shared>" "-DPACKS=${_sst_ios_packs}" -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/packaging/android
+            -DSDL_JAVA=${_sst_android_sdl_java} -DICON=${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/sst_rematch.png "-DDRIVER=${SST_ANDROID_GPU_DRIVER}" "-DKEYSTORE=${SST_ANDROID_KEYSTORE}"
+            "-DNDK=${_sst_ndk}" "-DSYSROOT=${CMAKE_SYSROOT}"
+            -DOUT_DIR=${CMAKE_BINARY_DIR}/package -DNAME=sst_rematch_android -DMIN_SDK=${_sst_android_min} -DVERSION=${sst_rematch_VERSION} -P ${CMAKE_CURRENT_SOURCE_DIR}/packaging/android/package.cmake
+    DEPENDS sst_rematch
+    COMMENT "Packaging the Android build (no Gradle)"
+    VERBATIM
+  )
 endif()
 
 # imgui's headers for achievements overlay

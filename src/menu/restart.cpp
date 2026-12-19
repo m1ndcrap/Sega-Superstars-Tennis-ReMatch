@@ -33,6 +33,8 @@
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
 #endif
+#elif defined(__ANDROID__)
+#include "platform/android_app.h"
 #endif
 
 extern char **environ;
@@ -108,7 +110,7 @@ namespace sst::menu
   {
     constexpr const char *kParentVar = "SST_RESTART_PARENT";
 
-#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE) && !defined(__ANDROID__)
     // Read arguments (macOS: argv, Linux: /proc/self/cmdline)
     std::vector<std::string> Arguments()
     {
@@ -159,6 +161,12 @@ namespace sst::menu
   bool RestartGame()
   {
     return false;
+  }
+#elif defined(__ANDROID__)
+  // Android: the activity's helper process opens the game again once this one has ended (ExitSoon)
+  bool RestartGame()
+  {
+    return sst::android::Restart();
   }
 #else
   bool RestartGame()

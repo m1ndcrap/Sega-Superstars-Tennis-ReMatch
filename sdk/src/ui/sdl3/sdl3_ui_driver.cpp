@@ -944,6 +944,16 @@ namespace rex::ui::sdl3
       return result;
     }
 
+#if REX_PLATFORM_ANDROID
+    // The activity's surface (an ANativeWindow), for VK_KHR_android_surface. It is null while the app is in the background
+    if (void *anw = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr))
+    {
+      result.type = NativeWindow::Type::kAndroid;
+      result.window = anw;
+      return result;
+    }
+#endif
+
     if (void *surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr))
     {
       result.type = NativeWindow::Type::kWayland;

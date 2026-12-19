@@ -21,6 +21,9 @@
 #include <objc/runtime.h>
 #define SST_THERMAL_STATE 1
 #endif
+#elif defined(__ANDROID__)
+#include <dlfcn.h>
+#define SST_THERMAL_STATE 1
 #endif
 
 SST_CVAR(int32_t, thermal_mode, 0, "VIDEO > THERMAL MODE (phones): 0 OFF, 1 RESOLUTION (the 3D scene's render scale lowered while the phone is hot), 2 30 FPS (while hot)");
@@ -45,7 +48,23 @@ namespace sst::perf::thermal
 
     int ReadState()
     {
-#if defined(SST_THERMAL_STATE)
+#if defined(SST_THERMAL_STATE) && defined(__ANDROID__)
+      using Acquire = void *(*)();
+      using Status = int (*)(void *);
+      static void *manager = []() -> void *
+      {
+        void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
+        auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
+        return acquire ? acquire() : nullptr;
+      }();
+      static Status status = manager ? reinterpret_cast<Status>(dlsym(dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD), "AThermal_getCurrentThermalStatus")) : nullptr;
+
+      if (!status)
+        return -1;
+
+      const int s = status(manager);
+      return s < 0 ? -1 : std::min(s, 3);
+#elif defined(SST_THERMAL_STATE)
       using Msg = id (*)(id, SEL);
       id info = reinterpret_cast<Msg>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSProcessInfo")), sel_registerName("processInfo"));
 

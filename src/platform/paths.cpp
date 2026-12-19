@@ -11,6 +11,8 @@
 #include <TargetConditionals.h>
 #include <pwd.h>
 #include <unistd.h>
+#elif defined(__ANDROID__)
+#include <SDL3/SDL_system.h>
 #endif
 
 namespace sst::paths
@@ -57,14 +59,18 @@ namespace sst::paths
 
   bool InAppBundle()
   {
+#if defined(__ANDROID__)
+    return true; // (an APK: data in the app's own folder)
+#else
     static const bool in_bundle = !BundleDir().empty();
     return in_bundle;
+#endif
   }
 
   std::filesystem::path BundleParentDir()
   {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    return {}; // No user files beside the iOS app
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+    return {}; // No user files beside a phone app
 #else
     static const std::filesystem::path dir = BundleDir().parent_path();
     return InAppBundle() ? dir : std::filesystem::path();
@@ -73,7 +79,9 @@ namespace sst::paths
 
   std::filesystem::path ResourceDir()
   {
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(__ANDROID__)
+    static const std::filesystem::path dir; // (empty: the APK's assets, through SDL_IOFromFile)
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
     static const std::filesystem::path dir = InAppBundle() ? BundleDir() : ExeDir();
 #else
     static const std::filesystem::path dir = InAppBundle() ? BundleDir() / "Contents" / "Resources" : ExeDir();
@@ -101,8 +109,33 @@ namespace sst::paths
           return d;
         }
       }
+#elif defined(__ANDROID__)
+      // Android/data/<package>/files: the player copies the game there over USB, and finds logs and settings there. The internal folder if there's no external storage
+      for (const char *p : {SDL_GetAndroidExternalStoragePath(), SDL_GetAndroidInternalStoragePath()})
+      {
+        if (p && p[0])
+        {
+          std::filesystem::path d = p;
+          std::error_code ec;
+          std::filesystem::create_directories(d, ec);
+          return d;
+        }
+      }
 #endif
       return ExeDir();
+    }();
+    return dir;
+  }
+
+  std::filesystem::path FastCacheDir()
+  {
+    static const std::filesystem::path dir = []
+    {
+#if defined(__ANDROID__)
+      if (const char *p = SDL_GetAndroidInternalStoragePath(); p && p[0])
+        return std::filesystem::path(p) / "cache";
+#endif
+      return DataDir() / "cache";
     }();
     return dir;
   }
