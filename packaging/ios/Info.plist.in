@@ -72,6 +72,24 @@
   <true/>
   <key>UIApplicationSupportsIndirectInputEvents</key>
   <true/>
+  <!-- UIKit's scene life cycle (apps built with the iOS 27 SDK don't launch without it): SDL's scene delegate starts the game -->
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+    <key>UISceneConfigurations</key>
+    <dict>
+      <key>UIWindowSceneSessionRoleApplication</key>
+      <array>
+        <dict>
+          <key>UISceneConfigurationName</key>
+          <string>SDLSceneConfiguration</string>
+          <key>UISceneDelegateClassName</key>
+          <string>SDLUIKitSceneDelegate</string>
+        </dict>
+      </array>
+    </dict>
+  </dict>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>Bluetooth is used for game controllers.</string>
   <key>LSApplicationCategoryType</key>
