@@ -52,7 +52,12 @@ SST_CVAR(bool, native_memexport_cache, true, "Native renderer: skip a memory-exp
 SST_CVAR(bool, gpu_morph_prev, true, "Native renderer, --sst_gpu_memexport=frame (battery): a draw reading last frame's morph output (replays) reads it from that run's GPU output instead of putting the memexport on the CPU too for 30 s. false = as before");
 SST_CVAR(bool, gpu_memexport_cpu, false, "Native renderer, --sst_gpu_memexport=frame: run every memory-export shader on the CPU as well (normally only the sampled runs, for the comparison, and the ones the GPU can't do)");
 // D3D12 on NVIDIA and D3D12 / Vulkan on Intel UHD 630 matched the CPU. D3D12 / Vulkan probe at startup and fall back to CPU on errors over 1%.
+#if defined(__ANDROID__)
+// Adreno 619: the GPU is the limit there, and skinning on it cost ~1.7 ms a frame that the pass timings don't show; the small cores have room for it
+SST_CVAR(std::string, gpu_memexport, "off", "Native renderer: memory-export (morph / skinning) shaders on the GPU (Metal, D3D12, Vulkan). off; verify: the CPU still does the work, a sample of its runs is repeated on the GPU and the outputs compared (the log's \"memexport GPU check\" line) - on a kernel specialised to each shader where it can be; verify-generic: the same on the generic kernel only; frame: every run also on the GPU in the frame's pre-pass, sampled ones compared after the frame");
+#else
 SST_CVAR(std::string, gpu_memexport, "frame", "Native renderer: memory-export (morph / skinning) shaders on the GPU (Metal, D3D12, Vulkan). off; verify: the CPU still does the work, a sample of its runs is repeated on the GPU and the outputs compared (the log's \"memexport GPU check\" line) - on a kernel specialised to each shader where it can be; verify-generic: the same on the generic kernel only; frame: every run also on the GPU in the frame's pre-pass, sampled ones compared after the frame");
+#endif
 SST_CVAR(std::string, native_memexport_dump, "", "Native renderer debug: write the first few runs of each memory-export (morph) shader to this folder (microcode, constants, fetch constants, indices, input vertex data and the output) for offline benchmarking of the interpreter");
 SST_CVAR(int32_t, native_memexport_threads, -1, "Native renderer: extra threads for memory-export (morph) shaders; -1 = automatic (half the CPU threads minus one, at most 6)");
 SST_CVAR(bool, native_check_vs, false, "Native renderer debug: run the vertex shaders of face (morph) draws on the CPU too and log vertices that jump on screen while the mesh stays put");
@@ -165,7 +170,11 @@ namespace sst::native
       int32_t threads = sst::cvars::native_memexport_threads.Get();
 
       if (threads < 0)
+#if defined(__ANDROID__)
+        threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 2, 0, 6);
+#else
         threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 2 - 1, 0, 6);
+#endif
 
       memexport_ = std::make_unique<MemexportRunner>(const_cast<uint8_t *>(physical_membase), uint32_t(std::min(threads, 16)));
       REXLOG_INFO("[sst-native] memexport: {} worker threads", memexport_->worker_threads());
@@ -590,7 +599,8 @@ namespace sst::native
       const uint32_t msaa = aa_type == 2 ? uint32_t(std::clamp(sst::cvars::aa_level.Get(), 2, 8)) : 1;
 
       if (msaa != msaa_ || fxaa_ != (aa_type == 1) || bloom_off_ != !sst::cvars::bloom.Get())
-        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa) : std::string("off"),
+        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa)
+                                                                                                             : std::string("off"),
                     sst::cvars::bloom.Get() ? "on" : "off");
 
       msaa_ = msaa;
@@ -1137,7 +1147,8 @@ namespace sst::native
     {
       REXLOG_INFO("[sst-native]   pipelines: {} ready ({} from the pipeline cache), {} compiling, {:.1f} ms of background work this period, draws skipped while compiling {}, UI-like pipelines built at once {} ({:.1f} ms), cache file {} KB; loading holds so far {} ({} frames not shown; {} mid-match frames with a draw missing kept off screen; FPS LIMIT 30: {} frames left undrawn); freed earlier and asked for again {} ({} ready within the wait){}",
                   s.pipelines_created, s.pipelines_from_cache, pending_pipelines_.size(), s.pipeline_ms, s.skip_pipeline_pending, s.pipelines_urgent, s.pipeline_urgent_ms, pipeline_workers_->saved_bytes >> 10,
-                  holds_, frames_held_, frames_skip_hidden_, frames_fps30_skipped_, s.pipelines_remade, s.pipelines_remade_in_time, hold_loading_ ? " - on a loading screen" : submitted_ < hold_arrival_until_ ? " - a court just came on" : "");
+                  holds_, frames_held_, frames_skip_hidden_, frames_fps30_skipped_, s.pipelines_remade, s.pipelines_remade_in_time, hold_loading_ ? " - on a loading screen" : submitted_ < hold_arrival_until_ ? " - a court just came on"
+                                                                                                                                                                                                                : "");
 
       pipeline_workers_->SaveInBackground();
 
@@ -1152,8 +1163,8 @@ namespace sst::native
     if (textures_)
       REXLOG_INFO("[sst-native] {}; draws with textures {} (placeholders {}, shadow map stand-ins {}); scissored draws {}; frames with uploads ahead of the drawing {}", textures_->StatusLine(), s.textured_draws, s.texture_placeholders, s.shadow_placeholders, s.scissored_draws, s.upload_prepass_frames);
 
-      if (const std::string mem = gfx_->MemoryStats(); !mem.empty())
-        REXLOG_INFO("[sst-native] GPU memory: {}", mem);
+    if (const std::string mem = gfx_->MemoryStats(); !mem.empty())
+      REXLOG_INFO("[sst-native] GPU memory: {}", mem);
 
     // (CPU time by thread, every 6th period, ~1 minute: heat / battery)
     if (static int s_cpu_periods = 0; s_cpu_periods++ % 6 == 0)
@@ -1229,7 +1240,8 @@ namespace sst::native
         continue;
 
       std::vector<std::pair<uint32_t, Stats::ModelLoad>> v(m.begin(), m.end());
-      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.vertices > b.second.vertices; });
+      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b)
+                { return a.second.vertices > b.second.vertices; });
       uint64_t verts = 0, indices = 0, draws = 0;
 
       for (const auto &[k, l] : v)
@@ -1258,7 +1270,9 @@ namespace sst::native
     {
       const double frames = double(std::max<uint64_t>(s.frames_counted, 1));
       REXLOG_INFO("[sst-native]   model detail {} (weld {}): {:.0f} draws a frame with lighter indices, {:.1f}k -> {:.1f}k triangles a frame; builds {} asked, {} done ({} not worth it, {:.1f} ms on the builder thread), {} kept",
-                  sst::cvars::model_detail.Get() <= 0 ? "LOW" : sst::cvars::model_detail.Get() == 1 ? "MEDIUM" : "HIGH", sst::cvars::native_weld.Get() ? "on" : "off", double(s.lod_draws) / frames,
+                  sst::cvars::model_detail.Get() <= 0 ? "LOW" : sst::cvars::model_detail.Get() == 1 ? "MEDIUM"
+                                                                                                    : "HIGH",
+                  sst::cvars::native_weld.Get() ? "on" : "off", double(s.lod_draws) / frames,
                   double(s.lod_triangles_before) / frames / 1000.0, double(s.lod_triangles_after) / frames / 1000.0, s.lod_jobs, s.lod_built, s.lod_useless, s.lod_build_ms, lod_entries_.size());
       REXLOG_INFO("[sst-native]   model detail: simplified a frame - court {:.0f} draws, people / scenery animated {:.0f} ({:.0f} of them from files not seen loaded), characters {:.0f}; "
                   "kept whole (welded only, sst_model_lod_opaque_only): {:.0f} alpha-tested, {:.0f} blended, {:.0f} other draws without depth writes / test, {:.0f} with a depth bias",

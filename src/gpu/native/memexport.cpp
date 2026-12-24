@@ -419,7 +419,12 @@ namespace sst::native
       ++stats->per_vertex_draws;
 
     // Vertices are independent and write disjoint elements: large draws are split across the worker threads (parts of 8 batches).
+#if defined(__ANDROID__)
+    // Keep batches small for efficient work across CPU cores
+    constexpr uint32_t kPartVertices = 2 * kLanes;
+#else
     constexpr uint32_t kPartVertices = 8 * kLanes;
+#endif
 
     if (pool_ && !per_vertex && count >= 2 * kPartVertices)
     {

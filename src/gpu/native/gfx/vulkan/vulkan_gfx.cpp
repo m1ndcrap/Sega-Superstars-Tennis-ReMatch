@@ -1243,7 +1243,7 @@ namespace sst::gfx::vulkan
 
     private:
       void BeginRendering(uint32_t rtv, uint32_t dsv);
-      void EndRendering();
+      void EndRendering(int reason = 0);
       bool PrepareDraw();
 
       // Whole-target clears not done yet (sst_vk_deferred_clears): the next pass on the target loads with CLEAR; anything else touching images first runs them as passes
@@ -1273,6 +1273,7 @@ namespace sst::gfx::vulkan
       bool scissor_known_ = false;
       bool constants_pushed_ = false; // (draw_constants_ is what the list holds)
       uint64_t discarded_loads_ = 0;
+      bool big_pass_ = false; // the pass in progress covers at least 1024x512: the 3D scene's size class
 
       Dev &dev_;
       std::shared_ptr<std::atomic<bool>> alive_; // false once the device is gone (objects released after it are leaked)
@@ -1339,6 +1340,44 @@ namespace sst::gfx::vulkan
         dev.Retire([&dev, pool]
                    { dev.fn().vkDestroyCommandPool(dev.device(), pool, nullptr); });
       }
+    }
+
+    // Render passes of the 3D scene's size class (at least 1024x512) per submit: how often they start, what they load, and what ends them - on a tiler each restart stores and reloads the whole target
+    enum PassEnd
+    {
+      kEndOther,
+      kEndListEnd,
+      kEndTextureBarrier,
+      kEndBufferBarrier,
+      kEndClear,
+      kEndTargetChange,
+      kEndCopy,
+      kEndDispatch,
+      kEndTimestamps,
+      kEndCount
+    };
+    namespace
+    {
+      std::atomic<uint64_t> g_big_passes{0}, g_big_color_loads{0}, g_big_depth_loads{0}, g_big_draws{0}, g_passes{0}, g_clear_passes{0}, g_big_clear_passes{0};
+      std::atomic<uint64_t> g_big_ends[kEndCount] = {};
+    }
+
+    std::string TakePassStats(double submits)
+    {
+      static const char *const names[kEndCount] = {"other", "end of list", "texture barrier", "buffer barrier", "a clear", "target change", "copy", "compute dispatch", "timestamps"};
+      std::string ends;
+
+      for (int i = 0; i < kEndCount; ++i)
+      {
+        const uint64_t n = g_big_ends[i].exchange(0);
+
+        if (n)
+          ends += std::format("{}{} {:.1f}", ends.empty() ? "" : ", ", names[i], double(n) / submits);
+      }
+
+      return std::format("render passes per submit: {:.1f} ({:.1f} clear-only, {:.1f} of them big); big passes (1024x512 or more) {:.1f}, color loaded {:.1f}, depth loaded {:.1f}, {:.1f} draws in them; big passes ended by: {}",
+                         double(g_passes.exchange(0)) / submits, double(g_clear_passes.exchange(0)) / submits, double(g_big_clear_passes.exchange(0)) / submits,
+                         double(g_big_passes.exchange(0)) / submits, double(g_big_color_loads.exchange(0)) / submits, double(g_big_depth_loads.exchange(0)) / submits, double(g_big_draws.exchange(0)) / submits, ends.empty() ? "-" : ends);
     }
 
     bool VulkanCommandList::Create(uint32_t slots)
@@ -1422,7 +1461,7 @@ namespace sst::gfx::vulkan
 
     void VulkanCommandList::End()
     {
-      EndRendering();
+      EndRendering(kEndListEnd);
       FlushClears();
 
       // Compute output (memexport, vertex decode): read by the frame's draws, copies and dispatches after this list
@@ -1446,7 +1485,7 @@ namespace sst::gfx::vulkan
     {
       auto &t = static_cast<VulkanTexture &>(texture);
       const Sync a = MapState(before), b = MapState(after);
-      EndRendering();
+      EndRendering(kEndTextureBarrier);
       FlushClears(t.image);
       VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       ib.srcAccessMask = a.access;
@@ -1464,7 +1503,7 @@ namespace sst::gfx::vulkan
     {
       auto &bf = static_cast<VulkanBuffer &>(buffer);
       const Sync a = MapState(before), b = MapState(after);
-      EndRendering();
+      EndRendering(kEndBufferBarrier);
       VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
       bb.srcAccessMask = a.access;
       bb.dstAccessMask = b.access;
@@ -1585,15 +1624,34 @@ namespace sst::gfx::vulkan
       ri.pStencilAttachment = has_d && (d.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &stencil : nullptr;
       fn_.vkCmdBeginRendering(cb_, &ri);
       rendering_ = true;
+      g_passes.fetch_add(1, std::memory_order_relaxed);
+      big_pass_ = extent.width >= 1024 && extent.height >= 512;
+
+      if (big_pass_)
+      {
+        g_big_passes.fetch_add(1, std::memory_order_relaxed);
+
+        if (has_c && color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+          g_big_color_loads.fetch_add(1, std::memory_order_relaxed);
+
+        if (has_d && (d.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+          g_big_depth_loads.fetch_add(1, std::memory_order_relaxed);
+      }
+
       cur_rtv_ = has_c ? rtv : kNoView;
       cur_dsv_ = has_d ? dsv : kNoView;
       area_ = extent;
     }
 
-    void VulkanCommandList::EndRendering()
+    void VulkanCommandList::EndRendering(int reason)
     {
       if (!rendering_)
         return;
+
+      if (big_pass_)
+        g_big_ends[std::clamp(reason, 0, int(kEndCount) - 1)].fetch_add(1, std::memory_order_relaxed);
+
+      big_pass_ = false;
 
       fn_.vkCmdEndRendering(cb_);
       rendering_ = false;
@@ -1640,6 +1698,11 @@ namespace sst::gfx::vulkan
       ri.pStencilAttachment = c.depth && (c.target.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &stencil : nullptr;
       fn_.vkCmdBeginRendering(cb_, &ri);
       fn_.vkCmdEndRendering(cb_);
+      g_passes.fetch_add(1, std::memory_order_relaxed);
+      g_clear_passes.fetch_add(1, std::memory_order_relaxed);
+
+      if (c.target.extent.width >= 1024 && c.target.extent.height >= 512)
+        g_big_clear_passes.fetch_add(1, std::memory_order_relaxed);
     }
 
     void VulkanCommandList::FlushClears(VkImage image)
@@ -1656,7 +1719,7 @@ namespace sst::gfx::vulkan
         if (std::none_of(pending_clears_.begin(), pending_clears_.end(), mine))
           return;
 
-        EndRendering();
+        EndRendering(kEndClear);
 
         for (const PendingClear &c : pending_clears_)
         {
@@ -1668,7 +1731,7 @@ namespace sst::gfx::vulkan
         return;
       }
 
-      EndRendering();
+      EndRendering(kEndClear);
 
       for (const PendingClear &c : pending_clears_)
         RunClear(c);
@@ -1691,7 +1754,7 @@ namespace sst::gfx::vulkan
       const uint32_t dsv = want_dsv_ != kNoView && dev_.Dsv(want_dsv_).view ? want_dsv_ : kNoView;
 
       if (rendering_ && (cur_rtv_ != rtv || cur_dsv_ != dsv))
-        EndRendering();
+        EndRendering(kEndTargetChange);
 
       if (!rendering_)
         BeginRendering(rtv, dsv);
@@ -1784,7 +1847,7 @@ namespace sst::gfx::vulkan
 
       if (!inside)
       {
-        EndRendering();
+        EndRendering(kEndClear);
         FlushClears(tv.image);
         BeginRendering(rtv, kNoView);
       }
@@ -1801,7 +1864,7 @@ namespace sst::gfx::vulkan
       }
 
       if (!inside)
-        EndRendering();
+        EndRendering(kEndClear);
     }
 
     void VulkanCommandList::ClearDsv(uint32_t dsv, D3D12_CLEAR_FLAGS flags, float depth, uint8_t stencil, const D3D12_RECT *rects, uint32_t rect_count)
@@ -1849,7 +1912,7 @@ namespace sst::gfx::vulkan
 
       if (!inside)
       {
-        EndRendering();
+        EndRendering(kEndClear);
         FlushClears(d.image);
         BeginRendering(kNoView, dsv);
       }
@@ -1865,7 +1928,7 @@ namespace sst::gfx::vulkan
       }
 
       if (!inside)
-        EndRendering();
+        EndRendering(kEndClear);
     }
 
     void VulkanCommandList::SetViewport(const D3D12_VIEWPORT &v)
@@ -2050,20 +2113,30 @@ namespace sst::gfx::vulkan
     void VulkanCommandList::Draw(uint32_t vertices, uint32_t first_vertex)
     {
       if (vertices && PrepareDraw())
+      {
         fn_.vkCmdDraw(cb_, vertices, 1, first_vertex, 0);
+
+        if (big_pass_)
+          g_big_draws.fetch_add(1, std::memory_order_relaxed);
+      }
     }
 
     void VulkanCommandList::DrawIndexed(uint32_t indices, uint32_t first_index, int32_t base_vertex)
     {
       if (indices && PrepareDraw())
+      {
         fn_.vkCmdDrawIndexed(cb_, indices, 1, first_index, base_vertex, 0);
+
+        if (big_pass_)
+          g_big_draws.fetch_add(1, std::memory_order_relaxed);
+      }
     }
 
     void VulkanCommandList::CopyBufferToTexture(Texture &dst, uint32_t subresource, Buffer &src, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &footprint)
     {
       auto &t = static_cast<VulkanTexture &>(dst);
       auto &b = static_cast<VulkanBuffer &>(src);
-      EndRendering();
+      EndRendering(kEndCopy);
       FlushClears(t.image);
 
       // (subresources are numbered with the mip count asked for, which CreateTexture may have cut)
@@ -2091,7 +2164,7 @@ namespace sst::gfx::vulkan
       if (!size)
         return;
 
-      EndRendering();
+      EndRendering(kEndCopy);
       const VkBufferCopy r = {src_offset, dst_offset, size};
       fn_.vkCmdCopyBuffer(cb_, static_cast<VulkanBuffer &>(src).buffer, static_cast<VulkanBuffer &>(dst).buffer, 1, &r);
     }
@@ -2102,7 +2175,7 @@ namespace sst::gfx::vulkan
       if (!kernel || !threads || !count || count > 4)
         return;
 
-      EndRendering();
+      EndRendering(kEndDispatch);
 
       // (the first waits for the list's copies; later ones for earlier dispatches only when they read their output)
       if (!dispatched_ || barrier)
@@ -2146,7 +2219,7 @@ namespace sst::gfx::vulkan
       if (!count || first + count > p.count)
         return;
 
-      EndRendering();
+      EndRendering(kEndTimestamps);
       fn_.vkCmdCopyQueryPoolResults(cb_, p.pool, first, count, static_cast<VulkanBuffer &>(dst).buffer, dst_offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
 
       // Reset for their next use (D3D12 query heaps need no reset); after the copy has read them
@@ -3241,7 +3314,8 @@ namespace sst::gfx::vulkan
         if (!budgets[i].statistics.blockCount && !budgets[i].usage)
           continue;
 
-        out += std::format("{}heap {}: {} MB in use ({} MB in {} allocations), budget {} MB", out.empty() ? "" : "; ", i, budgets[i].usage >> 20, budgets[i].statistics.allocationBytes >> 20, budgets[i].statistics.allocationCount, budgets[i].budget >> 20);
+        out += std::format("{}heap {}: {} MB in use ({} MB in {} allocations), budget {} MB", out.empty() ? "" : "; ", i, budgets[i].usage >> 20, budgets[i].statistics.allocationBytes >> 20,
+                           budgets[i].statistics.allocationCount, budgets[i].budget >> 20);
       }
 
       {
@@ -3480,14 +3554,18 @@ namespace sst::gfx::vulkan
           std::lock_guard lock(tables_mutex_);
 
           if (WarnOnce(0x1E00000000000000ull ^ (uint64_t(format) << 32) ^ ci.usage ^ (uint64_t(ci.flags) << 16) ^ (uint64_t(ci.imageType) << 28)))
-            REXLOG_WARN("[sst-native] Vulkan: the driver reports DXGI {} images with usage {:X} flags {:X} as unsupported ({}); made anyway", uint32_t(desc.Format), uint32_t(ci.usage), uint32_t(ci.flags), int32_t(r));
+            REXLOG_WARN("[sst-native] Vulkan: the driver reports DXGI {} images with usage {:X} flags {:X} as unsupported ({}); made anyway", uint32_t(desc.Format), uint32_t(ci.usage),
+                        uint32_t(ci.flags), int32_t(r));
         }
-        else if (ci.extent.width > ifp.maxExtent.width || ci.extent.height > ifp.maxExtent.height || ci.extent.depth > ifp.maxExtent.depth || ci.mipLevels > ifp.maxMipLevels || ci.arrayLayers > ifp.maxArrayLayers || !(ifp.sampleCounts & ci.samples))
+        else if (ci.extent.width > ifp.maxExtent.width || ci.extent.height > ifp.maxExtent.height || ci.extent.depth > ifp.maxExtent.depth || ci.mipLevels > ifp.maxMipLevels ||
+                 ci.arrayLayers > ifp.maxArrayLayers || !(ifp.sampleCounts & ci.samples))
         {
           std::lock_guard lock(tables_mutex_);
 
           if (WarnOnce(0x1F00000000000000ull ^ (uint64_t(format) << 40) ^ (uint64_t(ci.extent.width) << 24) ^ (uint64_t(ci.extent.height) << 8) ^ ci.arrayLayers ^ (uint64_t(ci.extent.depth) << 52)))
-            REXLOG_WARN("[sst-native] Vulkan: a {}x{}x{} texture (DXGI {}, {} mips, {} layers, {} samples) is past this GPU's limits ({}x{}x{}, {} mips, {} layers; result {}): not made", ci.extent.width, ci.extent.height, ci.extent.depth, uint32_t(desc.Format), ci.mipLevels, ci.arrayLayers, uint32_t(ci.samples), ifp.maxExtent.width, ifp.maxExtent.height, ifp.maxExtent.depth, ifp.maxMipLevels, ifp.maxArrayLayers, int32_t(r));
+            REXLOG_WARN("[sst-native] Vulkan: a {}x{}x{} texture (DXGI {}, {} mips, {} layers, {} samples) is past this GPU's limits ({}x{}x{}, {} mips, {} layers; result {}): not made",
+                        ci.extent.width, ci.extent.height, ci.extent.depth, uint32_t(desc.Format), ci.mipLevels, ci.arrayLayers, uint32_t(ci.samples), ifp.maxExtent.width, ifp.maxExtent.height,
+                        ifp.maxExtent.depth, ifp.maxMipLevels, ifp.maxArrayLayers, int32_t(r));
 
           return nullptr;
         }
@@ -3561,11 +3639,13 @@ namespace sst::gfx::vulkan
             task_vm_info_data_t vi = {};
             mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
             task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vi), &vn);
-            REXLOG_WARN("[sst-native] Vulkan: Metal refuses textures now; RGBA8 textures that can still be made:{}; footprint {} MB, address space {} MB", probes, vi.phys_footprint >> 20, vi.virtual_size >> 20);
+            REXLOG_WARN("[sst-native] Vulkan: Metal refuses textures now; RGBA8 textures that can still be made:{}; footprint {} MB, address space {} MB", probes,
+                        vi.phys_footprint >> 20, vi.virtual_size >> 20);
           }
 
           if (n <= 20 || n % 500 == 0)
-            REXLOG_WARN("[sst-native] Vulkan: Metal can't make a {}x{}x{} texture now (DXGI {}, {} KB, {} mips): not made; {} MB left before iOS's memory limit (refused {} so far)", width, height, depth_or_layers, uint32_t(desc.Format), alloc_info.size >> 10, mips, available >> 20, n);
+            REXLOG_WARN("[sst-native] Vulkan: Metal can't make a {}x{}x{} texture now (DXGI {}, {} KB, {} mips): not made; {} MB left before iOS's memory limit (refused {} so far)", width, height,
+                        depth_or_layers, uint32_t(desc.Format), alloc_info.size >> 10, mips, available >> 20, n);
 
           return nullptr;
         }
@@ -3575,14 +3655,16 @@ namespace sst::gfx::vulkan
           const uint32_t n = memory_refusals_.fetch_add(1) + 1;
 
           if (n <= 20 || n % 500 == 0)
-            REXLOG_WARN("[sst-native] Vulkan: not making a {}x{}x{} texture (DXGI {}, {} KB): {} MB left before iOS's memory limit (refused {} so far)", width, height, depth_or_layers, uint32_t(desc.Format), alloc_info.size >> 10, available >> 20, n);
+            REXLOG_WARN("[sst-native] Vulkan: not making a {}x{}x{} texture (DXGI {}, {} KB): {} MB left before iOS's memory limit (refused {} so far)", width, height, depth_or_layers,
+                        uint32_t(desc.Format), alloc_info.size >> 10, available >> 20, n);
 
           return nullptr; // (the destructor frees the image)
         }
 
         // Every texture made with under 1000 MB left (the last one logged is the one being made), and every big one
         if (available < (1000ull << 20) || alloc_info.size >= (24u << 20))
-          REXLOG_INFO("[sst-native] Vulkan: {}x{}x{} texture (DXGI {}, VkFormat {}, type {}, {} mips, {} layers, usage {:X}, flags {:X}, {} KB); {} MB left before iOS's memory limit", width, height, depth_or_layers, uint32_t(desc.Format), uint32_t(format), mtl_type, mips, ci.arrayLayers, uint32_t(ci.usage), uint32_t(ci.flags), alloc_info.size >> 10, available >> 20);
+          REXLOG_INFO("[sst-native] Vulkan: {}x{}x{} texture (DXGI {}, VkFormat {}, type {}, {} mips, {} layers, usage {:X}, flags {:X}, {} KB); {} MB left before iOS's memory limit", width, height,
+                      depth_or_layers, uint32_t(desc.Format), uint32_t(format), mtl_type, mips, ci.arrayLayers, uint32_t(ci.usage), uint32_t(ci.flags), alloc_info.size >> 10, available >> 20);
       }
 #endif
 
@@ -4389,7 +4471,8 @@ namespace sst::gfx::vulkan
 
       if (share)
       {
-        for (VkDynamicState st : {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BIAS})
+        for (VkDynamicState st : {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                                  VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BIAS})
           dynamic[dynamic_count++] = st;
       }
 
@@ -4622,7 +4705,6 @@ namespace sst::gfx::vulkan
       {
         const sst::gpu::background::SubmitScope gate; // (iOS: no GPU work in the background - gpu/app_background.h)
         auto queue = vk_.AcquireQueue(family_, 0);
-
         if (fence_thread_on_)
           behind_before = value - 1 - std::min<uint64_t>(value - 1, completed_.load(std::memory_order_acquire)); // (unfinished submits as this one goes in: with "behind" after it near 0, the call waited for them)
         t1 = std::chrono::steady_clock::now();
@@ -4639,7 +4721,6 @@ namespace sst::gfx::vulkan
 
         fence_cv_.notify_one();
       }
-
       const auto t3 = std::chrono::steady_clock::now(); // (after the background gate's exit)
 
       if (result != VK_SUCCESS)
@@ -4658,8 +4739,13 @@ namespace sst::gfx::vulkan
       if (++submit_stats_.count == 600)
       {
         const double n = double(submit_stats_.count);
-        REXLOG_INFO("[sst-native] Vulkan submits: setup list {:.2f} ms avg (waiting for its lock {:.2f}), {}waiting for the queue {:.2f} ms avg, vkQueueSubmit {:.2f} ms avg / {:.2f} max, leaving the background gate {:.2f} ms avg, freeing finished resources {:.2f} ms avg ({:.1f} a submit, {:.2f} ms max), GPU behind by {:.2f} submits avg before the call / {:.2f} after it (fence thread {})", submit_stats_.setup_ms / n, submit_stats_.setup_lock_ms / n, submit_thread_on_ ? std::format("on the submit thread: queued {:.2f} ms avg (render thread waited for room {:.2f}), ", submit_stats_.queued_ms / n, submit_stats_.room_ms / n) : std::string(), submit_stats_.lock_ms / n, submit_stats_.call_ms / n, submit_stats_.call_max_ms, submit_stats_.gate_ms / n, submit_stats_.collect_ms / n, double(submit_stats_.freed) / n, submit_stats_.collect_max_ms, double(submit_stats_.behind_before) / n, double(submit_stats_.behind) / n, !fence_thread_on_ ? "off" : sst::cvars::vk_fence_poll_us.Get() > 0 ? std::format("polling every {} us", sst::cvars::vk_fence_poll_us.Get())
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            : std::string("waiting in the driver"));
+        REXLOG_INFO("[sst-native] Vulkan submits: setup list {:.2f} ms avg (waiting for its lock {:.2f}), {}waiting for the queue {:.2f} ms avg, vkQueueSubmit {:.2f} ms avg / {:.2f} max, leaving the background gate {:.2f} ms avg, freeing finished resources {:.2f} ms avg ({:.1f} a submit, {:.2f} ms max), GPU behind by {:.2f} submits avg before the call / {:.2f} after it (fence thread {})",
+                    submit_stats_.setup_ms / n, submit_stats_.setup_lock_ms / n,
+                    submit_thread_on_ ? std::format("on the submit thread: queued {:.2f} ms avg (render thread waited for room {:.2f}), ", submit_stats_.queued_ms / n, submit_stats_.room_ms / n) : std::string(),
+                    submit_stats_.lock_ms / n, submit_stats_.call_ms / n, submit_stats_.call_max_ms, submit_stats_.gate_ms / n, submit_stats_.collect_ms / n, double(submit_stats_.freed) / n, submit_stats_.collect_max_ms, double(submit_stats_.behind_before) / n, double(submit_stats_.behind) / n,
+                    !fence_thread_on_ ? "off" : sst::cvars::vk_fence_poll_us.Get() > 0 ? std::format("polling every {} us", sst::cvars::vk_fence_poll_us.Get())
+                                                                                       : std::string("waiting in the driver"));
+        REXLOG_INFO("[sst-native] Vulkan {}", TakePassStats(n));
         submit_stats_ = {};
       }
     }
