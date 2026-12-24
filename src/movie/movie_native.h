@@ -23,7 +23,15 @@ namespace sst::movie::native
   {
   public:
     virtual ~HwDecoder() = default;
+#if defined(__ANDROID__)
+    // MediaCodec handles frame input and output separately.
+    virtual bool Feed(const uint8_t *avcc, size_t size, bool key, int64_t index, std::string &error) = 0;
+    virtual bool FeedEnd(std::string &error) = 0;                                       // Drain remaining frames; flush before reuse
+    virtual int Take(Planar &out, int64_t &index, int wait_ms, std::string &error) = 0; // 1: frame, 0: timeout, -1: error
+    virtual bool Flush(std::string &error) = 0;                                         // Before seeking to a keyframe
+#else
     virtual bool Decode(const uint8_t *avcc, size_t size, Planar &out, std::string &error) = 0;
+#endif
   };
 
   // Returns nullptr if no decoder is available

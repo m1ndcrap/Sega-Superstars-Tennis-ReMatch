@@ -156,6 +156,7 @@ namespace sst::gpu
     std::thread present_thread_;
     std::mutex present_mutex_;
     std::condition_variable present_cv_;
+    uint32_t direct_paints_ = 0; // frames painted straight from the renderer's image (vk_direct_paint)
     bool present_pending_ = false, present_quit_ = false;
     uint32_t presents_coalesced_ = 0; // swaps that came while the previous one was still waiting to be presented
 

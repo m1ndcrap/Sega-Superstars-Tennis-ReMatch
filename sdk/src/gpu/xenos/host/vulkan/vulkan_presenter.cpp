@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -43,6 +44,34 @@ namespace rex
   {
     namespace vulkan
     {
+      // Paint directly from the renderer's finished frame without copying.
+      // Runs on the guest output thread and holds the frame until submission.
+      namespace
+      {
+        struct DirectThread
+        {
+          VkImage image = VK_NULL_HANDLE; // Current frame
+          bool ready = false;             // Previous frame painted
+          bool painted = false;           // Current frame painted
+        };
+        thread_local DirectThread t_direct;
+
+        // Tracks outdated guest output images by mailbox index.
+        std::array<std::atomic<bool>, 3> g_image_is_old{};
+
+        // One descriptor set and image view per in-flight paint.
+        struct DirectPaint
+        {
+          static constexpr u32 kCount = 3;
+          VkDescriptorPool pool = VK_NULL_HANDLE;
+          VkDescriptorSet sets[kCount] = {};
+          VkImageView views[kCount] = {};
+        };
+        DirectPaint g_direct_paint;
+      } // namespace
+
+      bool SstDirectPaintReady() { return t_direct.ready; }
+      void SstSetDirectFrame(VkImage image) { t_direct.image = image; }
 
       namespace shaders
       {
@@ -143,6 +172,16 @@ namespace rex
              paint_context_.ui_setup_command_buffers)
         {
           dfn.vkDestroyCommandPool(device, ui_setup_command_buffer.command_pool, nullptr);
+        }
+
+        for (VkImageView &view : g_direct_paint.views)
+        {
+          objects::DestroyAndNullHandle(dfn.vkDestroyImageView, device, view);
+        }
+        objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, g_direct_paint.pool);
+        for (auto &old : g_image_is_old)
+        {
+          old.store(false, std::memory_order_release);
         }
 
         objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
@@ -645,7 +684,19 @@ namespace rex
         VulkanGuestOutputRefreshContext context(is_8bpc_out, image_instance.image->GetImage(),
                                                 image_instance.image->GetView(), image_instance.version,
                                                 image_instance.ever_successfully_refreshed);
+        t_direct.image = VK_NULL_HANDLE;
+        t_direct.ready = t_direct.painted;
+        t_direct.painted = false;
         bool refresher_succeeded = refresher(context);
+        t_direct.ready = false;
+        if (!refresher_succeeded)
+        {
+          t_direct.image = VK_NULL_HANDLE;
+        }
+        else
+        {
+          g_image_is_old[mailbox_index].store(t_direct.image != VK_NULL_HANDLE, std::memory_order_release);
+        }
         if (refresher_succeeded)
         {
           image_instance.ever_successfully_refreshed = true;
@@ -1153,6 +1204,17 @@ namespace rex
 
       Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers)
       {
+        const VkImage direct_frame = std::exchange(t_direct.image, VkImage(VK_NULL_HANDLE));
+        if (direct_frame == VK_NULL_HANDLE)
+        {
+          u32 newest;
+          const std::unique_lock<std::mutex> newest_lock(ConsumeGuestOutput(newest, nullptr, nullptr));
+          if (newest < g_image_is_old.size() && g_image_is_old[newest].load(std::memory_order_acquire))
+          {
+            // Another thread's paint (the window changed) with nothing to show but an old picture: the next refresh copies its frame and is painted
+            return PaintResult::kNotPresented;
+          }
+        }
         const PaintTimingScope paint_timing_scope;
         auto timing_from = std::chrono::steady_clock::now();
         u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
@@ -1265,8 +1327,99 @@ namespace rex
             REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
             guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
           }
+          if (direct_frame == VK_NULL_HANDLE && guest_output_mailbox_index < g_image_is_old.size() &&
+              g_image_is_old[guest_output_mailbox_index].load(std::memory_order_acquire))
+          {
+            // (refreshed since the check at the start)
+            // An acquired image stays acquired, so request a new swapchain, not kNotPresented.
+            return PaintResult::kNotPresentedConnectionOutdated;
+          }
           // Holding the reference makes leaving the consumer critical section safe.
         }
+
+        VkDescriptorSet direct_descriptor_set = VK_NULL_HANDLE;
+        bool direct_frame_acquired = false;
+        if (guest_output_image && direct_frame != VK_NULL_HANDLE)
+        {
+          static_assert(DirectPaint::kCount == PaintContext::kSubmissionCount);
+          const u32 direct_index = static_cast<u32>(current_paint_submission_index % DirectPaint::kCount);
+          if (g_direct_paint.pool == VK_NULL_HANDLE)
+          {
+            VkDescriptorPoolSize sizes[2];
+            sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            sizes[0].descriptorCount = DirectPaint::kCount;
+            sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+            sizes[1].descriptorCount = DirectPaint::kCount;
+            VkDescriptorPoolCreateInfo pool_info = {};
+            pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            pool_info.maxSets = DirectPaint::kCount;
+            pool_info.poolSizeCount = 2;
+            pool_info.pPoolSizes = sizes;
+            VkDescriptorSetLayout layouts[DirectPaint::kCount];
+            std::fill(std::begin(layouts), std::end(layouts), guest_output_paint_image_descriptor_set_layout_);
+            VkDescriptorSetAllocateInfo set_info = {};
+            set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            set_info.descriptorSetCount = DirectPaint::kCount;
+            set_info.pSetLayouts = layouts;
+            if (dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &g_direct_paint.pool) != VK_SUCCESS)
+            {
+              g_direct_paint.pool = VK_NULL_HANDLE;
+            }
+            else
+            {
+              set_info.descriptorPool = g_direct_paint.pool;
+              if (dfn.vkAllocateDescriptorSets(device, &set_info, g_direct_paint.sets) != VK_SUCCESS)
+              {
+                objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device, g_direct_paint.pool);
+              }
+            }
+          }
+          // (the paint that used this slot is done: awaited above)
+          VkImageView &direct_view = g_direct_paint.views[direct_index];
+          objects::DestroyAndNullHandle(dfn.vkDestroyImageView, device, direct_view);
+          VkImageViewCreateInfo view_info = {};
+          view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+          view_info.image = direct_frame;
+          view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+          view_info.format = kGuestOutputFormat;
+          view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          if (g_direct_paint.pool == VK_NULL_HANDLE ||
+              dfn.vkCreateImageView(device, &view_info, nullptr, &direct_view) != VK_SUCCESS)
+          {
+            direct_view = VK_NULL_HANDLE;
+            // (not painted: the next refresh copies)
+            REXUI_FAIL(PaintResult::kNotPresentedConnectionOutdated,
+                       "VulkanPresenter: Failed to make a view of the renderer's frame");
+          }
+          VkDescriptorImageInfo image_info = {};
+          image_info.imageView = direct_view;
+          image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          VkWriteDescriptorSet write = {};
+          write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+          write.dstSet = g_direct_paint.sets[direct_index];
+          write.descriptorCount = 1;
+          write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+          write.pImageInfo = &image_info;
+          dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+          direct_descriptor_set = g_direct_paint.sets[direct_index];
+        }
+        // The renderer leaves its frame as a copy source and expects it back so
+        const auto direct_frame_barrier = [&](bool to_paint)
+        {
+          VkImageMemoryBarrier barrier = {};
+          barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+          barrier.srcAccessMask = to_paint ? VK_ACCESS_MEMORY_WRITE_BIT : 0;
+          barrier.dstAccessMask = to_paint ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+          barrier.oldLayout = to_paint ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          barrier.newLayout = to_paint ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+          barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          barrier.image = direct_frame;
+          barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          dfn.vkCmdPipelineBarrier(draw_command_buffer,
+                                   to_paint ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                   to_paint ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 0, nullptr, 0, nullptr, 1, &barrier);
+        };
 
         if (guest_output_image)
         {
@@ -1295,7 +1448,7 @@ namespace rex
                 guest_output_image_paint_ref_new_index = i;
               }
             }
-            if (guest_output_image_paint_ref_index == SIZE_MAX)
+            if (guest_output_image_paint_ref_index == SIZE_MAX && direct_descriptor_set == VK_NULL_HANDLE)
             {
               if (guest_output_image_paint_ref_new_index == SIZE_MAX)
               {
@@ -1374,8 +1527,11 @@ namespace rex
 
             if (guest_output_flow.has_effect)
             {
-              paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index].first =
-                  current_paint_submission_index;
+              if (direct_descriptor_set == VK_NULL_HANDLE)
+              {
+                paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index].first =
+                    current_paint_submission_index;
+              }
               paint_context_.guest_output_image_paint_last_submission = current_paint_submission_index;
               VkViewport guest_output_viewport;
               guest_output_viewport.x = 0.0f;
@@ -1410,6 +1566,11 @@ namespace rex
               }
               i32 effect_rect_x = guest_output_flow.output_x;
               i32 effect_rect_y = guest_output_flow.output_y;
+              if (direct_descriptor_set != VK_NULL_HANDLE)
+              {
+                direct_frame_barrier(true);
+                direct_frame_acquired = true;
+              }
               dfn.vkCmdBeginRenderPass(draw_command_buffer, &swapchain_render_pass_begin_info,
                                        VK_SUBPASS_CONTENTS_INLINE);
               swapchain_image_pass_begun = true;
@@ -1432,14 +1593,16 @@ namespace rex
               VkPipelineLayout guest_output_paint_pipeline_layout =
                   guest_output_paint_pipeline_layouts_[guest_output_paint_pipeline_layout_index];
 
-              PaintContext::GuestOutputDescriptorSet effect_src_descriptor_set =
-                  static_cast<PaintContext::GuestOutputDescriptorSet>(
-                      PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
-                      guest_output_image_paint_ref_index);
+              const VkDescriptorSet effect_src_descriptor_set =
+                  direct_descriptor_set != VK_NULL_HANDLE
+                      ? direct_descriptor_set
+                      : paint_context_.guest_output_descriptor_sets
+                            [PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
+                             guest_output_image_paint_ref_index];
               dfn.vkCmdBindDescriptorSets(
                   draw_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                   guest_output_paint_pipeline_layout, 0, 1,
-                  &paint_context_.guest_output_descriptor_sets[effect_src_descriptor_set], 0, nullptr);
+                  &effect_src_descriptor_set, 0, nullptr);
 
               GuestOutputPaintRectangleConstants effect_rect_constants;
               f32 effect_x_to_ndc = 2.0f / guest_output_viewport.width;
@@ -1551,6 +1714,11 @@ namespace rex
 
         dfn.vkCmdEndRenderPass(draw_command_buffer);
 
+        if (direct_frame_acquired)
+        {
+          direct_frame_barrier(false);
+        }
+
         dfn.vkEndCommandBuffer(draw_command_buffer);
 
         VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1638,6 +1806,7 @@ namespace rex
           present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
         }
         g_paint_timings.Add(PaintTimings::kPresent, timing_from);
+        t_direct.painted = !execute_ui_drawers && (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR);
         switch (present_result)
         {
         case VK_SUCCESS:

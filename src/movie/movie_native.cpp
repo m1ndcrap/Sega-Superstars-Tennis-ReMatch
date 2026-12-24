@@ -25,16 +25,23 @@
 #include <bit>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-SST_CVAR(bool, movie_native, true, "Movies with a converted copy (tools/movie_convert.py: <name>.sstv next to the .sfd) are decoded by the video hardware instead of CRI's MPEG decoder on the CPU (Apple: VideoToolbox; Windows: Media Foundation, DXVA where it can; Linux: the system's FFmpeg)");
+#if defined(__ANDROID__)
+#include "platform/android_app.h"
+#endif
+
+SST_CVAR(bool, movie_native, true, "Movies with a converted copy (tools/movie_convert.py: <name>.sstv next to the .sfd) are decoded by the video hardware instead of CRI's MPEG decoder on the CPU (Apple: VideoToolbox; Windows: Media Foundation, DXVA where it can; Linux: the system's FFmpeg; Android: MediaCodec)");
 
 namespace sst::movie::native
 {
@@ -228,6 +235,7 @@ namespace sst::movie::native
       double decode_ms = 0, copy_ms = 0;
     };
 
+#if !defined(__ANDROID__)
     // Decode .sstv frames on demand; cache the last 8 for CRI's decode order. Seek from the preceding key frame on backward or long forward jumps.
     class Player
     {
@@ -351,6 +359,262 @@ namespace sst::movie::native
       std::vector<uint8_t> bytes_;
     };
 
+    using MoviePlayer = Player;
+#else
+    // Android: the same on a thread of its own, a few frames ahead, so CRI's thread never waits for the decoder (each picture takes the hardware several ms, start to end)
+    class AheadPlayer
+    {
+    public:
+      ~AheadPlayer()
+      {
+        {
+          std::lock_guard lock(mutex_);
+          quit_ = true;
+        }
+
+        wake_.notify_all();
+
+        if (thread_.joinable())
+          thread_.join();
+      }
+
+      bool Open(const std::filesystem::path &path, std::string &error)
+      {
+        if (!file_.Open(path, error))
+          return false;
+
+        hw_ = CreateHwDecoder(file_.sps, file_.pps, error);
+        return hw_ != nullptr;
+      }
+
+      const SstvFile &File() const { return file_; }
+
+      // The picture stays valid for the next kAhead calls or so (the oldest of the ring is overwritten first)
+      const Planar *Get(int64_t want, Stats &stats, std::string &error)
+      {
+        if (want < 0 || !file_.frames)
+          return nullptr;
+
+        const int64_t k = want % file_.frames;
+        std::unique_lock lock(mutex_);
+        want_ = k;
+
+        if (!thread_.joinable())
+          thread_ = std::thread([this]
+                                { Main(); });
+
+        wake_.notify_all();
+        const Slot *slot = Find(k);
+
+        // (the first picture: up to two decoders are tried)
+        if (!slot && !dead_)
+          done_.wait_for(lock, std::chrono::milliseconds(shown_ ? 300 : 3000), [&]
+                         { return dead_ || (slot = Find(k)) != nullptr; });
+
+        stats.wraps += want >= int64_t(file_.frames);
+        stats.seeks += std::exchange(stats_.seeks, 0);
+        stats.decoded += std::exchange(stats_.decoded, 0);
+        stats.restarts += std::exchange(stats_.restarts, 0);
+        stats.decode_ms += std::exchange(stats_.decode_ms, 0.0);
+
+        if (!slot)
+        {
+          error = error_.empty() ? "it wasn't decoded in time" : error_;
+          return nullptr;
+        }
+
+        shown_ = true;
+        return &slot->pic;
+      }
+
+    private:
+      static constexpr int64_t kAhead = 4;
+
+      struct Slot
+      {
+        int64_t index = -1;
+        uint64_t serial = 0; // Decode order for oldest-first eviction
+        Planar pic;
+      };
+
+      const Slot *Find(int64_t k) const
+      {
+        for (const Slot &s : ring_)
+        {
+          if (s.index == k)
+            return &s;
+        }
+
+        return nullptr;
+      }
+
+      int64_t KeyFrame(int64_t k) const
+      {
+        while (k > 0 && !(file_.index[size_t(k)].flags & 1))
+          --k;
+
+        return k;
+      }
+
+      bool Pending() const
+      {
+        return !Find(want_) || next_ <= std::min<int64_t>(want_ + kAhead, int64_t(file_.frames) - 1);
+      }
+
+      // The next picture from the decoder. One frame in, one picture out, unless it holds pictures back: then it gets more frames first.
+      bool Next(Planar &out, int64_t &k, std::string &error)
+      {
+        const int64_t count = int64_t(file_.frames);
+
+        if (feed_ < 0)
+        {
+          feed_ = next_;
+          ended_ = false;
+        }
+
+        for (;;)
+        {
+          for (; feed_ < count && feed_ - next_ < depth_; ++feed_)
+          {
+            if (!file_.Read(uint32_t(feed_), bytes_))
+            {
+              error = "a read failed";
+              return false;
+            }
+
+            if (!hw_->Feed(bytes_.data(), bytes_.size(), file_.index[size_t(feed_)].flags & 1, feed_, error))
+              return false;
+          }
+
+          const bool more = feed_ < count && depth_ < 10;
+          const int got = hw_->Take(out, k, more || (feed_ >= count && !ended_) ? 60 : 500, error);
+
+          if (got)
+            return got > 0;
+
+          if (more)
+          {
+            ++depth_;
+          }
+          else if (feed_ >= count && !ended_)
+          {
+            if (!hw_->FeedEnd(error))
+              return false;
+
+            ended_ = true;
+          }
+          else
+          {
+            error = std::format("MediaCodec gave no picture for {} frames", feed_ - next_);
+            return false;
+          }
+        }
+      }
+
+      void Main()
+      {
+        sst::android::HelperThread("movie");
+        std::unique_lock lock(mutex_);
+        uint32_t failed = 0;
+        bool flush = false;
+
+        for (;;)
+        {
+          wake_.wait(lock, [&]
+                     { return quit_ || (!dead_ && Pending()); });
+
+          if (quit_)
+            return;
+
+          if (!Find(want_) && (next_ > want_ || KeyFrame(want_) > next_))
+          {
+            next_ = KeyFrame(want_);
+            stats_.seeks++;
+            flush = feed_ > 0;
+            feed_ = -1;
+          }
+
+          Slot *slot = &ring_[0];
+
+          for (Slot &s : ring_)
+          {
+            if (s.serial < slot->serial)
+              slot = &s;
+          }
+
+          slot->index = -1;
+          slot->serial = ++serial_;
+          lock.unlock();
+
+          const auto t0 = std::chrono::steady_clock::now();
+          std::string error;
+          int64_t k = next_;
+          const bool ok = (!std::exchange(flush, false) || hw_->Flush(error)) && Next(slot->pic, k, error);
+          const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+          // A lost decoder (the app was in the background) or one that gives no pictures: a new one, from a key frame
+          const bool renew = !ok && ++failed <= 3;
+          std::string again;
+
+          if (renew)
+          {
+            hw_.reset();
+            hw_ = CreateHwDecoder(file_.sps, file_.pps, again);
+          }
+
+          lock.lock();
+
+          if (ok)
+          {
+            failed = 0;
+            error_.clear();
+            slot->index = k;
+            next_ = k + 1;
+            stats_.decoded++;
+            stats_.decode_ms += ms;
+          }
+          else
+          {
+            error_ = error;
+
+            if (renew && hw_)
+            {
+              stats_.restarts++;
+              next_ = KeyFrame(want_);
+              feed_ = -1;
+            }
+            else
+            {
+              dead_ = true;
+
+              if (!again.empty())
+                error_ += "; a new decoder failed too: " + again;
+            }
+          }
+
+          done_.notify_all();
+        }
+      }
+
+      SstvFile file_;
+      std::unique_ptr<HwDecoder> hw_; // (the thread's once it runs)
+      std::vector<uint8_t> bytes_;    // (the thread's)
+      std::mutex mutex_;
+      std::condition_variable wake_, done_;
+      std::array<Slot, 12> ring_;
+      int64_t want_ = 0, next_ = 0;
+      int64_t feed_ = -1, depth_ = 1; // The next frame to go in (-1: start at next_), and how many are in the decoder at once
+      bool ended_ = false;
+      uint64_t serial_ = 0;
+      Stats stats_;
+      std::string error_;
+      bool quit_ = false, dead_ = false, shown_ = false;
+      std::thread thread_;
+    };
+
+    using MoviePlayer = AheadPlayer;
+#endif
+
     enum class Mode
     {
       undecided,
@@ -363,9 +627,9 @@ namespace sst::movie::native
       std::string name;
       Mode mode = Mode::undecided;
       MpegIndex mpeg;
-      std::unique_ptr<Player> player;
+      std::unique_ptr<MoviePlayer> player;
       Stats stats;
-      uint32_t errors_logged = 0, waited = 0; // waited: pictures seen before the first picture
+      uint32_t errors_logged = 0, failed_in_row = 0, waited = 0; // waited: pictures seen before the first picture
     };
 
     std::mutex g_mutex;
@@ -414,7 +678,7 @@ namespace sst::movie::native
         return;
       }
 
-      auto player = std::make_unique<Player>();
+      auto player = std::make_unique<MoviePlayer>();
       std::string error;
 
       if (!player->Open(path, error))
@@ -470,8 +734,7 @@ namespace sst::movie::native
       if (!s.frames)
         return;
 
-      REXLOG_INFO("[sst-movie] video hardware, last period: {} frames of '{}' ({} decoded, {:.2f} ms each; copies {:.2f} ms each), {} jumps back to a key frame, {} past the end (played again from the start), {} failed, {} new decoders; GOPs {} (time codes agreed {}, disagreed {}, loops {})",
-                  s.frames, Short(m.name), s.decoded, s.decoded ? s.decode_ms / s.decoded : 0.0, s.copy_ms / s.frames, s.seeks, s.wraps, s.failures, s.restarts, m.mpeg.gops, m.mpeg.timecode_agreed, m.mpeg.timecode_disagreed, m.mpeg.loops);
+      REXLOG_INFO("[sst-movie] video hardware, last period: {} frames of '{}' ({} decoded, {:.2f} ms each; copies {:.2f} ms each), {} jumps back to a key frame, {} past the end (played again from the start), {} failed, {} new decoders; GOPs {} (time codes agreed {}, disagreed {}, loops {})", s.frames, Short(m.name), s.decoded, s.decoded ? s.decode_ms / s.decoded : 0.0, s.copy_ms / s.frames, s.seeks, s.wraps, s.failures, s.restarts, m.mpeg.gops, m.mpeg.timecode_agreed, m.mpeg.timecode_disagreed, m.mpeg.loops);
 
       s = Stats{};
     }
@@ -510,8 +773,19 @@ namespace sst::movie::native
         if (m.errors_logged++ < 8)
           REXLOG_WARN("[sst-movie] '{}': frame {} not available ({}): picture left as it was", Short(m.name), m.mpeg.index, error);
 
+#if defined(__ANDROID__)
+        // The decoder is gone for good: CRI goes on (its picture is whole again at its next I picture)
+        if (++m.failed_in_row == 10)
+        {
+          REXLOG_WARN("[sst-movie] '{}': 10 frames in a row not available - CRI decodes the rest", Short(m.name));
+          m.mode = Mode::cri;
+        }
+#endif
+
         return;
       }
+
+      m.failed_in_row = 0;
 
       const int rows = std::min(pic->height, h16), cols = std::min<int>(pic->width, int(y_pitch));
 

@@ -33,6 +33,7 @@
 #endif
 #if SST_DRIVER_VULKAN
 #include "gpu/xenos/host/vulkan/vulkan_provider.h"
+#include "gpu/xenos/host/xenos_presentation.h"
 #endif
 
 #include <algorithm>
@@ -41,6 +42,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #include <dwmapi.h>
@@ -72,11 +74,22 @@
 
 SST_CVAR(int32_t, vblank_spin_us, 400, "Apple: how long before each guest vblank the vblank thread stops sleeping and spins (microseconds)");
 SST_CVAR(int32_t, vblank, 2, "Guest vblank pacing: 0 the SDK's timer, 1 a precise 60 Hz timer, 2 locked to the display's refresh when it is ~60 Hz (else the precise timer)");
+#if SST_DRIVER_VULKAN
+// sdk/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+namespace rex::gpu::vulkan
+{
+  bool SstDirectPaintReady();
+  void SstSetDirectFrame(VkImage image);
+}
+#endif
+
 SST_CVAR_DECLARE(bool, vsync);
 #if defined(__ANDROID__)
+SST_CVAR(bool, vk_direct_paint, true, "Paint the renderer's finished frame on the screen straight from its own image on the thread that has it (needs vk_present_thread), without copying it into the presenter's first (a full-frame GPU copy less)");
 SST_CVAR(bool, vk_present_thread, true, "Present on a thread of its own: the guest's swap only hands the frame over, so the presenter's waits (swapchain image, old paints, the copy) never hold up the game");
 SST_CVAR(bool, vk_mailbox_vsync, true, "VSync on: MAILBOX (the display shows the newest finished frame at each refresh; the guest vblank paces the game) instead of FIFO (presenting waits for a free swapchain image)");
 #else
+SST_CVAR(bool, vk_direct_paint, false, "Paint the renderer's finished frame on the screen straight from its own image on the thread that has it (needs vk_present_thread), without copying it into the presenter's first (a full-frame GPU copy less)");
 SST_CVAR(bool, vk_present_thread, false, "Present on a thread of its own: the guest's swap only hands the frame over, so the presenter's waits (swapchain image, old paints, the copy) never hold up the game");
 SST_CVAR(bool, vk_mailbox_vsync, false, "VSync on: MAILBOX (the display shows the newest finished frame at each refresh; the guest vblank paces the game) instead of FIFO (presenting waits for a free swapchain image)");
 #endif
@@ -474,7 +487,8 @@ namespace sst::gpu
     const bool mailbox = vsync && sst::cvars::vk_mailbox_vsync.Get();
     sst::cvars::Set("gpu.vulkan.allow_present_mode_mailbox", mailbox ? "true" : "false");
     sst::cvars::Set("gpu.vulkan.allow_present_mode_fifo_relaxed", "false");
-    REXLOG_INFO("[sst-gpu] Vulkan present mode: {}", !vsync ? "IMMEDIATE (VSync off)" : mailbox ? "MAILBOX if the surface has it, else FIFO (VSync on, sst_vk_mailbox_vsync)" : "FIFO (VSync on)");
+    REXLOG_INFO("[sst-gpu] Vulkan present mode: {}", !vsync ? "IMMEDIATE (VSync off)" : mailbox ? "MAILBOX if the surface has it, else FIFO (VSync on, sst_vk_mailbox_vsync)"
+                                                                                                : "FIFO (VSync on)");
 
     // Recreate the swapchain via a same-size resize
     if (previous >= 0 && context_)
@@ -995,6 +1009,16 @@ namespace sst::gpu
   {
     using rex::gpu::vulkan::VulkanPresenter;
     auto &vk_context = static_cast<VulkanPresenter::VulkanGuestOutputRefreshContext &>(context);
+
+    // Direct paint requires an initialized fallback image.
+    if (native_frame && vk_context.HasImageBeenWritten() && sst::cvars::vk_direct_paint.Get() && rex::gpu::vulkan::SstDirectPaintReady())
+    {
+      rex::gpu::vulkan::SstSetDirectFrame(native_frame);
+      context.SetIs8bpc(true);
+      ++direct_paints_;
+      return true;
+    }
+
     const auto *device = static_cast<const rex::gpu::vulkan::VulkanProvider *>(driver().GetProvider())->GetVulkanDevice();
     const auto &dfn = device->GetFunctions();
     const uint32_t slot = uint32_t(present_frame_ % kFramesInFlight);
@@ -1132,8 +1156,11 @@ namespace sst::gpu
     }
     if (present_threaded_ > 0)
     {
+      // Direct painting requires the thread holding the frame.
+      rex::gpu::XenosPresentation::SetDirectWhenIdle(sst::cvars::vk_direct_paint.Get());
       if (!present_thread_.joinable())
-        present_thread_ = std::thread([this] { PresentThread(); });
+        present_thread_ = std::thread([this]
+                                      { PresentThread(); });
       {
         std::lock_guard lock(present_mutex_);
         if (present_pending_)
@@ -1141,7 +1168,6 @@ namespace sst::gpu
         present_pending_ = true;
       }
       present_cv_.notify_one();
-      driver().NotifySwap();
       LogSwapPacing(start);
       return;
     }
@@ -1161,12 +1187,15 @@ namespace sst::gpu
     {
       {
         std::unique_lock lock(present_mutex_);
-        present_cv_.wait(lock, [this] { return present_pending_ || present_quit_; });
+        present_cv_.wait(lock, [this]
+                         { return present_pending_ || present_quit_; });
         if (present_quit_)
           return;
         present_pending_ = false;
       }
       PresentFrame();
+      // Only now is the frame there for the presenter's own thread: told at the swap, it could paint the one before again
+      driver().NotifySwap();
     }
   }
 
@@ -1305,7 +1334,7 @@ namespace sst::gpu
         coalesced = presents_coalesced_;
         presents_coalesced_ = 0;
       }
-      REXLOG_INFO("[sst-gpu] presenting split, 600 presents (avg / max ms): getting the frame {:.2f} / {:.2f}, copy's fence wait {:.2f} / {:.2f}, copy's submit {:.2f} / {:.2f}, presenter (its submit, swapchain image, paint, present) {:.2f} / {:.2f}; swaps that replaced one not yet presented: {}", split_frame_ms_ / 600, split_frame_max_, split_fence_ms_ / 600, split_fence_max_, split_submit_ms_ / 600, split_submit_max_, split_paint_ms_ / 600, split_paint_max_, coalesced);
+      REXLOG_INFO("[sst-gpu] presenting split, 600 presents (avg / max ms): getting the frame {:.2f} / {:.2f}, copy's fence wait {:.2f} / {:.2f}, copy's submit {:.2f} / {:.2f}, presenter (its submit, swapchain image, paint, present) {:.2f} / {:.2f}; swaps that replaced one not yet presented: {}; painted without the copy: {}", split_frame_ms_ / 600, split_frame_max_, split_fence_ms_ / 600, split_fence_max_, split_submit_ms_ / 600, split_submit_max_, split_paint_ms_ / 600, split_paint_max_, coalesced, std::exchange(direct_paints_, 0u));
       split_frame_ms_ = split_frame_max_ = split_fence_ms_ = split_fence_max_ = split_submit_ms_ = split_submit_max_ = split_paint_ms_ = split_paint_max_ = 0;
     }
   }

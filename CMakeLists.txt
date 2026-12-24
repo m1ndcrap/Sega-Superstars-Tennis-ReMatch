@@ -1214,7 +1214,7 @@ endif()
 # Android: libandroid / liblog, and libadrenotools, which loads a Mesa Turnip driver in place of the phone's own Qualcomm one when that one lacks what the renderer needs (the Pixel 3's stops at Vulkan 1.1).
 # Its hook libraries (libhook_impl.so, libmain_hook.so, ...) must sit in the APK's native library folder, so they are built next to libmain.so
 if(SST_NATIVE_ANDROID)
-  target_link_libraries(sst_rematch PRIVATE android log z)
+  target_link_libraries(sst_rematch PRIVATE android log mediandk z)
   set(SST_ADRENOTOOLS_DIR "" CACHE PATH "Android: a libadrenotools checkout with its linkernsbypass submodule (default: fetched from GitHub at the pinned commit)")
 
   if(SST_ADRENOTOOLS_DIR)
