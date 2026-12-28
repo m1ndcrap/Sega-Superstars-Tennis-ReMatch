@@ -33,6 +33,10 @@ namespace sst::native
 
       stats_.pipeline_ms += job.ms;
       pipelines_.insert_or_assign(hash, PipelineEntry(std::move(job.pso))).first->second.used = submitted_;
+
+      if (job.linked)
+        OptimisePipeline(hash, job);
+
       return;
     }
 
@@ -47,6 +51,81 @@ namespace sst::native
         inputs += std::format(" {}{}:{}@{}+{}", e.d3d.SemanticName, e.d3d.SemanticIndex, int(e.d3d.Format), e.d3d.InputSlot, e.d3d.AlignedByteOffset);
 
       REXLOG_WARN("[sst-native] pipeline creation failed ({:08X}): blend {:08X} topology {} inputs{}", uint32_t(job.error), key.blend, key.topology_type, inputs);
+    }
+  }
+
+  // The linked pipeline draws from now on; the whole one is compiled in the background and takes its place (SwapOptimised)
+  void Renderer::OptimisePipeline(uint64_t hash, const PipelineJob &job)
+  {
+    if (!sst::cvars::native_optimise_pipelines.Get())
+      return;
+
+    auto whole = std::make_shared<PipelineJob>();
+    whole->hash = hash;
+    whole->name = job.name;
+    whole->desc = job.desc;
+    whole->whole = true;
+    optimising_.push_back(whole);
+    pipeline_workers_->SubmitWhole(std::move(whole));
+  }
+
+  // Between frames: no list being recorded holds a pipeline
+  void Renderer::SwapOptimised()
+  {
+    std::erase_if(optimising_, [&](const std::shared_ptr<PipelineJob> &job)
+                  {
+      const int state = job->state.load(std::memory_order_acquire);
+
+      if (!state)
+        return false;
+
+      if (state == 1)
+      {
+        if (auto it = pipelines_.find(job->hash); it != pipelines_.end())
+        {
+          it->second.pso = std::move(job->pso);
+          ++pipelines_optimised_;
+        }
+      }
+
+      return true; });
+  }
+
+  void Renderer::StartPipelineWorkers()
+  {
+    if (pipeline_workers_)
+      return;
+
+#if defined(SST_APP_MEMORY_LIMITED)
+    // iOS: up to 3 workers; extra workers compile only with sufficient memory.
+    const uint32_t threads = std::clamp(uint32_t(std::thread::hardware_concurrency()) / 2, 1u, 3u);
+#else
+    const uint32_t threads = std::clamp(uint32_t(std::thread::hardware_concurrency()) / 4, 1u, 4u);
+#endif
+    pipeline_workers_ = std::make_unique<PipelineWorkers>(*gfx_, threads, sst::cvars::native_pipeline_library.Get(), shaders_ && shaders_->fast(), shaders_ ? shaders_->PackId() : 0, &pipelines_outstanding_);
+
+    if (shaders_ && pipeline_workers_->halves && sst::cvars::native_prepare_all_shaders.Get())
+      pipeline_workers_->PreparePack(shaders_->PackShaders(), shaders_->PackId());
+  }
+
+  // Render thread, when the game creates a shader: compiled now instead of at its first draw
+  void Renderer::PrepareShader(ShaderEntry *entry)
+  {
+    if (!entry || !gfx_ || !sst::cvars::native_shader_halves.Get())
+      return;
+
+    StartPipelineWorkers();
+
+    if (!pipeline_workers_->halves)
+      return;
+
+    const bool vertex = entry->stage == ShaderStage::kVertex;
+    const uint32_t bits = pack::RuntimeSpecBits(!vertex) & entry->spec_mask.load(std::memory_order_relaxed);
+
+    for (const uint32_t spec : {0u, bits})
+    {
+      if (const ShaderVariant *v = shaders_->GetVariant(entry, spec); v && prepared_.insert(v).second)
+        pipeline_workers_->Prepare({v->dxil.data(), v->dxil.size(), v->spec}, vertex);
     }
   }
 
@@ -186,16 +265,7 @@ namespace sst::native
       return done != pipelines_.end() ? done->second.get() : nullptr;
     }
 
-    if (!pipeline_workers_)
-    {
-#if defined(SST_APP_MEMORY_LIMITED)
-      // iOS: up to 3 workers; extra workers compile only with sufficient memory.
-      const uint32_t threads = std::clamp(uint32_t(std::thread::hardware_concurrency()) / 2, 1u, 3u);
-#else
-      const uint32_t threads = std::clamp(uint32_t(std::thread::hardware_concurrency()) / 4, 1u, 4u);
-#endif
-      pipeline_workers_ = std::make_unique<PipelineWorkers>(*gfx_, threads, sst::cvars::native_pipeline_library.Get(), shaders_ && shaders_->fast(), &pipelines_outstanding_);
-    }
+    StartPipelineWorkers();
 
     gfx::PipelineDesc d;
     d.layout = gfx::Layout::kDraw;
@@ -252,6 +322,26 @@ namespace sst::native
       const uint64_t parts[3] = {XXH3_64bits(&stable, sizeof(stable)), DxilHash(vs), DxilHash(ps)};
       const std::string name = std::format("sst{:016X}", XXH3_64bits(parts, sizeof(parts)));
       job->name.assign(name.begin(), name.end());
+    }
+
+    // Both shaders compiled already: linked here, and drawn in this very frame
+    if (pipeline_workers_->halves)
+    {
+      const auto t0 = std::chrono::steady_clock::now();
+
+      if ((job->pso = gfx_->LinkPipeline(job->desc, false)))
+      {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++links_;
+        link_ms_ += ms;
+        link_max_ms_ = std::max(link_max_ms_, ms);
+        remade_.erase(hash);
+        job->ms = ms;
+        job->linked = true;
+        job->state.store(1, std::memory_order_release);
+        FinishPipeline(hash, *job, key);
+        return pipelines_.find(hash)->second.get();
+      }
     }
 
     if (sst::cvars::native_pipeline_async.Get() && !urgent)

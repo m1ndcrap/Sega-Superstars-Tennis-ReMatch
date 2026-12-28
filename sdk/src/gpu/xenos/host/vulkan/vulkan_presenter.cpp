@@ -18,6 +18,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -50,9 +51,10 @@ namespace rex
       {
         struct DirectThread
         {
-          VkImage image = VK_NULL_HANDLE; // Current frame
-          bool ready = false;             // Previous frame painted
-          bool painted = false;           // Current frame painted
+          VkImage image = VK_NULL_HANDLE;        // Current frame
+          VkFormat format = VK_FORMAT_UNDEFINED; // Its format
+          bool ready = false;                    // Previous frame painted
+          bool painted = false;                  // Current frame painted
         };
         thread_local DirectThread t_direct;
 
@@ -68,10 +70,50 @@ namespace rex
           VkImageView views[kCount] = {};
         };
         DirectPaint g_direct_paint;
+
+        // Android: the display stretches a smaller swapchain to the window (libvulkan sets NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW), so the paint can stay at the frame's own size.
+        // Set by the refresher (0: the window's size); a paint with another value than the swapchain was made with asks for a new one.
+        struct FrameFit
+        {
+          u32 width = 0, height = 0;      // pixels of the frame
+          u32 aspect_x = 0, aspect_y = 0; // as handed to RefreshGuestOutput
+          bool operator==(const FrameFit &) const = default;
+        };
+        std::mutex g_fit_mutex;
+        FrameFit g_fit_wanted, g_fit_used;
+
+        // The swapchain size at which the frame's part of a width x height window has the frame's own pixels
+        VkExtent2D FitExtent(const FrameFit &fit, u32 width, u32 height)
+        {
+          if (!fit.width || !fit.height || !fit.aspect_x || !fit.aspect_y || !width || !height)
+          {
+            return {width, height};
+          }
+          double shown_width = width, shown_height = double(width) * fit.aspect_y / fit.aspect_x;
+          if (shown_height > height)
+          {
+            shown_height = height;
+            shown_width = double(height) * fit.aspect_x / fit.aspect_y;
+          }
+          // (never larger than the window; a few pixels off the aspect is no letterbox)
+          const double scale_x = std::min(1.0, fit.width / (width - shown_width < 4.0 ? double(width) : shown_width));
+          const double scale_y = std::min(1.0, fit.height / (height - shown_height < 4.0 ? double(height) : shown_height));
+          return {std::max(1u, u32(width * scale_x + 0.5)), std::max(1u, u32(height * scale_y + 0.5))};
+        }
       } // namespace
 
+      void SstSetFrameFit(u32 width, u32 height, u32 aspect_x, u32 aspect_y)
+      {
+        std::lock_guard<std::mutex> lock(g_fit_mutex);
+        g_fit_wanted = {width, height, aspect_x, aspect_y};
+      }
+
       bool SstDirectPaintReady() { return t_direct.ready; }
-      void SstSetDirectFrame(VkImage image) { t_direct.image = image; }
+      void SstSetDirectFrame(VkImage image, VkFormat format)
+      {
+        t_direct.image = image;
+        t_direct.format = format;
+      }
 
       namespace shaders
       {
@@ -742,6 +784,18 @@ namespace rex
           return VK_NULL_HANDLE;
         }
 
+        {
+          std::lock_guard<std::mutex> lock(g_fit_mutex);
+          g_fit_used = g_fit_wanted;
+          const VkExtent2D fit = FitExtent(g_fit_used, width, height);
+          if (fit.width != width || fit.height != height)
+          {
+            REXUI_INFO("VulkanPresenter: the display scales {}x{} up to the {}x{} window", fit.width, fit.height, width, height);
+          }
+          width = fit.width;
+          height = fit.height;
+        }
+
         VkExtent2D max_framebuffer_extent =
             objects::GetMax2DFramebufferExtent(vulkan_device->GetProperties());
         VkExtent2D image_extent;
@@ -1205,6 +1259,7 @@ namespace rex
       Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers)
       {
         const VkImage direct_frame = std::exchange(t_direct.image, VkImage(VK_NULL_HANDLE));
+        const VkFormat direct_format = t_direct.format != VK_FORMAT_UNDEFINED ? t_direct.format : kGuestOutputFormat;
         if (direct_frame == VK_NULL_HANDLE)
         {
           u32 newest;
@@ -1213,6 +1268,13 @@ namespace rex
           {
             // Another thread's paint (the window changed) with nothing to show but an old picture: the next refresh copies its frame and is painted
             return PaintResult::kNotPresented;
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(g_fit_mutex);
+          if (g_fit_wanted != g_fit_used)
+          {
+            return PaintResult::kNotPresentedConnectionOutdated;
           }
         }
         const PaintTimingScope paint_timing_scope;
@@ -1381,7 +1443,7 @@ namespace rex
           view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
           view_info.image = direct_frame;
           view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-          view_info.format = kGuestOutputFormat;
+          view_info.format = direct_format;
           view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
           if (g_direct_paint.pool == VK_NULL_HANDLE ||
               dfn.vkCreateImageView(device, &view_info, nullptr, &direct_view) != VK_SUCCESS)

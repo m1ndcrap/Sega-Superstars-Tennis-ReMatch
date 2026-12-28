@@ -98,6 +98,32 @@ namespace sst::native
       job = nullptr;
     }
 
+    // Another thread takes parts of the job that is running, if any are left. False: there was nothing to do
+    bool Help()
+    {
+      const std::function<void(uint32_t)> *fn;
+      uint32_t parts;
+
+      {
+        std::lock_guard lock(mutex);
+
+        if (!job || next.load() >= job_parts)
+          return false;
+
+        fn = job;
+        parts = job_parts;
+        ++active;
+      }
+
+      Work(*fn, parts);
+      std::lock_guard lock(mutex);
+
+      if (--active == 0)
+        done.notify_all();
+
+      return true;
+    }
+
   private:
     void Work(const std::function<void(uint32_t)> &fn, uint32_t parts)
     {
@@ -159,6 +185,8 @@ namespace sst::native
   // Background dispatcher: runs submitted jobs in order (each one split across the pool as usual).
   struct MemexportRunner::Queue
   {
+    using Job = std::shared_ptr<MemexportJob>;
+
     explicit Queue(MemexportRunner *runner) : runner(runner), thread([this]
                                                                      { Main(); }) {}
 
@@ -173,7 +201,7 @@ namespace sst::native
       thread.join();
     }
 
-    uint64_t Submit(std::shared_ptr<MemexportJob> job)
+    uint64_t Submit(Job job)
     {
       uint64_t ticket;
 
@@ -193,45 +221,102 @@ namespace sst::native
         return;
 
       std::unique_lock lock(mutex);
-      done.wait(lock, [&]
-                { return finished.load(std::memory_order_acquire) >= ticket; });
+
+      while (finished.load(std::memory_order_acquire) < ticket)
+      {
+        // The next job, on this thread alone (the pool has the running one)
+        if (!jobs.empty() && jobs.front().first <= ticket && !Conflicts(*jobs.front().second))
+        {
+          RunFront(lock, false);
+          continue;
+        }
+
+        // Parts of the running job
+        lock.unlock();
+        const bool helped = runner->pool_ && runner->pool_->Help();
+        lock.lock();
+
+        // (the pool's next job isn't announced here: look again soon)
+        if (!helped && finished.load(std::memory_order_acquire) < ticket)
+          done.wait_for(lock, std::chrono::microseconds(100));
+      }
     }
 
     void Main()
     {
       LowerThreadPriority();
+      std::unique_lock lock(mutex);
 
       for (;;)
       {
-        std::pair<uint64_t, std::shared_ptr<MemexportJob>> next;
+        wake.wait(lock, [&]
+                  { return (quit && jobs.empty()) || (!jobs.empty() && !Conflicts(*jobs.front().second)); });
 
-        {
-          std::unique_lock lock(mutex);
-          wake.wait(lock, [&]
-                    { return quit || !jobs.empty(); });
+        if (jobs.empty())
+          return; // quit with nothing left
 
-          if (jobs.empty())
-            return; // quit with nothing left
-
-          next = std::move(jobs.front());
-          jobs.pop_front();
-        }
-
-        runner->Execute(*next.second);
-
-        {
-          std::lock_guard lock(mutex);
-          finished.store(next.first, std::memory_order_release);
-        }
-
-        done.notify_all();
+        RunFront(lock, true);
       }
+    }
+
+    // With the lock held; let go of while the job runs
+    void RunFront(std::unique_lock<std::mutex> &lock, bool split)
+    {
+      const std::pair<uint64_t, Job> next = std::move(jobs.front());
+      jobs.pop_front();
+      running.push_back(next);
+      lock.unlock();
+      runner->Execute(*next.second, split);
+      lock.lock();
+      std::erase_if(running, [&](const auto &r)
+                    { return r.first == next.first; });
+
+      // Every ticket before the oldest unfinished job's is done
+      uint64_t first = jobs.empty() ? submitted + 1 : jobs.front().first;
+
+      for (const auto &r : running)
+        first = std::min(first, r.first);
+
+      finished.store(first - 1, std::memory_order_release);
+      done.notify_all();
+      wake.notify_all(); // (the next job may have waited for this one's inputs)
+    }
+
+    // Jobs in the queue never read or write each other's output (the renderer waits before it submits one that would), but a later one may write over what an earlier one reads
+    bool Conflicts(const MemexportJob &job) const
+    {
+      if (running.empty())
+        return false;
+
+      if (!job.write_count)
+        return true;
+
+      for (const auto &r : running)
+      {
+        const MemexportJob &other = *r.second;
+        uint32_t slots[16];
+        const uint32_t n = VertexFetchSlots(other.ucode.data(), uint32_t(other.ucode.size()), slots, 16);
+
+        for (uint32_t i = 0; i < n; ++i)
+        {
+          const uint64_t begin = other.fetch[2 * slots[i]] & 0x1FFFFFFCu, size = other.fetch[2 * slots[i] + 1] & 0x03FFFFFCu;
+
+          for (uint32_t w = 0; w < job.write_count; ++w)
+          {
+            if (begin < uint64_t(job.writes[w][0]) + job.writes[w][1] && begin + size > job.writes[w][0])
+              return true;
+          }
+        }
+      }
+
+      return false;
     }
 
     MemexportRunner *runner;
     std::mutex mutex;
     std::condition_variable wake, done;
-    std::deque<std::pair<uint64_t, std::shared_ptr<MemexportJob>>> jobs;
+    std::deque<std::pair<uint64_t, Job>> jobs;
+    std::vector<std::pair<uint64_t, Job>> running;
     uint64_t submitted = 0;
     std::atomic<uint64_t> finished{0};
     bool quit = false;
@@ -249,7 +334,7 @@ namespace sst::native
     queue_.reset(); // finishes queued jobs (they use the pool)
   }
 
-  void MemexportRunner::Execute(MemexportJob &job)
+  void MemexportRunner::Execute(MemexportJob &job, bool split)
   {
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t dwords = uint32_t(job.ucode.size());
@@ -371,7 +456,7 @@ namespace sst::native
     vc.bool_constants = job.bools;
     vc.loop_constants = job.loops;
     vc.fetch_constants = job.fetch;
-    job.ok = Run(job.ucode.data(), dwords, vc, job.indices.data(), uint32_t(job.indices.size()), &job.stats);
+    job.ok = Run(job.ucode.data(), dwords, vc, job.indices.data(), uint32_t(job.indices.size()), &job.stats, false, split);
 
     if (job.ok && hash_output)
       job.output_hash = XXH3_64bits(membase_ + job.hash_begin, job.hash_size);
@@ -406,7 +491,7 @@ namespace sst::native
     return pool_ ? uint32_t(pool_->threads.size()) : 0;
   }
 
-  bool MemexportRunner::Run(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, MemexportStats *stats, bool force_per_vertex)
+  bool MemexportRunner::Run(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, MemexportStats *stats, bool force_per_vertex, bool split)
   {
     if (!ucode || dwords < 3 || !constants.float_constants || !constants.bool_constants || !constants.fetch_constants || !membase_)
       return false;
@@ -420,13 +505,13 @@ namespace sst::native
 
     // Vertices are independent and write disjoint elements: large draws are split across the worker threads (parts of 8 batches).
 #if defined(__ANDROID__)
-    // Keep batches small for efficient work across CPU cores
+    // (the workers are small cores and a character's morph is ~2000 vertices: parts of 2 batches, or most runs stay on the queue's own thread while the render thread waits)
     constexpr uint32_t kPartVertices = 2 * kLanes;
 #else
     constexpr uint32_t kPartVertices = 8 * kLanes;
 #endif
 
-    if (pool_ && !per_vertex && count >= 2 * kPartVertices)
+    if (pool_ && split && !per_vertex && count >= 2 * kPartVertices)
     {
       const uint32_t parts = (count + kPartVertices - 1) / kPartVertices;
       std::mutex stats_mutex;

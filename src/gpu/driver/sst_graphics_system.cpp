@@ -7,6 +7,7 @@
 
 #include "platform/cvars.h"
 #include "gpu/frame_source.h"
+#include "platform/late_frames.h"
 #include "gpu/app_background.h"
 #if defined(SST_GPU_BACKGROUND_GATE)
 #include <SDL3/SDL_events.h>
@@ -79,16 +80,19 @@ SST_CVAR(int32_t, vblank, 2, "Guest vblank pacing: 0 the SDK's timer, 1 a precis
 namespace rex::gpu::vulkan
 {
   bool SstDirectPaintReady();
-  void SstSetDirectFrame(VkImage image);
+  void SstSetDirectFrame(VkImage image, VkFormat format);
+  void SstSetFrameFit(u32 width, u32 height, u32 aspect_x, u32 aspect_y);
 }
 #endif
 
 SST_CVAR_DECLARE(bool, vsync);
 #if defined(__ANDROID__)
+SST_CVAR(bool, vk_display_scaling, true, "Give the screen frames of the game's own resolution and let the display hardware stretch them to the window, instead of the GPU (Android; everything shown is drawn at that resolution anyway)");
 SST_CVAR(bool, vk_direct_paint, true, "Paint the renderer's finished frame on the screen straight from its own image on the thread that has it (needs vk_present_thread), without copying it into the presenter's first (a full-frame GPU copy less)");
 SST_CVAR(bool, vk_present_thread, true, "Present on a thread of its own: the guest's swap only hands the frame over, so the presenter's waits (swapchain image, old paints, the copy) never hold up the game");
 SST_CVAR(bool, vk_mailbox_vsync, true, "VSync on: MAILBOX (the display shows the newest finished frame at each refresh; the guest vblank paces the game) instead of FIFO (presenting waits for a free swapchain image)");
 #else
+SST_CVAR(bool, vk_display_scaling, false, "Give the screen frames of the game's own resolution and let the display hardware stretch them to the window, instead of the GPU (Android; everything shown is drawn at that resolution anyway)");
 SST_CVAR(bool, vk_direct_paint, false, "Paint the renderer's finished frame on the screen straight from its own image on the thread that has it (needs vk_present_thread), without copying it into the presenter's first (a full-frame GPU copy less)");
 SST_CVAR(bool, vk_present_thread, false, "Present on a thread of its own: the guest's swap only hands the frame over, so the presenter's waits (swapchain image, old paints, the copy) never hold up the game");
 SST_CVAR(bool, vk_mailbox_vsync, false, "VSync on: MAILBOX (the display shows the newest finished frame at each refresh; the guest vblank paces the game) instead of FIFO (presenting waits for a free swapchain image)");
@@ -950,6 +954,7 @@ namespace sst::gpu
 
     // Load vkCmdCopyImage outside the SDK function table
     vk_copy_image_ = reinterpret_cast<PFN_vkCmdCopyImage>(device->GetVulkanInstance()->GetFunctions().vkGetDeviceProcAddr(device->GetDevice(), "vkCmdCopyImage"));
+    vk_blit_image_ = reinterpret_cast<PFN_vkCmdBlitImage>(device->GetVulkanInstance()->GetFunctions().vkGetDeviceProcAddr(device->GetDevice(), "vkCmdBlitImage"));
 
     if (!vk_copy_image_)
     {
@@ -1005,7 +1010,7 @@ namespace sst::gpu
     }
   }
 
-  bool SstCommandProcessor::RefreshVulkan(rex::gpu::Presenter::GuestOutputRefreshContext &context, VkImage native_frame, uint32_t width, uint32_t height)
+  bool SstCommandProcessor::RefreshVulkan(rex::gpu::Presenter::GuestOutputRefreshContext &context, VkImage native_frame, uint32_t width, uint32_t height, bool eight_bits)
   {
     using rex::gpu::vulkan::VulkanPresenter;
     auto &vk_context = static_cast<VulkanPresenter::VulkanGuestOutputRefreshContext &>(context);
@@ -1013,7 +1018,7 @@ namespace sst::gpu
     // Direct paint requires an initialized fallback image.
     if (native_frame && vk_context.HasImageBeenWritten() && sst::cvars::vk_direct_paint.Get() && rex::gpu::vulkan::SstDirectPaintReady())
     {
-      rex::gpu::vulkan::SstSetDirectFrame(native_frame);
+      rex::gpu::vulkan::SstSetDirectFrame(native_frame, eight_bits ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED);
       context.SetIs8bpc(true);
       ++direct_paints_;
       return true;
@@ -1048,7 +1053,15 @@ namespace sst::gpu
     to_dst.subresourceRange = all;
     dfn.vkCmdPipelineBarrier(cb, written ? VkPipelineStageFlags(VulkanPresenter::kGuestOutputInternalStageMask) : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
-    if (native_frame)
+    if (native_frame && eight_bits && vk_blit_image_)
+    {
+      // Blit to convert between image formats
+      VkImageBlit region = {};
+      region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.srcOffsets[1] = region.dstOffsets[1] = {int32_t(width), int32_t(height), 1};
+      vk_blit_image_(cb, native_frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk_context.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    }
+    else if (native_frame)
     {
       // Renderer already transitioned the frame to copy source on this queue
       VkImageCopy region = {};
@@ -1107,6 +1120,7 @@ namespace sst::gpu
       {
         ++swaps_;
         swaps_multi_vblank_ += ticks - last_swap_ticks_ >= 2;
+        sst::android::late::Swap(ticks - last_swap_ticks_);
         phase_sum_ms_ += phase;
         phase_max_ms_ = std::max(phase_max_ms_, phase);
         swaps_late_phase_ += phase > 14.0;
@@ -1158,6 +1172,7 @@ namespace sst::gpu
     {
       // Direct painting requires the thread holding the frame.
       rex::gpu::XenosPresentation::SetDirectWhenIdle(sst::cvars::vk_direct_paint.Get());
+
       if (!present_thread_.joinable())
         present_thread_ = std::thread([this]
                                       { PresentThread(); });
@@ -1237,6 +1252,15 @@ namespace sst::gpu
     if (present_frame_ == 1 || present_frame_ % 600 == 0)
       REXLOG_INFO("[sst-gpu] presented frame {} ({})", present_frame_, native.image ? "native renderer" : "placeholder");
 
+#if SST_DRIVER_VULKAN
+    // Update frame scaling each frame
+    if (vulkan_ && native.image)
+    {
+      const bool fit = sst::cvars::vk_display_scaling.Get();
+      rex::gpu::vulkan::SstSetFrameFit(fit ? width : 0, fit ? height : 0, fit ? native.aspect_x : 0, fit ? native.aspect_y : 0);
+    }
+#endif
+
     // Display the 16:9 frame at the selected aspect ratio, matching camera and UI
     presenter->RefreshGuestOutput(width, height, native.aspect_x, native.aspect_y, [&](rex::gpu::Presenter::GuestOutputRefreshContext &context) -> bool
                                   {
@@ -1252,7 +1276,7 @@ namespace sst::gpu
                                     if (vulkan_)
                                     {
                                       const int64_t copy_start = Ticks();
-                                      const bool ok = RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height);
+                                      const bool ok = RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height, native.format == 28);
                                       copy_ms = double(Ticks() - copy_start) * 1000.0 / TicksPerSecond();
                                       return ok;
                                     }

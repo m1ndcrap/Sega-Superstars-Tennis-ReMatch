@@ -113,7 +113,12 @@ namespace sst::native
 
     if (key.depth_write && key.color_mask)
     {
-      solid_vs_.insert(vs_hash);
+      if (uint64_t &seen = solid_seen_[vs_hash & 255]; seen != vs_hash || !vs_hash)
+      {
+        solid_vs_.insert(vs_hash);
+        seen = vs_hash;
+      }
+
       return;
     }
 
@@ -1318,7 +1323,7 @@ namespace sst::native
         depth_rt->uniform = false;
       }
 
-      const uint64_t pair = (uint64_t(color_rt->view + 1) << 32) | (depth_rt ? depth_rt->view + 1 : 0);
+      const uint64_t pair = ((uint64_t(RtRtv(color_rt->view)) + 1) << 32) | (depth_rt ? depth_rt->view + 1 : 0);
 
       if (pair != pass_pair_)
       {
@@ -1376,10 +1381,15 @@ namespace sst::native
     DebugMarkDraw(d);
     NoteDraw(d.vs_entry ? d.vs_entry->hash : 0, d.ps_entry ? d.ps_entry->hash : 0);
 
+    const bool counted = draw_sample_frame_ && rt_mode && in_scene_pass_ && MarkDraw(d, color_rt ? color_rt->width * color_rt->height : 0);
+
     if (d.draw_indexed)
       list_->DrawIndexed(d.draw_count, 0, d.convert || d.rect_list ? 0 : -int32_t(d.vmin));
     else
       list_->Draw(d.draw_count, 0);
+
+    if (counted && list_->TookCount())
+      draw_marks_[frame_res_].back().sample = draw_samples_used_[frame_res_]++;
 
     ++stats_.drawn;
 

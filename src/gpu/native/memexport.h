@@ -62,6 +62,9 @@ namespace sst::native
     bool verify_ready = false; // the copies were made
     bool verify_inputs = true; // false: only the output after the run (the GPU ran on its own copies: --sst_gpu_memexport=frame)
 
+    // What it writes (physical), so a waiting thread knows whether it may run it ahead of others. 0 ranges: unknown, only in order
+    uint32_t writes[4][2] = {}, write_count = 0; // begin, size
+
     // Results, valid once the job's ticket has finished.
     bool ok = false, skipped = false;
     MemexportStats stats;
@@ -78,7 +81,7 @@ namespace sst::native
     uint32_t worker_threads() const;
 
     // ucode: host-endian microcode (control flow first), `dwords` long. Runs once per `vertex_indices` entry (r0.x = index), writing all memory exports. False if nothing ran
-    bool Run(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, MemexportStats *stats, bool force_per_vertex = false);
+    bool Run(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, MemexportStats *stats, bool force_per_vertex = false, bool split = true);
 
     // Debug: runs an ordinary vertex shader on the CPU and returns each vertex's clip-space position (4 floats; NaN if not exported). Memory exports are still written
     bool RunPositions(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, float *positions, MemexportStats *stats);
@@ -86,8 +89,8 @@ namespace sst::native
     // For shaders whose fetches don't use the plain vertex index (particle quads): per vfetch address, the element index each vertex fetched (-1 if not run)
     bool RunFetchIndices(const uint32_t *ucode, uint32_t dwords, const VsConstants &constants, const uint32_t *vertex_indices, uint32_t count, std::unordered_map<uint32_t, std::vector<int32_t>> *records);
 
-    // Runs a job on the calling thread (cache check, run, output hash).
-    void Execute(MemexportJob &job);
+    // Runs a job on the calling thread (cache check, run, output hash), large ones with the worker threads' help if 'split'
+    void Execute(MemexportJob &job, bool split = true);
 
     // Background queue (first in, first out). Returns the job's ticket.
     uint64_t Submit(std::shared_ptr<MemexportJob> job);

@@ -189,6 +189,13 @@ namespace sst::native
     std::memcpy(job->loops, loops, sizeof(loops));
     std::memcpy(job->fetch, fetch, sizeof(fetch));
     job->indices.assign(memexport_indices_.begin(), memexport_indices_.begin() + call.count);
+    job->write_count = stream_count < 4 ? stream_count : 0; // (4: there may be more)
+
+    for (uint32_t i = 0; i < stream_count; ++i)
+    {
+      job->writes[i][0] = streams[i].begin;
+      job->writes[i][1] = streams[i].size;
+    }
 
     if (key)
     {

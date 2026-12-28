@@ -32,6 +32,9 @@ namespace sst::android
   // Keeps a helper thread off the big cores when there are 2 or fewer (sst.android_helpers_little), leaving them to the game's and the render thread. 'what' names it in the log once
   void HelperThread(const char *what);
 
+  // A thread that runs only while the hot threads have little to do: any core, behind them in priority (it would otherwise inherit its maker's)
+  void AnyCoreThread();
+
   // The game's rendering thread, once a frame (at Swap): reports the frame's CPU time to the ADPF hint session and logs both hot threads' load every 600 frames
   void GameFrameDone();
 
@@ -40,6 +43,10 @@ namespace sst::android
 
   // Raises the calling thread's priority to 'nice' (-20 .. 19, lower is sooner); a pacing thread uses -8 (Android's urgent display)
   void RaiseCurrentThreadPriority(int nice, const char *what);
+
+  // Thread plans: 0 = default, 1 = prioritize hot threads, 2 = also reserve big cores for critical threads.
+  // Run periodically outside frame-critical threads.
+  void ApplyThreadPlan(int plan);
 
   // Starts the app again: the activity's helper process waits for this one to end, then opens the game. False if the Java side can't
   bool Restart();

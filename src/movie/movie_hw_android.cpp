@@ -14,8 +14,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <format>
+#include <mutex>
+#include <thread>
 
 namespace sst::movie::native
 {
@@ -28,7 +31,12 @@ namespace sst::movie::native
       kNone
     };
 
-    std::atomic<int> g_choice{kPhone}; // Fallback decoder selection
+    std::atomic<int> g_choice{kPhone}; // Moves on when a decoder never gave a picture
+
+    // The phone's own decoder: a second one can be refused (out of memory) while the first is still open, so a new one waits for the others to end
+    std::mutex g_open_mutex;
+    std::condition_variable g_open_changed;
+    int g_open = 0;
 
     constexpr int32_t kYuv420Planar = 19, kYuv420SemiPlanar = 21, kYuv420Flexible = 0x7F420888;
 
@@ -171,9 +179,20 @@ namespace sst::movie::native
 
           AMediaCodec_delete(codec_);
         }
+
+        if (counted_)
+        {
+          {
+            std::lock_guard lock(g_open_mutex);
+            --g_open;
+          }
+
+          g_open_changed.notify_all();
+        }
       }
 
-      bool Init(const std::vector<uint8_t> &sps, const std::vector<uint8_t> &pps, std::string &error)
+      // last: this kind's last try. When it doesn't start then, and no other one was in its way, it isn't tried again
+      bool Init(int choice, bool last, const std::vector<uint8_t> &sps, const std::vector<uint8_t> &pps, std::string &error)
       {
         int32_t width = 0, height = 0;
 
@@ -183,12 +202,16 @@ namespace sst::movie::native
           return false;
         }
 
-        choice_ = g_choice.load();
+        choice_ = choice;
+        bool alone = true;
 
-        if (choice_ >= kNone)
+        if (choice_ == kPhone)
         {
-          error = "neither of the phone's H.264 decoders gave a picture";
-          return false;
+          std::unique_lock lock(g_open_mutex);
+          alone = g_open_changed.wait_for(lock, std::chrono::milliseconds(600), []
+                                          { return g_open == 0; });
+          ++g_open;
+          counted_ = true;
         }
 
         codec_ = choice_ == kPhone ? AMediaCodec_createDecoderByType("video/avc") : AMediaCodec_createCodecByName("c2.android.avc.decoder");
@@ -196,7 +219,10 @@ namespace sst::movie::native
         if (!codec_)
         {
           error = "MediaCodec has no H.264 decoder";
-          MoveOn();
+
+          if (last && alone)
+            MoveOn();
+
           return false;
         }
 
@@ -228,7 +254,10 @@ namespace sst::movie::native
         if (s != AMEDIA_OK)
         {
           error = std::format("MediaCodec didn't start ({})", int(s));
-          MoveOn();
+
+          if (last && alone)
+            MoveOn();
+
           return false;
         }
 
@@ -394,7 +423,8 @@ namespace sst::movie::native
         left_ = top_ = 0;
         int32_t l = 0, t = 0, r = 0, b = 0;
 
-        if ((AMediaFormat_getInt32(format, "crop-left", &l) && AMediaFormat_getInt32(format, "crop-top", &t) && AMediaFormat_getInt32(format, "crop-right", &r) && AMediaFormat_getInt32(format, "crop-bottom", &b)) || AMediaFormat_getRect(format, "crop", &l, &t, &r, &b))
+        if ((AMediaFormat_getInt32(format, "crop-left", &l) && AMediaFormat_getInt32(format, "crop-top", &t) && AMediaFormat_getInt32(format, "crop-right", &r) && AMediaFormat_getInt32(format, "crop-bottom", &b)) ||
+            AMediaFormat_getRect(format, "crop", &l, &t, &r, &b))
         {
           if (l >= 0 && t >= 0 && r > l && b > t && r < 8192 && b < 8192)
           {
@@ -497,7 +527,7 @@ namespace sst::movie::native
 
       AMediaCodec *codec_ = nullptr;
       int choice_ = kPhone;
-      bool started_ = false, fed_ = false, worked_ = false, has_image_ = false;
+      bool counted_ = false, started_ = false, fed_ = false, worked_ = false, has_image_ = false;
       int32_t width_ = 0, height_ = 0, stride_ = 0, slice_ = 0, left_ = 0, top_ = 0, color_ = 0;
       Image image_ = {};
       std::vector<uint8_t> sps_, pps_, bytes_;
@@ -506,14 +536,25 @@ namespace sst::movie::native
 
   std::unique_ptr<HwDecoder> CreateHwDecoder(const std::vector<uint8_t> &sps, const std::vector<uint8_t> &pps, std::string &error)
   {
-    // Try the next decoder if initialization fails.
-    for (int attempt = 0; attempt < 2; ++attempt)
+    // Each kind twice then the next one
+    for (int choice = g_choice.load(); choice < kNone; ++choice)
     {
-      auto decoder = std::make_unique<McDecoder>();
+      for (int attempt = 0; attempt < 2; ++attempt)
+      {
+        if (attempt)
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-      if (decoder->Init(sps, pps, error))
-        return decoder;
+        auto decoder = std::make_unique<McDecoder>();
+
+        if (decoder->Init(choice, attempt == 1, sps, pps, error))
+          return decoder;
+
+        REXLOG_WARN("[sst-movie] {} refused: {}", choice == kPhone ? "the phone's H.264 decoder" : "Android's software H.264 decoder", error);
+      }
     }
+
+    if (error.empty())
+      error = "neither of the phone's H.264 decoders gave a picture";
 
     return nullptr;
   }

@@ -11,6 +11,7 @@
 #include <rex/logging/log_category.h>
 #include "gpu/xenos/host/vulkan/vulkan_mem_alloc.h"
 #include "gpu/xenos/host/vulkan/vulkan_provider.h"
+#include "gpu/native/gfx/vulkan/pipeline_halves.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -281,6 +282,8 @@ namespace sst::gfx::vulkan
   X(vkCmdCopyBufferToImage)         \
   X(vkCmdCopyBuffer)                \
   X(vkCmdWriteTimestamp)            \
+  X(vkCmdBeginQuery)                \
+  X(vkCmdEndQuery)                  \
   X(vkCmdCopyQueryPoolResults)      \
   X(vkCmdResetQueryPool)
 
@@ -787,8 +790,22 @@ namespace sst::gfx::vulkan
       }
 
       std::unique_ptr<PipelineCache> OpenPipelineCache(const std::filesystem::path &path) override;
+      bool OpenShaderHalves(const std::filesystem::path &path) override;
+      bool PrepareShader(const ShaderCode &code, bool vertex, bool keep) override;
+
+      PipelineRef LinkPipeline(const PipelineDesc &desc, bool build) override
+      {
+        return halves_.ok() ? BuildPipeline(desc, VK_NULL_HANDLE, nullptr, build ? Halves::kBuild : Halves::kLink) : nullptr;
+      }
+
+      PipelineCache *ShaderHalvesCache() override
+      {
+        return halves_cache_.get();
+      }
 
       TimestampPoolRef CreateTimestampPool(uint32_t count) override;
+      TimestampPoolRef CreateSampleCountPool(uint32_t count) override;
+      TimestampPoolRef CreateQueries(VkQueryType type, uint32_t count);
 
       uint64_t TimestampFrequency() override
       {
@@ -918,7 +935,16 @@ namespace sst::gfx::vulkan
       FormatInfo Format(DXGI_FORMAT f) const;
       VkFormatFeatureFlags Features(VkFormat f);
 
-      PipelineRef BuildPipeline(const PipelineDesc &desc, VkPipelineCache cache, int32_t *error);
+      // kNo: the whole pipeline compiled here. kLink / kBuild: from the two shaders compiled on their own (PipelineHalves); kLink only if both are ready
+      enum class Halves : uint8_t
+      {
+        kNo,
+        kLink,
+        kBuild
+      };
+      PipelineRef BuildPipeline(const PipelineDesc &desc, VkPipelineCache cache, int32_t *error, Halves halves = Halves::kNo);
+      PipelineHalves halves_;
+      std::unique_ptr<PipelineCache> halves_cache_;
 
       template <class T>
       void Name(VkObjectType type, T handle, std::string_view name) const
@@ -1224,6 +1250,37 @@ namespace sst::gfx::vulkan
       void CopyBufferAll(Buffer &dst, Buffer &src) override;
 
       void WriteTimestamp(TimestampPool &pool, uint32_t index) override;
+
+      void CountNextDraw(TimestampPool &pool, uint32_t index) override
+      {
+        auto &p = static_cast<VulkanTimestampPool &>(pool);
+        count_pool_ = index < p.count ? p.pool : VK_NULL_HANDLE;
+        count_index_ = index;
+        took_count_ = false;
+      }
+
+      bool TookCount() const override { return took_count_; }
+
+      // Around one draw, inside its render pass
+      void BeginCount()
+      {
+        if (count_pool_)
+          fn_.vkCmdBeginQuery(cb_, count_pool_, count_index_, dev_.vk().GetProperties().occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+      }
+
+      void EndCount()
+      {
+        if (!count_pool_)
+          return;
+
+        fn_.vkCmdEndQuery(cb_, count_pool_, count_index_);
+        count_pool_ = VK_NULL_HANDLE;
+        took_count_ = true;
+      }
+
+      VkQueryPool count_pool_ = VK_NULL_HANDLE;
+      uint32_t count_index_ = 0;
+      bool took_count_ = false;
       void ResolveTimestamps(TimestampPool &pool, uint32_t first, uint32_t count, Buffer &dst, uint64_t dst_offset) override;
 
       void Marker(std::string_view text) override;
@@ -1986,16 +2043,20 @@ namespace sst::gfx::vulkan
     {
       auto &p = static_cast<VulkanPipeline &>(pipeline);
 
-      // (the same pipeline again: nothing changes, and each bind costs MoltenVK encoding time)
+      // The same pipeline again: nothing changes, and each bind costs MoltenVK encoding time
       if (pipeline_ == &p && sst::cvars::vk_skip_redundant.Get())
         return;
 
       fn_.vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
       pipeline_ = &p;
 
-      if (p.dynamic_depth)
+      if (!p.dynamic_depth)
       {
-        // (the values persist across binds of pipelines that all have them dynamic: only changes are set)
+        depth_known_ = false; // A pipeline with this state built in: what was set is lost
+      }
+      else
+      {
+        // The values persist across binds of pipelines that all have them dynamic: only changes are set
         const Dev::DepthFns &f = dev_.depth_fns();
         DepthState now = {p.cull, p.front, p.depth_test, p.depth_write, p.depth_op, p.bias_constant, p.bias_clamp, p.bias_slope};
 
@@ -2114,7 +2175,9 @@ namespace sst::gfx::vulkan
     {
       if (vertices && PrepareDraw())
       {
+        BeginCount();
         fn_.vkCmdDraw(cb_, vertices, 1, first_vertex, 0);
+        EndCount();
 
         if (big_pass_)
           g_big_draws.fetch_add(1, std::memory_order_relaxed);
@@ -2125,7 +2188,9 @@ namespace sst::gfx::vulkan
     {
       if (indices && PrepareDraw())
       {
+        BeginCount();
         fn_.vkCmdDrawIndexed(cb_, indices, 1, first_index, base_vertex, 0);
+        EndCount();
 
         if (big_pass_)
           g_big_draws.fetch_add(1, std::memory_order_relaxed);
@@ -2487,6 +2552,11 @@ namespace sst::gfx::vulkan
           return 0;
 
         data.resize(size);
+
+        // Pipelines made from what the file already holds add nothing
+        if (size == saved_size_ || (!saved_size_ && size == file_bytes_))
+          return 0;
+
         std::error_code ec;
         std::filesystem::create_directories(path_.parent_path(), ec);
         const auto tmp = std::filesystem::path(path_).concat(".tmp");
@@ -2504,13 +2574,18 @@ namespace sst::gfx::vulkan
         }
 
         std::filesystem::rename(tmp, path_, ec);
-        return ec ? 0 : data.size();
+        saved_size_ = ec ? 0 : data.size();
+        return saved_size_;
       }
 
       bool Dirty() const override
       {
         return dirty_.load(std::memory_order_acquire);
       }
+
+      // Pipelines made with the handle elsewhere
+      VkPipelineCache handle() const { return cache_; }
+      void Touch() { dirty_.store(true, std::memory_order_release); }
 
       size_t FileBytes() const override
       {
@@ -2523,6 +2598,7 @@ namespace sst::gfx::vulkan
       VkPipelineCache cache_ = VK_NULL_HANDLE;
       std::atomic<bool> dirty_{false};
       size_t file_bytes_ = 0;
+      size_t saved_size_ = 0;
     };
 
     // device
@@ -2561,6 +2637,8 @@ namespace sst::gfx::vulkan
 
       fn_.vkDeviceWaitIdle(device_);
       kernels_.reset();
+      halves_.Close();
+      halves_cache_.reset();
 
       if (compute_layout_)
         fn_.vkDestroyPipelineLayout(device_, compute_layout_, nullptr);
@@ -4218,7 +4296,7 @@ namespace sst::gfx::vulkan
       return fn_.vkCreateShaderModule(device_, &mi, nullptr, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
     }
 
-    PipelineRef Dev::BuildPipeline(const PipelineDesc &desc, VkPipelineCache cache, int32_t *error)
+    PipelineRef Dev::BuildPipeline(const PipelineDesc &desc, VkPipelineCache cache, int32_t *error, Halves halves)
     {
       auto fail = [&](VkResult r) -> PipelineRef
       {
@@ -4332,8 +4410,14 @@ namespace sst::gfx::vulkan
         }
       }
 
-      const VkShaderModule vs = Module(desc.vs);
-      const VkShaderModule ps = desc.ps ? Module(desc.ps) : VK_NULL_HANDLE;
+      const bool parts = halves != Halves::kNo;
+
+      // What the ready-made shaders have fixed; the game's draws never use the others
+      if (parts && (r0.FillMode == D3D12_FILL_MODE_WIREFRAME || !r0.DepthClipEnable || r0.DepthBiasClamp != 0 || d0.StencilEnable || desc.blend.AlphaToCoverageEnable))
+        return fail(VK_ERROR_FEATURE_NOT_PRESENT);
+
+      const VkShaderModule vs = parts ? VK_NULL_HANDLE : Module(desc.vs);
+      const VkShaderModule ps = desc.ps && !parts ? Module(desc.ps) : VK_NULL_HANDLE;
 
       struct Modules
       {
@@ -4351,7 +4435,7 @@ namespace sst::gfx::vulkan
         }
       } modules{fn_, device_, vs, ps};
 
-      if (!vs || (desc.ps && !ps))
+      if (!parts && (!vs || (desc.ps && !ps)))
         return fail(VK_ERROR_INVALID_SHADER_NV);
 
       // Specialization constant 0: the variant (g_SpecConstants)
@@ -4491,6 +4575,40 @@ namespace sst::gfx::vulkan
       ri.depthAttachmentFormat = IsDepth(depth_format) ? depth_format : VK_FORMAT_UNDEFINED;
       ri.stencilAttachmentFormat = HasStencil(depth_format) ? depth_format : VK_FORMAT_UNDEFINED;
 
+      if (parts)
+      {
+        PipelineHalves::State s;
+        s.bindings = bindings;
+        s.attributes = attributes;
+        s.topology = ia.topology;
+        s.color = color_format;
+        s.depth = ri.depthAttachmentFormat;
+        s.stencil = ri.stencilAttachmentFormat;
+        s.samples = ms.rasterizationSamples;
+
+        if (color)
+          s.blend = att;
+
+        const VkPipeline linked = halves_.Link({desc.vs.data, desc.vs.size, desc.vs.spec}, desc.ps ? PipelineHalves::Code{desc.ps.data, desc.ps.size, desc.ps.spec} : PipelineHalves::Code{}, s, halves == Halves::kBuild);
+
+        if (halves == Halves::kBuild && halves_cache_)
+          static_cast<VulkanPipelineCache *>(halves_cache_.get())->Touch();
+
+        if (!linked)
+          return fail(VK_ERROR_INITIALIZATION_FAILED);
+
+        auto pipeline = std::make_shared<VulkanPipeline>(*this);
+        pipeline->pipeline = linked;
+        pipeline->strip_cut = desc.strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+        pipeline->vertex_input = !bindings.empty();
+        with_dynamic(*pipeline);
+
+        if (error)
+          *error = 0;
+
+        return pipeline;
+      }
+
       VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
       pi.pNext = &ri;
       pi.stageCount = ps ? 2 : 1;
@@ -4546,13 +4664,54 @@ namespace sst::gfx::vulkan
       return cache->Open() ? std::move(cache) : nullptr;
     }
 
+    bool Dev::OpenShaderHalves(const std::filesystem::path &path)
+    {
+      const auto &p = vk_.GetProperties();
+
+      // Without fast linking a driver may compile again when linking
+      if (halves_.ok() || moltenvk_ || !layout_ || !p.graphicsPipelineLibrary || !p.graphicsPipelineLibraryFastLinking || !depth_fns_.ok())
+        return halves_.ok();
+
+      std::filesystem::path vk_path = path;
+      vk_path.replace_extension(".vulkan.bin");
+      auto cache = std::make_unique<VulkanPipelineCache>(*this, vk_path);
+
+      if (!cache->Open())
+        return false;
+
+      halves_.Open(device_, {fn_.vkCreateGraphicsPipelines, fn_.vkDestroyPipeline, fn_.vkCreateShaderModule, fn_.vkDestroyShaderModule}, layout_);
+      halves_.SetCache(cache->handle());
+      halves_cache_ = std::move(cache);
+      return true;
+    }
+
+    bool Dev::PrepareShader(const ShaderCode &code, bool vertex, bool keep)
+    {
+      if (!halves_.ok() || !code)
+        return false;
+
+      const bool ok = halves_.Prepare({code.data, code.size, code.spec}, vertex, keep);
+      static_cast<VulkanPipelineCache *>(halves_cache_.get())->Touch();
+      return ok;
+    }
+
     TimestampPoolRef Dev::CreateTimestampPool(uint32_t count)
     {
-      if (!timestamp_bits_ || !count)
+      return timestamp_bits_ ? CreateQueries(VK_QUERY_TYPE_TIMESTAMP, count) : nullptr;
+    }
+
+    TimestampPoolRef Dev::CreateSampleCountPool(uint32_t count)
+    {
+      return CreateQueries(VK_QUERY_TYPE_OCCLUSION, count);
+    }
+
+    TimestampPoolRef Dev::CreateQueries(VkQueryType type, uint32_t count)
+    {
+      if (!count)
         return nullptr;
 
       VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-      qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qi.queryType = type;
       qi.queryCount = count;
       auto pool = std::make_shared<VulkanTimestampPool>(*this);
 

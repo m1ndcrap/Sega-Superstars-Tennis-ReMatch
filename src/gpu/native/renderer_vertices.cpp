@@ -5,6 +5,7 @@
 #include "gpu/native/parallel_pool.h"
 #include "gpu/native/guest_watch.h"
 #include "gpu/native/renderer_debug.h"
+#include "gpu/native/vertex_simd.h"
 #include "gpu/native/write_watch.h"
 
 #include <bit>
@@ -497,7 +498,7 @@ namespace sst::native
       if (!convert && GeoCacheUsable())
       {
         const uint64_t words[5] = {ib_addr, call.start, call.count, (uint64_t(index32) << 8) | (uint64_t(index_endian) << 4) | uint64_t(strip), 0x1D1D1D1Dull};
-        ientry = &geo_entries_[XXH3_64bits(words, sizeof(words))];
+        ientry = &GeoFind(XXH3_64bits(words, sizeof(words)));
 
         if (ientry->dynamic)
         {
@@ -885,7 +886,7 @@ namespace sst::native
         }
 
         const uint64_t key = XXH3_64bits(words, n * sizeof(uint64_t));
-        ventry = &geo_entries_[key];
+        ventry = &GeoFind(key);
 
         if (ventry->dynamic)
         {
@@ -1123,19 +1124,49 @@ namespace sst::native
         {
           ++stats_.computed_fetch_draws;
 
+          struct ComputedElem
+          {
+            const std::vector<int32_t> *records;
+            uint32_t end; // Bytes needed from the start of a record
+#if defined(SST_VERTEX_SIMD)
+            vertex_simd::Element simd;
+            bool use_simd;
+#endif
+          };
+
+          thread_local std::vector<ComputedElem> elems;
+          elems.resize(host_elements.size());
+
+          for (size_t k = 0; k < host_elements.size(); ++k)
+          {
+            const HostElement &h = host_elements[k];
+            const auto it = fetch_records_.find(h.fetch_addr);
+            elems[k].records = it != fetch_records_.end() ? &it->second : nullptr;
+            elems[k].end = h.fetch.offset + DeclFormatSize(h.fetch.format);
+#if defined(SST_VERTEX_SIMD)
+            elems[k].use_simd = sst::cvars::native_vertex_fast_path.Get() && vertex_simd::Make(h.fetch, resolved[h.stream].endian, elems[k].simd);
+#endif
+          }
+
           for (uint32_t v = 0; v < vertex_count; ++v)
           {
-            for (const HostElement &h : host_elements)
+            for (size_t k = 0; k < host_elements.size(); ++k)
             {
+              const HostElement &h = host_elements[k];
+              const ComputedElem &e = elems[k];
               const FetchStream &fs = fetch_streams[h.stream];
               const ResolvedStream &rs = resolved[h.stream];
-              auto it = fetch_records_.find(h.fetch_addr);
-              const int32_t record = it != fetch_records_.end() && v < it->second.size() ? it->second[v] : -1;
+              const int32_t record = e.records && v < e.records->size() ? (*e.records)[v] : -1;
               const uint64_t at = uint64_t(record) * fs.stride;
 
-              if (record >= 0 && at + h.fetch.offset + DeclFormatSize(h.fetch.format) <= rs.size)
+              if (record >= 0 && at + e.end <= rs.size)
               {
-                DecodeElement(h.fetch, rs.endian, rs.src + at, out);
+#if defined(SST_VERTEX_SIMD)
+                if (e.use_simd)
+                  vertex_simd::Decode(e.simd, rs.src + at, out);
+                else
+#endif
+                  DecodeElement(h.fetch, rs.endian, rs.src + at, out);
               }
               else
               {
@@ -1163,6 +1194,10 @@ namespace sst::native
             uint32_t swap;                      // Byte-swap loads (8-in-32)
             const FetchElement *decode;         // Non-null: use DecodeElement with endian
             uint32_t endian;
+#if defined(SST_VERTEX_SIMD)
+            vertex_simd::Element simd;
+            bool use_simd;
+#endif
           };
 
           PlanElem plan[16];
@@ -1187,6 +1222,16 @@ namespace sst::native
             PlanElem &e = plan[plan_n++];
             e = {};
             e.stride = stride;
+
+#if defined(SST_VERTEX_SIMD)
+            if (vertex_simd::Make(f, rs.endian, e.simd))
+            {
+              ++fast_elements;
+              e.base = vertex0;
+              e.use_simd = true;
+              continue;
+            }
+#endif
 
             if (!n || f.exp_adjust || f.out == FetchElement::Out::kUint || (rs.endian != 0 && rs.endian != 2))
             {
@@ -1240,6 +1285,15 @@ namespace sst::native
                   const PlanElem &e = plan[k];
                   const uint8_t *p = e.base + size_t(v) * e.stride;
 
+#if defined(SST_VERTEX_SIMD)
+                  if (e.use_simd)
+                  {
+                    vertex_simd::Decode(e.simd, p, o);
+                    o += 4;
+                    continue;
+                  }
+#endif
+
                   if (e.decode)
                   {
                     DecodeElement(*e.decode, e.endian, p, o);
@@ -1268,7 +1322,12 @@ namespace sst::native
               if (!decode_pool_)
                 decode_pool_ = std::make_unique<ParallelPool>(2);
 
+#if defined(__ANDROID__)
+              // Small pieces, each thread taking the next: with one third each, the big core waited for the small ones to end theirs
+              const uint32_t parts = (vertex_count + 511) / 512;
+#else
               const uint32_t parts = std::min(decode_pool_->threads() + 1, (vertex_count + kParallelDecodeMin / 2 - 1) / (kParallelDecodeMin / 2));
+#endif
               const uint32_t chunk = (vertex_count + parts - 1) / parts;
               decode_pool_->Run(parts, [&](uint32_t part)
                                 {
@@ -1624,6 +1683,7 @@ namespace sst::native
     {
       lod_file_loads_ = loads;
       lod_entries_.clear();
+      lod_front_.Clear();
     }
 
     // Collect completed builds
@@ -1695,8 +1755,18 @@ namespace sst::native
     }
 
     const uint64_t key = XXH3_64bits(words, nw * sizeof(uint64_t));
-    auto [it, added] = lod_entries_.try_emplace(key);
-    LodEntry &e = it->second;
+    LodEntry *found = lod_front_.Find(key);
+    bool added = false;
+
+    if (!found)
+    {
+      const auto put = lod_entries_.try_emplace(key);
+      found = &put.first->second;
+      added = put.second;
+      lod_front_.Put(key, found);
+    }
+
+    LodEntry &e = *found;
 
     if (added || (e.state == 4 && e.retries < 8))
     {
@@ -1711,7 +1781,10 @@ namespace sst::native
       if (lod_budget_used_ + count > uint32_t(std::max(sst::cvars::native_lod_budget.Get(), 1000)) || lod_entries_.size() > 50000)
       {
         if (added)
-          lod_entries_.erase(it); // Retry next frame
+        {
+          lod_front_.Forget(key);
+          lod_entries_.erase(key); // Retry next frame
+        }
 
         return false;
       }

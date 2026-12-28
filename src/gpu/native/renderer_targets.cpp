@@ -1,5 +1,6 @@
 // Native renderer: targets, clears and resolves
 
+#include "gpu/frame_source.h"
 #include "gpu/native/renderer_internal.h"
 
 namespace sst::native
@@ -21,6 +22,9 @@ namespace sst::native
 
   void Renderer::SetRTState(HostRT &rt, D3D12_RESOURCE_STATES state, bool flush_clears)
   {
+    if (rt.swapped_out)
+      RefillSwapped(rt);
+
     if (flush_clears && !rt.pending_clears.empty())
     {
       // Log deferred resolve clears by target and state
@@ -971,6 +975,98 @@ namespace sst::native
       REXLOG_INFO("[sst-native] front-buffer copy run after all ({} before the present)", why);
   }
 
+  // The present: the game's finished target goes to the output slot, the slot's texture becomes the target. False: copy as before
+  bool Renderer::SwapPresent(HostRT &rt)
+  {
+    if (!sst::cvars::native_present_swap.Get() || present_swap_off_ || sst::gpu::Api() != sst::gpu::kApiVulkan)
+    {
+      present_swap_wanted_ = false;
+      return false;
+    }
+
+    const bool fits = rt.format == DXGI_FORMAT_R8G8B8A8_UNORM && rt.samples == 1 && !rt.depth && std::fabs(gamma_ - 1.0f) < 0.001f;
+
+    if (!fits)
+    {
+      present_swap_wanted_ = false;
+      return false;
+    }
+
+    present_swap_wanted_ = true; // the slots get 8-bit textures as they come up
+    gfx::Texture *out = outputs_[target_].get();
+
+    if (!out || !rt.resource || !rt.srv || !output_srv_[target_] || output_format_[target_] != uint32_t(DXGI_FORMAT_R8G8B8A8_UNORM) || out->desc.Width != rt.resource->desc.Width || out->desc.Height != rt.resource->desc.Height ||
+        IsSceneDirect(rt) || rt.swapped_out)
+    {
+      // The first frames: the slots still get their 8-bit textures
+      if (++present_swap_misses_ == 300)
+        REXLOG_WARN("[sst-native] present: 300 frames copied instead of trading textures: slot format {} srv {}, sizes {}x{} / {}x{}, target srv {}, scene shown directly {}, old picture still out {}", output_format_[target_], output_srv_[target_],
+                    out ? out->desc.Width : 0, out ? out->desc.Height : 0, rt.resource ? rt.resource->desc.Width : 0, rt.resource ? rt.resource->desc.Height : 0, rt.srv, IsSceneDirect(rt), rt.swapped_out);
+
+      return false;
+    }
+
+    SetRTState(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, false); // Both are render targets now; EndFrame makes the slot's a copy source
+
+    {
+      std::lock_guard lock(slot_mutex_);
+      std::swap(rt.resource, outputs_[target_]);
+
+      // RtRtv(v) is kOutputs + v; for one of the first slots v wraps round, and comes out right again
+      const uint32_t view = RtRtv(rt.view);
+      rt.view = output_view_[target_] - RtRtv(0);
+      output_view_[target_] = view;
+      std::swap(rt.srv, output_srv_[target_]);
+    }
+
+    rt.uniform = false;
+
+    // The game's own front-buffer resolve asks for the target to be cleared after it. Clears waiting stay the target's, for its new texture; once they cover all of it the old picture isn't needed
+    const D3D12_RECT all = Scaled({0, 0, LONG(rt.width), LONG(rt.height)}, rt.scale);
+    rt.swapped_out = rt.pending_clears.empty() || !CoverAll(rt.pending_clears, all.right, all.bottom);
+    ++stats_.present_swaps;
+    present_swap_from_ = int(target_);
+    bound_targets_ = 0;
+
+    if (LogOnce(0x5A4B000000000000ull))
+      REXLOG_INFO("[sst-native] present: the game's finished target goes to the screen itself, without a copy (sst_native_present_swap)");
+
+    return true;
+  }
+
+  // Something draws on, or reads, the frame before: put its picture into the target's new texture
+  void Renderer::RefillSwapped(HostRT &rt)
+  {
+    rt.swapped_out = false;
+
+    if (present_swap_from_ < 0 || !recording_ || !list_)
+      return;
+
+    const uint32_t from = uint32_t(present_swap_from_);
+
+    // The slot has moved on: only possible if the target wasn't used for several frames
+    if (from == target_ || !outputs_[from] || !output_srv_[from] || output_format_[from] != uint32_t(rt.format))
+      return;
+
+    if (rt.state != D3D12_RESOURCE_STATE_RENDER_TARGET)
+    {
+      list_->Barrier(*rt.resource, rt.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      rt.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+
+    list_->Barrier(*outputs_[from], D3D12_RESOURCE_STATE_COPY_SOURCE, kShaderRead);
+    Blit(output_srv_[from], 0, 0, RtRtv(rt.view), rt.format, Scaled({0, 0, LONG(rt.width), LONG(rt.height)}, rt.scale), false, 0.0f, 1u);
+    list_->Barrier(*outputs_[from], kShaderRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    bound_targets_ = 0;
+
+    if (++present_swap_refills_ <= 8 || present_swap_refills_ == 60)
+      REXLOG_INFO("[sst-native] present: the target's last picture was needed after all, copied back ({} so far){}", present_swap_refills_, present_swap_refills_ == 60 ? "; sst_native_present_swap off for this session" : "");
+
+    // A part of the game that draws on: the copy was no dearer
+    if (present_swap_refills_ >= 60)
+      present_swap_off_ = true;
+  }
+
   // Set the texture sampled by a cached page
   void Renderer::PointPage(uint32_t page, ResolvedTexture &t, gfx::Texture *resource, bool swap)
   {
@@ -1208,9 +1304,11 @@ namespace sst::native
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
 
-    if (output_scale_[target_] != scale_)
+    const DXGI_FORMAT want = present_swap_wanted_ ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT(output_format_[target_]);
+
+    if (output_scale_[target_] != scale_ || uint32_t(want) != output_format_[target_])
     {
-      desc.Format = kOutputFormat;
+      desc.Format = want;
       desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
       gfx::TextureRef output = gfx_->CreateTexture(desc, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
@@ -1223,7 +1321,26 @@ namespace sst::native
 
       retired_rts_.push_back({gfx_->LastSubmitted() + 1, outputs_[target_]});
       outputs_[target_] = output;
-      gfx_->WriteRtv(Rtv(target_), *output, nullptr);
+      gfx_->WriteRtv(OutRtv(), *output, nullptr);
+      output_format_[target_] = uint32_t(want);
+
+      // To be sampled once it is a render target of the game's: native_present_swap
+      if (want == DXGI_FORMAT_R8G8B8A8_UNORM)
+      {
+        if (!output_srv_[target_])
+          output_srv_[target_] = AllocateRtSrv();
+
+        if (output_srv_[target_])
+        {
+          D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+          sd.Format = want;
+          sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+          sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+          sd.Texture2D.MipLevels = 1;
+          gfx_->WriteSrv(output_srv_[target_], *output, sd);
+        }
+      }
+
       output_scale_[target_] = scale_;
     }
 
@@ -1325,6 +1442,10 @@ namespace sst::native
             ++stats_.uniform_clears_skipped;
           else
           {
+            // Its old picture isn't needed: the texture from the screen will do
+            if (whole)
+              c->swapped_out = false;
+
             DropRectClears(*c, r, D3D12_CLEAR_FLAGS(0));
             SetRTState(*c, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
@@ -1412,7 +1533,7 @@ namespace sst::native
     if ((flags & 0xF0) && rt0)
     {
       const float c[4] = {float((color >> 16) & 0xFF) / 255.0f, float((color >> 8) & 0xFF) / 255.0f, float(color & 0xFF) / 255.0f, float((color >> 24) & 0xFF) / 255.0f};
-      list_->ClearRtv(Rtv(target_), c);
+      list_->ClearRtv(OutRtv(), c);
     }
 
     D3D12_CLEAR_FLAGS ds = D3D12_CLEAR_FLAGS(0);

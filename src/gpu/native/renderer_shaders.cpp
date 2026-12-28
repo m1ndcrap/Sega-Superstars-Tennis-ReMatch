@@ -22,9 +22,19 @@ namespace sst::native
     // The microcode can change under an unchanged header (variants): when the microcode pointer changes, compare it with the bound entry's (skipping vertex fetches D3D patches at bind)
     const uint32_t ucode_ptr = be32(base, object + (vertex ? 0x20 : 0x18));
 
+    // The same, found in an array first: twice a draw
+    ResolvedSlot &slot = resolved_slots_[(object >> 4) & (resolved_slots_.size() - 1)];
+    const uint32_t binds = shaders_->bind_version();
+
+    if (slot.object == object && slot.frame == submitted_ && slot.ucode == ucode_ptr && slot.binds == binds)
+      return slot.entry;
+
     // Already validated this frame with the same microcode: skip re-hashing (shader objects aren't re-created mid-frame)
     if (auto it = resolved_objects_.find(object); it != resolved_objects_.end() && it->second.frame == submitted_ && it->second.ucode == ucode_ptr && it->second.entry && shaders_->FindObject(object) == it->second.entry)
+    {
+      slot = {submitted_, object, ucode_ptr, binds, it->second.entry};
       return it->second.entry;
+    }
 
     ShaderEntry *resolved = ResolveShaderSlow(base, object, vertex, vcopy, vsize, ucode_ptr);
     resolved_objects_[object] = {submitted_, ucode_ptr, resolved};

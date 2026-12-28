@@ -3,6 +3,7 @@
 #include <typeinfo>
 #include "gpu/native/capture_state.h"
 #include "menu/video_settings.h"
+#include "platform/late_frames.h"
 
 #include "platform/cvars.h"
 #include <rex/logging/log_category.h>
@@ -21,7 +22,7 @@
 
 SST_CVAR_DECLARE(int32_t, native_log_every);
 
-// (default 0: on the efficiency cores a match frame took ~6 ms instead of ~1.7 and kept switching; 1 / 2 stay for testing)
+// default 0: on the efficiency cores a match frame took ~6 ms instead of ~1.7 and kept switching; 1 / 2 stay for testing
 SST_CVAR(int32_t, render_qos, 0, "Render thread QoS (Apple): 0 user-interactive (performance cores), 1 on phones utility (efficiency cores, back to 0 if a frame needs more), 2 always utility");
 
 namespace sst::native::capture
@@ -121,7 +122,13 @@ namespace sst::native::capture
         break;
 
       case Command::kShader:
-        s.shaders.BindObject(c.object, s.shaders.Register(c.data, c.size));
+        // Object 0: a shader the game doesn't get, only saved for the next build: KeepGenericShader
+        if (ShaderEntry *entry = s.shaders.Register(c.data, c.size); c.object)
+        {
+          s.shaders.BindObject(c.object, entry);
+          s.renderer.PrepareShader(entry);
+        }
+
         break;
 
       case Command::kSwap:
@@ -163,6 +170,9 @@ namespace sst::native::capture
       sst::android::BoostCurrentThread("render");
 #endif
       CommandQueue &q = s->queue;
+      s->renderer.DeferWait();
+      double idle_ms = 0, morphs_before = 0;
+      uint64_t draws_before = 0;
 
       for (;;)
       {
@@ -174,11 +184,11 @@ namespace sst::native::capture
           if (!q.stop && q.batches.empty())
           {
             q.render_waiting = true;
-
+            const auto idle_from = std::chrono::steady_clock::now();
             q.work_cv.wait(lock, [&]
                            { return q.stop || !q.batches.empty(); });
-
             q.render_waiting = false;
+            idle_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - idle_from).count();
           }
 
           if (q.batches.empty())
@@ -206,14 +216,14 @@ namespace sst::native::capture
         }
 
 #if defined(__ANDROID__)
-        if (batch.arena)
+        if (batch.arena) // a frame's last batch
           sst::android::RenderFrameDone();
 #endif
 
 #if defined(__APPLE__)
         frame_busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - busy_from).count();
 
-        // (back to the efficiency cores once 600 frames, ~10 s, average under 3 ms busy)
+        // Back to the efficiency cores once 600 frames, ~10 s, average under 3 ms busy
         if (batch.arena && qos_mode == 1 && sst::menu::video::kPhone)
         {
           window_busy_ms += frame_busy_ms;
@@ -263,10 +273,27 @@ namespace sst::native::capture
         if (batch.arena)
         {
           batch.arena->Reset();
-          std::lock_guard lock(q.mutex);
-          q.free_arenas.push_back(batch.arena);
-          q.frames_done = batch.frame;
-          q.done_cv.notify_all();
+
+          {
+            std::lock_guard lock(q.mutex);
+            q.free_arenas.push_back(batch.arena);
+            q.frames_done = batch.frame;
+            q.done_cv.notify_all();
+          }
+
+          // The game goes on; this thread first waits until the GPU is down to the frame just submitted
+          std::lock_guard lock(s->mutex);
+
+          if (g_active.load(std::memory_order_acquire) && s->renderer.WaitsAfter())
+            s->renderer.WaitPreviousFrame();
+
+          // The sums start again at each stats line
+          const double morphs = s->renderer.morph_wait_ms();
+          const uint64_t draws = s->renderer.draws();
+          sst::android::late::RenderFrame({0, idle_ms, s->renderer.last_gpu_wait_ms(), morphs >= morphs_before ? morphs - morphs_before : morphs, s->renderer.last_gpu_frame_ms(), unsigned(draws >= draws_before ? draws - draws_before : draws)});
+          idle_ms = 0;
+          morphs_before = morphs;
+          draws_before = draws;
         }
       }
     }

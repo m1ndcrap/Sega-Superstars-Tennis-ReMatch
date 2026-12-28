@@ -18,6 +18,7 @@
 #include "platform/guest_space.h"
 
 #include <format>
+#include <future>
 
 #include <algorithm>
 #include <array>
@@ -628,6 +629,10 @@ namespace sst::movie::native
       Mode mode = Mode::undecided;
       MpegIndex mpeg;
       std::unique_ptr<MoviePlayer> player;
+#if defined(__ANDROID__)
+      Planar last; // The picture that stays once the player ended for the next movie
+      uint32_t last_shown = 0;
+#endif
       Stats stats;
       uint32_t errors_logged = 0, failed_in_row = 0, waited = 0; // waited: pictures seen before the first picture
     };
@@ -659,6 +664,58 @@ namespace sst::movie::native
       return slash == std::string::npos ? name : name.substr(slash + 1);
     }
 
+#if defined(__ANDROID__)
+    // Setting a decoder up takes 0.1-0.2 s, more than the movie needs to get to its first picture: started on another thread as soon as the script asks for the movie
+    struct Prepared
+    {
+      std::filesystem::path path;
+      std::future<std::unique_ptr<MoviePlayer>> player;
+    };
+
+    Prepared g_prepared;
+
+    // Ending a decoder waits for it, up to 0.1 s: not on the game's thread
+    void DropLater(std::unique_ptr<MoviePlayer> player)
+    {
+      if (player)
+        std::thread([p = std::move(player)]() mutable
+                    { p.reset(); })
+            .detach();
+    }
+
+    void DropLater(Prepared &prepared)
+    {
+      if (prepared.player.valid())
+        std::thread([f = std::move(prepared.player)]() mutable
+                    { f.get().reset(); })
+            .detach();
+
+      prepared = {};
+    }
+
+    void Prepare(const std::filesystem::path &path)
+    {
+      if (g_prepared.player.valid() && g_prepared.path == path)
+        return;
+
+      DropLater(g_prepared);
+      std::promise<std::unique_ptr<MoviePlayer>> promise;
+      g_prepared = {path, promise.get_future()};
+      std::thread([path, promise = std::move(promise)]() mutable
+                  {
+        auto player = std::make_unique<MoviePlayer>();
+        std::string error;
+        Stats stats;
+
+        // Nothing to report: Decide tries again itself
+        if (!player->Open(path, error) || !player->Get(0, stats, error))
+          player.reset();
+
+        promise.set_value(std::move(player)); })
+          .detach();
+    }
+#endif
+
     // Choose native decoding at the first picture
     void Decide(Movie &m)
     {
@@ -678,10 +735,25 @@ namespace sst::movie::native
         return;
       }
 
-      auto player = std::make_unique<MoviePlayer>();
+      std::unique_ptr<MoviePlayer> player;
       std::string error;
 
-      if (!player->Open(path, error))
+#if defined(__ANDROID__)
+      if (g_prepared.player.valid() && g_prepared.path == path)
+      {
+        const auto t0 = std::chrono::steady_clock::now();
+        player = g_prepared.player.get();
+        g_prepared = {};
+        REXLOG_INFO("[sst-movie] '{}': decoder set up ahead{}, waited {:.0f} ms for it", Short(m.name), player ? "" : " failed", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      }
+#endif
+
+      const bool ready = player != nullptr;
+
+      if (!ready)
+        player = std::make_unique<MoviePlayer>();
+
+      if (!ready && !player->Open(path, error))
       {
         REXLOG_WARN("[sst-movie] '{}': {} not used: {} - CRI decodes it", Short(m.name), path.filename().string(), error);
         return;
@@ -734,7 +806,8 @@ namespace sst::movie::native
       if (!s.frames)
         return;
 
-      REXLOG_INFO("[sst-movie] video hardware, last period: {} frames of '{}' ({} decoded, {:.2f} ms each; copies {:.2f} ms each), {} jumps back to a key frame, {} past the end (played again from the start), {} failed, {} new decoders; GOPs {} (time codes agreed {}, disagreed {}, loops {})", s.frames, Short(m.name), s.decoded, s.decoded ? s.decode_ms / s.decoded : 0.0, s.copy_ms / s.frames, s.seeks, s.wraps, s.failures, s.restarts, m.mpeg.gops, m.mpeg.timecode_agreed, m.mpeg.timecode_disagreed, m.mpeg.loops);
+      REXLOG_INFO("[sst-movie] video hardware, last period: {} frames of '{}' ({} decoded, {:.2f} ms each; copies {:.2f} ms each), {} jumps back to a key frame, {} past the end (played again from the start), {} failed, {} new decoders; GOPs {} (time codes agreed {}, disagreed {}, loops {})",
+                  s.frames, Short(m.name), s.decoded, s.decoded ? s.decode_ms / s.decoded : 0.0, s.copy_ms / s.frames, s.seeks, s.wraps, s.failures, s.restarts, m.mpeg.gops, m.mpeg.timecode_agreed, m.mpeg.timecode_disagreed, m.mpeg.loops);
 
       s = Stats{};
     }
@@ -763,7 +836,15 @@ namespace sst::movie::native
       }
 
       std::string error;
+#if defined(__ANDROID__)
+      const Planar *pic = m.player ? m.player->Get(m.mpeg.index, m.stats, error) : !m.last.y.empty() && ++m.last_shown <= 90 ? &m.last
+                                                                                                                             : nullptr;
+
+      if (!pic && !m.player)
+        error = "its decoder ended for the next movie";
+#else
       const Planar *pic = m.player->Get(m.mpeg.index, m.stats, error);
+#endif
       const auto t1 = std::chrono::steady_clock::now();
 
       if (!pic)
@@ -822,6 +903,23 @@ namespace sst::movie::native
 
         if (f.Open(path, error) && f.first_timecode > 0)
           g_next_timecode = f.first_timecode;
+
+#if defined(__ANDROID__)
+        // The phone may refuse a second decoder while the first is open: the last movie's ends now (its last picture stays until the new one's first)
+        for (auto &[mpv, movie] : g_movies)
+        {
+          if (!movie.player)
+            continue;
+
+          if (const Planar *pic = movie.player->Get(movie.mpeg.index, movie.stats, error))
+            movie.last = *pic;
+
+          movie.last_shown = 0;
+          DropLater(std::move(movie.player));
+        }
+
+        Prepare(path);
+#endif
       }
     }
   }
@@ -864,6 +962,9 @@ extern "C" REX_FUNC(sub_825493F8)
         g_next.clear();
         g_last = fresh.name;
         fresh.mpeg = probe;
+#if defined(__ANDROID__)
+        DropLater(std::move(m.player));
+#endif
         m = std::move(fresh);
         Decide(m);
       }

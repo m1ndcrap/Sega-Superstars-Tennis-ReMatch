@@ -1,6 +1,7 @@
 // Native renderer: GPU timing and the perf log lines
 
 #include "gpu/native/renderer_internal.h"
+#include "gpu/native/draw_context.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -73,7 +74,12 @@ namespace sst::native
       {
         const uint64_t *t = reinterpret_cast<const uint64_t *>(pm + begin);
 
-        for (size_t i = 0; i + 1 < marks.size(); ++i)
+        const bool by_draw = !draw_marks_[slot].empty();
+
+        if (by_draw)
+          ReadDrawCosts(slot, t);
+
+        for (size_t i = 0; !by_draw && i + 1 < marks.size(); ++i)
         {
           if (t[i + 1] < t[i] || !timestamp_frequency_)
             continue;
@@ -85,12 +91,13 @@ namespace sst::native
           ++c.passes;
         }
 
-        ++pass_frames_;
+        pass_frames_ += by_draw ? 0 : 1;
         pass_readback_->Unmap();
       }
     }
 
     pass_marks_[slot].clear();
+    draw_marks_[slot].clear();
 
     timestamp_pending_[slot] = false;
     const uint8_t *mapped = timestamp_readback_->Map(16 * size_t(slot), 16 * size_t(slot) + 16);
@@ -106,6 +113,7 @@ namespace sst::native
       return;
 
     const double ms = double(t[1] - t[0]) * 1000.0 / double(timestamp_frequency_);
+    last_gpu_frame_ms_ = ms;
     prof_.gpu_ms_sum += ms;
     prof_.gpu_ms_max = std::max(prof_.gpu_ms_max, ms);
     ++prof_.gpu_frames;
@@ -137,6 +145,15 @@ namespace sst::native
       pass_ts_.reset();
       pass_readback_.reset();
     }
+
+    if (pass_ts_ && sst::cvars::native_draw_sample.Get() > 0)
+    {
+      draw_samples_ = gfx_->CreateSampleCountPool(kPassMarks * kSlots);
+      draw_samples_readback_ = draw_samples_ ? gfx_->CreateBuffer(8 * uint64_t(kPassMarks) * kSlots, gfx::HeapType::kReadback, D3D12_RESOURCE_STATE_COPY_DEST) : nullptr;
+
+      if (!draw_samples_readback_)
+        draw_samples_.reset();
+    }
   }
 
   void Renderer::MarkPass(uint32_t rt, uint32_t w, uint32_t h, uint8_t kind)
@@ -152,6 +169,151 @@ namespace sst::native
 
     list_->WriteTimestamp(*pass_ts_, frame_res_ * kPassMarks + uint32_t(marks.size()));
     marks.push_back({rt, uint16_t(std::min(w, 65535u)), uint16_t(std::min(h, 65535u)), kind});
+  }
+
+  // Before a 3D scene draw of a sampled frame; true: its pixels are being counted
+  bool Renderer::MarkDraw(const DrawContext &d, uint32_t pixels)
+  {
+    std::vector<PassMark> &marks = pass_marks_[frame_res_];
+
+    if (marks.size() >= kDrawMarkLimit)
+    {
+      // The rest of the scene as one entry, so it isn't added to the last draw
+      if (marks.size() == kDrawMarkLimit)
+      {
+        list_->WriteTimestamp(*pass_ts_, frame_res_ * kPassMarks + uint32_t(marks.size()));
+        marks.push_back({0, 0, 0, 7});
+      }
+
+      return false;
+    }
+
+    DrawMark m;
+    m.mark = uint32_t(marks.size());
+    m.sample = ~0u;
+    m.ps = d.ps_entry ? d.ps_entry->hash : 0;
+    m.model = ModelFileId(FirstStreamPhys(d));
+    const uint32_t blend = d.key.blend & 0xFFFF;
+    m.state = uint8_t((blend != 0x0001 ? 1 : 0) | (d.ps && d.ps->spec ? 2 : 0) | (d.key.depth_write ? 4 : 0) | (Skinned(d.vs_entry) ? 8 : 0) | (d.key.depth_enable ? 0 : 16));
+    m.triangles = d.draw_count / 3;
+
+    if (m.ps && !draw_constants_logged_.contains(m.ps))
+    {
+      std::array<float, 96> &c = draw_constants_[m.ps];
+
+      for (uint32_t i = 0; i < c.size(); ++i)
+        c[i] = std::bit_cast<float>(be32(d.base, d.dev + kDevPSConstants + i * 4));
+    }
+
+    list_->WriteTimestamp(*pass_ts_, frame_res_ * kPassMarks + m.mark);
+    marks.push_back({0, 0, 0, 7});
+    draw_marks_[frame_res_].push_back(m);
+    draw_pixels_[frame_res_] = pixels;
+
+    if (!draw_samples_ || draw_samples_used_[frame_res_] >= kPassMarks)
+      return false;
+
+    list_->CountNextDraw(*draw_samples_, frame_res_ * kPassMarks + draw_samples_used_[frame_res_]);
+    return true;
+  }
+
+  void Renderer::ReadDrawCosts(uint32_t slot, const uint64_t *times)
+  {
+    const size_t begin = 8 * size_t(slot) * kPassMarks, used = draw_samples_used_[slot];
+    const uint8_t *mapped = used && draw_samples_readback_ ? draw_samples_readback_->Map(begin, begin + 8 * used) : nullptr;
+    const uint64_t *counts = mapped ? reinterpret_cast<const uint64_t *>(mapped + begin) : nullptr;
+    const std::vector<DrawMark> &draws = draw_marks_[slot];
+
+    for (size_t i = 0; i < draws.size(); ++i)
+    {
+      const DrawMark &m = draws[i];
+
+      if (times[m.mark + 1] < times[m.mark] || !timestamp_frequency_)
+        continue;
+
+      DrawCost &c = draw_costs_[{m.ps, m.model, m.state}];
+      c.ms += double(times[m.mark + 1] - times[m.mark]) * 1000.0 / double(timestamp_frequency_);
+      c.order += double(i);
+      c.triangles += m.triangles;
+      ++c.draws;
+
+      if (counts && m.sample < used)
+        c.pixels += counts[m.sample];
+    }
+
+    if (mapped)
+      draw_samples_readback_->Unmap();
+
+    draw_screen_pixels_ += draw_pixels_[slot];
+    ++draw_cost_frames_;
+  }
+
+  void Renderer::LogDrawCosts()
+  {
+    if (!draw_cost_frames_ || draw_costs_.empty())
+      return;
+
+    const double frames = double(draw_cost_frames_), screen = double(std::max<uint64_t>(draw_screen_pixels_, 1));
+    using Row = std::pair<std::tuple<uint64_t, uint32_t, uint8_t>, DrawCost>;
+    std::vector<Row> v(draw_costs_.begin(), draw_costs_.end());
+    std::sort(v.begin(), v.end(), [](const Row &a, const Row &b)
+              { return a.second.ms > b.second.ms; });
+    DrawCost kinds[4]; // solid, alpha-tested, blended, no depth test
+
+    for (const auto &[k, c] : v)
+    {
+      const uint8_t state = std::get<2>(k);
+      DrawCost &t = kinds[state & 16 ? 3 : state & 1 ? 2
+                                       : state & 2   ? 1
+                                                     : 0];
+      t.ms += c.ms;
+      t.draws += c.draws;
+      t.pixels += c.pixels;
+    }
+
+    std::string text;
+    static constexpr const char *kKind[4] = {"solid", "alpha-tested", "blended", "without depth test"};
+
+    for (int i = 0; i < 4; ++i)
+    {
+      if (kinds[i].draws)
+        text += std::format("{}{} {:.2f} ms, {:.0f} draws, {:.2f} screens of pixels", text.empty() ? "" : "; ", kKind[i], kinds[i].ms / frames, double(kinds[i].draws) / frames, double(kinds[i].pixels) / screen);
+    }
+
+    REXLOG_INFO("[sst-native] perf: 3D scene's GPU time by draw ({} frames; \"screens\": pixels drawn / the picture's): {}", draw_cost_frames_, text);
+
+    for (size_t i = 0; i < v.size() && i < 14; ++i)
+    {
+      const auto &[ps, model, state] = v[i].first;
+      const DrawCost &c = v[i].second;
+      const double n = double(std::max<uint64_t>(c.draws, 1));
+      REXLOG_INFO("[sst-native]     {:.2f} ms, {:.2f} screens ({:.1f} ns a pixel), {:.1f} draws, {:.1f}k triangles, drawn about #{:.0f}: {}{}{}{}{}, ps {:016X}", c.ms / frames, double(c.pixels) / screen, c.pixels ? c.ms * 1e6 / double(c.pixels) : 0.0, double(c.draws) / frames,
+                  double(c.triangles) / frames / 1000.0, c.order / n, model < model_names_.size() ? model_names_[model] : std::string("?"), state & 8 ? " (skinned)" : "", state & 1 ? ", blended" : "", state & 2 ? ", alpha-tested" : "",
+                  state & 16 ? ", no depth test" : state & 4 ? ""
+                                                             : ", no depth write",
+                  ps);
+    }
+
+    // The dearest ones' constants, once each
+    for (size_t i = 0; i < v.size() && i < 4; ++i)
+    {
+      const uint64_t ps = std::get<0>(v[i].first);
+      const auto it = draw_constants_.find(ps);
+
+      if (it == draw_constants_.end() || !draw_constants_logged_.insert(ps).second)
+        continue;
+
+      std::string values;
+
+      for (uint32_t r = 0; r < it->second.size() / 4; ++r)
+        values += std::format(" c{} {:.4g} {:.4g} {:.4g} {:.4g};", r, it->second[r * 4], it->second[r * 4 + 1], it->second[r * 4 + 2], it->second[r * 4 + 3]);
+
+      REXLOG_INFO("[sst-native]     constants of ps {:016X}:{}", ps, values);
+    }
+
+    draw_constants_.clear();
+    draw_costs_.clear();
+    draw_cost_frames_ = draw_screen_pixels_ = 0;
   }
 
   Renderer::FrameSnapshot Renderer::TakeFrameSnapshot() const
@@ -258,6 +420,8 @@ namespace sst::native
 
       const double frame = p.frame_ms_sum / frames;
       REXLOG_INFO("[sst-native] perf: {:.1f} fps, frame {:.2f} ms avg / {:.1f} max ({:.0f}% over 1/60 s, {:.0f}% over 1/30 s); GPU {:.2f} ms avg / {:.1f} max{}", 1000.0 / frame, frame, p.frame_ms_max, 100.0 * p.over_60 / frames, 100.0 * p.over_30 / frames, p.gpu_frames ? p.gpu_ms_sum / p.gpu_frames : 0.0, p.gpu_ms_max, DeviceStatus());
+
+      LogDrawCosts();
 
       if (pass_frames_ && !pass_costs_.empty())
       {

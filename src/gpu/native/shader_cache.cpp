@@ -516,6 +516,7 @@ namespace sst::native
 
     if (FAILED(dxc::CreateInstance(format_, CLSID_DxcCompiler, __uuidof(IDxcCompiler3), probe.put())))
     {
+      no_compiler_ = true;
 #if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
       if (spirv)
         REXLOG_WARN("[sst-native] no shader compiler on phones: only shaders in the pack are drawn. Ones missing from it are saved to {} (copy them to the build machine's SST_SHADER_HARVEST_DIR and rebuild the packs)", containers_dir_.string());
@@ -620,6 +621,71 @@ namespace sst::native
     return raw;
   }
 
+  bool ShaderCache::CanDraw(const uint8_t *container, uint32_t size) const
+  {
+    if (!no_compiler_ || (ReadBE32(container) & 0x10)) // (memory export: run on the CPU)
+      return true;
+
+    const pack::Entry *e = pack_.Find(XXH3_64bits(container, size), 0);
+    return e && e->size;
+  }
+
+  std::vector<std::pair<gfx::ShaderCode, bool>> ShaderCache::PackShaders() const
+  {
+    std::vector<std::pair<gfx::ShaderCode, bool>> out;
+
+    if (format_ != gfx::ShaderFormat::kSpirv || override_all_ || !overrides_.empty())
+      return out;
+
+    out.reserve(pack_.count() + pack_.count() / 4);
+
+    for (uint32_t i = 0; i < pack_.count(); ++i)
+    {
+      const pack::Entry &e = pack_.at(i);
+
+      if (e.spec != 0 || e.size < 40)
+        continue;
+
+      // The stage: OpEntryPoint's execution model (0 vertex, 4 fragment)
+      const uint8_t *code = pack_.Dxil(e);
+      auto word = [&](size_t n)
+      {
+        uint32_t w;
+        std::memcpy(&w, code + n * 4, 4);
+        return w;
+      };
+
+      const size_t words = e.size / 4;
+      uint32_t model = ~0u;
+
+      for (size_t n = 5; n + 1 < words && (word(n) >> 16);)
+      {
+        if ((word(n) & 0xFFFF) == 15)
+        {
+          model = word(n + 1);
+          break;
+        }
+
+        n += word(n) >> 16;
+      }
+
+      if (model != 0 && model != 4)
+        continue;
+
+      out.push_back({{code, e.size, 0}, model == 0});
+
+      if (const uint32_t bits = pack::RuntimeSpecBits(model == 4) & e.spec_mask)
+        out.push_back({{code, e.size, bits}, model == 0});
+    }
+
+    return out;
+  }
+
+  uint64_t ShaderCache::PackId() const
+  {
+    return pack_.count() ? XXH3_64bits(&pack_.at(0), size_t(pack_.count()) * sizeof(pack::Entry)) : 0;
+  }
+
   const ShaderCache::Override *ShaderCache::FindOverride(uint64_t hash) const
   {
     auto it = overrides_.find(hash);
@@ -667,6 +733,7 @@ namespace sst::native
 
     std::unique_lock lock(entries_mutex_);
     objects_[guest_object] = entry;
+    bind_version_.fetch_add(1, std::memory_order_acq_rel);
   }
 
   ShaderEntry *ShaderCache::FindObject(uint32_t guest_object) const

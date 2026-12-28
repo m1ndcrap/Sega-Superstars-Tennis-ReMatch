@@ -5,6 +5,7 @@
 #include <sst_translate.h>
 
 #include "gpu/native/shader_pack.h"
+#include "shader_slim.h"
 
 #include <xxhash.h>
 
@@ -17,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstring>
@@ -70,6 +72,269 @@ namespace
         return true;
 
     return false;
+  }
+
+  // The containers anywhere in a file, with no length in front of them: the models (.cog in RESOURCE.PAC) and the game's program hold theirs that way. The header has to add up (checked against every shader known)
+  uint32_t EmbeddedContainerSize(const uint8_t *p, size_t avail)
+  {
+    const uint32_t len = pack::ContainerSize(p, avail);
+
+    if (!len)
+      return 0;
+
+    const uint32_t virt = pack::ReadBE32(p + 4), phys = pack::ReadBE32(p + 8), constants = pack::ReadBE32(p + 0x10), shader = pack::ReadBE32(p + 0x18);
+
+    if (virt % 4 || phys % 4 || constants >= virt || pack::ReadBE32(p + 0x14) > virt || shader < 36 || shader % 4 || shader > virt - 8 || pack::ReadBE32(p + 0x1C) || pack::ReadBE32(p + 0x20))
+      return 0;
+
+    const uint64_t code = pack::ReadBE32(p + shader), bytes = pack::ReadBE32(p + shader + 4);
+
+    if (!bytes || bytes % 12 || code + bytes > phys)
+      return 0;
+
+    // The constant table: { size, 28, creator, version, count, first entry, ... }, each entry 20 bytes and starting with where its name is
+    if (constants < 36 || uint64_t(constants) + 32 > virt)
+      return 0;
+
+    const uint8_t *table = p + constants + 4;
+    const uint64_t table_size = pack::ReadBE32(p + constants), count = pack::ReadBE32(table + 12), first = pack::ReadBE32(table + 16);
+
+    if (table_size < 28 || constants + 4 + table_size > virt || pack::ReadBE32(table) != 28 || pack::ReadBE32(table + 4) >= table_size || pack::ReadBE32(table + 8) < 0xFFFE0000u || count > 256 || first + 20 * count > table_size)
+      return 0;
+
+    for (uint64_t i = 0; i < count; ++i)
+    {
+      const uint32_t name = pack::ReadBE32(table + first + 20 * i);
+
+      if (!name || name >= table_size || table[name] < 32 || table[name] > 126)
+        return 0;
+    }
+
+    return len;
+  }
+
+  // Calls fn(container, size) for each of them. The file is read in pieces (RESOURCE.PAC is large)
+  template <class Fn>
+  bool ForEachEmbedded(const uint8_t *data, size_t size, size_t &pos, bool last, Fn &&fn)
+  {
+    constexpr size_t kMaxContainer = 1u << 20;
+
+    while (pos + 36 <= size)
+    {
+      const auto *at = static_cast<const uint8_t *>(std::memchr(data + pos, 0x10, size - pos - 35));
+
+      if (!at)
+      {
+        pos = size - 35;
+        break;
+      }
+
+      pos = size_t(at - data);
+
+      if (at[1] != 0x2A || at[2] != 0x11)
+      {
+        ++pos;
+        continue;
+      }
+
+      // Might go on past this piece
+      if (!last && size - pos < kMaxContainer)
+        return false;
+
+      const uint32_t len = EmbeddedContainerSize(at, size - pos);
+
+      if (len)
+        fn(at, len);
+
+      ++pos;
+    }
+
+    return true;
+  }
+
+  template <class Fn>
+  bool ScanEmbedded(const fs::path &path, Fn &&fn, size_t piece = 64u << 20)
+  {
+    std::ifstream in(path, std::ios::binary);
+
+    if (!in)
+      return false;
+
+    std::vector<uint8_t> buffer;
+    size_t kept = 0;
+
+    for (;;)
+    {
+      buffer.resize(kept + piece);
+      in.read(reinterpret_cast<char *>(buffer.data() + kept), std::streamsize(piece));
+      const size_t got = size_t(in.gcount()), size = kept + got;
+      const bool last = got < piece;
+      size_t pos = 0;
+      ForEachEmbedded(buffer.data(), size, pos, last, fn);
+
+      if (last)
+        return in.eof();
+
+      pos = std::min(pos, size);
+      kept = size - pos;
+      std::memmove(buffer.data(), buffer.data() + pos, kept);
+    }
+  }
+
+  // AES-128 decryption, for the game's program (default.xex)
+  class Aes128
+  {
+  public:
+    explicit Aes128(const uint8_t *key)
+    {
+      uint8_t p = 1, q = 1;
+
+      do
+      {
+        p = uint8_t(p ^ (p << 1) ^ (p & 0x80 ? 0x1B : 0));
+        q ^= uint8_t(q << 1);
+        q ^= uint8_t(q << 2);
+        q ^= uint8_t(q << 4);
+
+        if (q & 0x80)
+          q ^= 0x09;
+
+        const auto rot = [&](int n)
+        { return uint8_t(q << n | q >> (8 - n)); };
+        sbox_[p] = uint8_t(q ^ rot(1) ^ rot(2) ^ rot(3) ^ rot(4) ^ 0x63);
+      } while (p != 1);
+
+      sbox_[0] = 0x63;
+
+      for (int i = 0; i < 256; ++i)
+        inverse_[sbox_[i]] = uint8_t(i);
+
+      for (int i = 0; i < 256; ++i)
+        for (int m = 0; m < 4; ++m)
+          mul_[m][i] = Mul(uint8_t(i), std::array<uint8_t, 4>{14, 11, 13, 9}[size_t(m)]);
+
+      std::memcpy(round_, key, 16);
+      uint8_t rcon = 1;
+
+      for (int i = 16; i < 176; i += 4)
+      {
+        uint8_t t[4] = {round_[i - 4], round_[i - 3], round_[i - 2], round_[i - 1]};
+
+        if (i % 16 == 0)
+        {
+          const uint8_t first = t[0];
+          t[0] = uint8_t(sbox_[t[1]] ^ rcon), t[1] = sbox_[t[2]], t[2] = sbox_[t[3]], t[3] = sbox_[first];
+          rcon = Mul(rcon, 2);
+        }
+
+        for (int k = 0; k < 4; ++k)
+          round_[i + k] = uint8_t(round_[i - 16 + k] ^ t[k]);
+      }
+    }
+
+    void Decrypt(const uint8_t *in, uint8_t *out) const
+    {
+      uint8_t s[16], t[16];
+
+      for (int i = 0; i < 16; ++i)
+        s[i] = uint8_t(in[i] ^ round_[160 + i]);
+
+      for (int r = 9; r >= 0; --r)
+      {
+        for (int c = 0; c < 4; ++c)
+          for (int k = 0; k < 4; ++k)
+            t[((c + k) % 4) * 4 + k] = inverse_[s[c * 4 + k]];
+
+        for (int i = 0; i < 16; ++i)
+          t[i] ^= round_[r * 16 + i];
+
+        for (int c = 0; c < 16; c += 4)
+          for (int k = 0; k < 4; ++k)
+            s[c + k] = r ? uint8_t(mul_[0][t[c + k]] ^ mul_[1][t[c + (k + 1) % 4]] ^ mul_[2][t[c + (k + 2) % 4]] ^ mul_[3][t[c + (k + 3) % 4]]) : t[c + k];
+      }
+
+      std::memcpy(out, s, 16);
+    }
+
+  private:
+    static uint8_t Mul(uint8_t a, uint8_t b)
+    {
+      uint8_t r = 0;
+
+      for (; b; b >>= 1, a = uint8_t(a << 1 ^ (a & 0x80 ? 0x1B : 0)))
+        if (b & 1)
+          r ^= a;
+
+      return r;
+    }
+
+    uint8_t sbox_[256] = {}, inverse_[256] = {}, mul_[4][256] = {}, round_[176] = {};
+  };
+
+  // The program inside an XEX2 file (retail key, "basic" or no compression, as this game's), empty when it is something else
+  std::vector<uint8_t> LoadXex(const fs::path &path)
+  {
+    const std::vector<uint8_t> file = ReadFile(path);
+    std::vector<uint8_t> image;
+    const auto be = [&](size_t at) -> uint32_t
+    { return at + 4 <= file.size() ? pack::ReadBE32(file.data() + at) : 0; };
+
+    if (file.size() < 0x18 || std::memcmp(file.data(), "XEX2", 4) != 0)
+      return image;
+
+    const size_t start = be(8), security = be(0x10);
+    size_t format = 0;
+
+    for (uint32_t i = 0, n = std::min(be(0x14), 256u); i < n; ++i)
+      if (be(0x18 + i * 8) == 0x3FF)
+        format = be(0x1C + i * 8);
+
+    if (!format || format + 8 > file.size() || start >= file.size() || security + 0x160 > file.size())
+      return image;
+
+    const uint32_t size = be(format), kinds = be(format + 4);
+    std::vector<uint8_t> body(file.begin() + std::ptrdiff_t(start), file.end());
+
+    if (kinds >> 16) // encrypted: the file's key, itself encrypted with the console's, then CBC
+    {
+      static constexpr uint8_t kRetail[16] = {0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3, 0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91};
+      uint8_t key[16], previous[16] = {}, next[16];
+      Aes128(kRetail).Decrypt(file.data() + security + 0x150, key);
+      const Aes128 aes(key);
+
+      for (size_t at = 0; at + 16 <= body.size(); at += 16)
+      {
+        std::memcpy(next, &body[at], 16);
+        aes.Decrypt(next, &body[at]);
+
+        for (int i = 0; i < 16; ++i)
+          body[at + size_t(i)] ^= previous[i];
+
+        std::memcpy(previous, next, 16);
+      }
+    }
+
+    if ((kinds & 0xFFFF) == 0)
+      return body;
+
+    if ((kinds & 0xFFFF) != 1 || size < 8)
+      return image;
+
+    size_t from = 0;
+
+    for (uint32_t i = 0; i < (size - 8) / 8; ++i)
+    {
+      const size_t bytes = be(format + 8 + i * 8), zeros = be(format + 12 + i * 8);
+
+      if (from + bytes > body.size() || image.size() + bytes + zeros > (64u << 20))
+        return {};
+
+      image.insert(image.end(), body.begin() + std::ptrdiff_t(from), body.begin() + std::ptrdiff_t(from + bytes));
+      image.resize(image.size() + zeros);
+      from += bytes;
+    }
+
+    return image;
   }
 
   struct Shader
@@ -242,7 +507,8 @@ int main(int argc, char **argv)
       }
     }
 
-    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b)
+              { return a.first < b.first; });
     fs::create_directories(opt.out.parent_path(), ec);
     std::ofstream o(opt.out, std::ios::binary);
     const uint32_t count = uint32_t(out.size());
@@ -265,7 +531,40 @@ int main(int argc, char **argv)
   std::map<uint64_t, Shader> shaders;
   uint32_t files = 0, found = 0, memexport = 0;
 
-  auto scan = [&](const fs::path &root, bool code_cache_only)
+  // Where each was found first: the game's ShaderCache, its models (RESOURCE.PAC), its program, or only among the saved ones
+  enum Source
+  {
+    kCache,
+    kModels,
+    kProgram,
+    kSaved
+  };
+
+  uint32_t fresh[4] = {};
+  std::vector<uint64_t> only_saved;
+
+  const auto add = [&](const uint8_t *c, uint32_t len, Source from)
+  {
+    ++found;
+
+    if (pack::ReadBE32(c) & 0x10)
+    { // memory-export vertex shader: run on the CPU, never translated
+      ++memexport;
+      return;
+    }
+
+    const uint64_t hash = XXH3_64bits(c, len);
+
+    if (shaders.try_emplace(hash, Shader{hash, std::vector<uint8_t>(c, c + len)}).second)
+    {
+      ++fresh[from];
+
+      if (from == kSaved)
+        only_saved.push_back(hash);
+    }
+  };
+
+  const auto scan = [&](const fs::path &root, bool game)
   {
     std::error_code ec;
 
@@ -275,34 +574,55 @@ int main(int argc, char **argv)
       return;
     }
 
+    std::vector<fs::path> caches, archives, programs;
+
     for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
     {
       if (!it->is_regular_file(ec))
         continue;
 
-      const std::string name = Lower(it->path().filename().string());
+      const std::string name = Lower(it->path().filename().string()), extension = Lower(it->path().extension().string());
 
-      if (Lower(it->path().extension().string()) != ".bin")
-        continue;
+      if (extension == ".bin" && (!game || name.find("code_cache") != std::string::npos))
+        caches.push_back(it->path());
+      else if (game && (extension == ".pac" || extension == ".cog"))
+        archives.push_back(it->path());
+      else if (game && name == "default.xex")
+        programs.push_back(it->path());
+    }
 
-      if (code_cache_only && name.find("code_cache") == std::string::npos)
-        continue;
-
-      const auto data = ReadFile(it->path());
+    for (const auto &p : caches)
+    {
+      const auto data = ReadFile(p);
       ++files;
       pack::ForEachContainer(data.data(), data.size(), [&](const uint8_t *c, uint32_t len)
-                             {
-                               ++found;
-
-                               if (pack::ReadBE32(c) & 0x10)
-                               { // memory-export vertex shader: run on the CPU, never translated
-                                 ++memexport;
-                                 return;
-                               }
-
-                               const uint64_t hash = XXH3_64bits(c, len);
-                               shaders.try_emplace(hash, Shader{hash, std::vector<uint8_t>(c, c + len)}); });
+                             { add(c, len, game ? kCache : kSaved); });
     }
+
+    for (const auto &p : archives)
+    {
+      ++files;
+
+      if (!ScanEmbedded(p, [&](const uint8_t *c, uint32_t len)
+                        { add(c, len, kModels); }))
+        std::fprintf(stderr, "sst_shader_bake: warning: %s could not be read to the end\n", p.string().c_str());
+    }
+
+    for (const auto &p : programs)
+    {
+      const auto image = LoadXex(p);
+      size_t pos = 0;
+      ++files;
+
+      if (image.empty())
+        std::fprintf(stderr, "sst_shader_bake: warning: %s is not a program this tool can open\n", p.string().c_str());
+      else
+        ForEachEmbedded(image.data(), image.size(), pos, true, [&](const uint8_t *c, uint32_t len)
+                        { add(c, len, kProgram); });
+    }
+
+    if (game && archives.empty())
+      std::fprintf(stderr, "sst_shader_bake: warning: no RESOURCE.PAC under %s: the models' shaders are missing\n", root.string().c_str());
   };
 
   for (const auto &g : opt.game)
@@ -313,16 +633,25 @@ int main(int argc, char **argv)
 
   if (shaders.empty())
   {
-    std::fprintf(stderr, "sst_shader_bake: no shader containers found (looked for *code_cache*.bin under the game folder)\n");
+    std::fprintf(stderr, "sst_shader_bake: no shader containers found (looked for *code_cache*.bin, RESOURCE.PAC and default.xex under the game folder)\n");
     return 1;
   }
 
+  std::printf("sst_shader_bake: from the game's files: %u shaders in the ShaderCache, %u more in the models, %u more in the program; %u more saved while playing\n", fresh[kCache], fresh[kModels], fresh[kProgram], fresh[kSaved]);
   std::printf("sst_shader_bake: %zu unique shaders (%u containers in %u files, %u memory-export skipped)\n", shaders.size(), found, files, memexport);
 
   if (!opt.work.empty())
   {
     std::error_code ec;
     fs::create_directories(opt.work, ec);
+    std::ofstream saved(opt.work / "only_saved_while_playing.txt");
+
+    for (const uint64_t h : only_saved)
+    {
+      char line[24];
+      std::snprintf(line, sizeof(line), "%016llX\n", (unsigned long long)h);
+      saved << line;
+    }
   }
 
   std::vector<const Shader *> list;
@@ -334,7 +663,8 @@ int main(int argc, char **argv)
   std::mutex mutex;
   std::vector<Result> results;
   std::atomic<size_t> next{0};
-  std::atomic<uint32_t> compiled{0}, reused{0}, failed{0}, unsigned_dxil{0}, done{0};
+  std::atomic<uint32_t> compiled{0}, reused{0}, failed{0}, unsigned_dxil{0}, done{0}, slimmed{0};
+  std::atomic<uint64_t> slim_steps{0};
 
   auto work = [&]
   {
@@ -455,6 +785,13 @@ int main(int argc, char **argv)
 
               std::fprintf(stderr, "sst_shader_bake: %016llX variant %u: DXC failed: %s\n", (unsigned long long)s.hash, spec, errors.c_str());
             }
+          }
+
+          // (after the work cache, which keeps DXC's own output)
+          if (sst::slim::Stats t; opt.spirv && opt.fast && !r.dxil.empty() && sst::slim::Slim(r.dxil, &t))
+          {
+            ++slimmed;
+            slim_steps += t.total();
           }
 
           local.push_back(std::move(r));
@@ -607,5 +944,9 @@ int main(int argc, char **argv)
 
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("sst_shader_bake: %zu variants of %zu shaders (%u compiled, %u reused, %u failed), %.1f MB of %s, %.1f MB packed -> %s in %.1f s\n", results.size(), list.size(), compiled.load(), reused.load(), failed.load(), double(dxil_bytes) / (1 << 20), opt.spirv ? "SPIR-V" : "DXIL", double(file.size()) / (1 << 20), opt.out.string().c_str(), s);
+
+  if (opt.spirv && opt.fast)
+    std::printf("sst_shader_bake: lighting maths shortened in %u of them (%llu places)\n", slimmed.load(), (unsigned long long)slim_steps.load());
+
   return 0;
 }

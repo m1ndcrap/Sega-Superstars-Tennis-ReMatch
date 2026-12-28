@@ -144,6 +144,7 @@ namespace sst::native::pack
 
     bool empty() const { return count_ == 0; }
     uint32_t count() const { return count_; }
+    const Entry &at(uint32_t i) const { return entries_[i]; }
 
     // Entry for (hash, spec), or nullptr
     const Entry *Find(uint64_t hash, uint32_t spec) const

@@ -100,6 +100,10 @@ namespace sst::native
     std::atomic<uint32_t> spec_mask{0};                 // spec-constant bits the shader reads (after variant 0)
     std::atomic<bool> translated{false};                // spec_mask valid
 
+    // The render thread's: what it worked out from the shader (-1 / null: not yet)
+    mutable int32_t render_constant_bytes = -1, render_constant_chunks = -1;
+    mutable const void *render_texture_usage = nullptr;
+
     std::mutex variants_mutex;
     std::unordered_map<uint32_t, std::unique_ptr<ShaderVariant>> variants; // by spec value
   };
@@ -121,11 +125,21 @@ namespace sst::native
     void BindObject(uint32_t guest_object, ShaderEntry *entry);
     ShaderEntry *FindObject(uint32_t guest_object) const;
 
+    // Changes with every BindObject
+    uint32_t bind_version() const { return bind_version_.load(std::memory_order_acquire); }
+
     // Variant for 'spec' (masked to the bits the shader uses): from the embedded pack when baked, else queued. nullptr while not ready or failed. `urgent` moves it to the front of the compile queue
     const ShaderVariant *GetVariant(ShaderEntry *entry, uint32_t spec, bool urgent = false);
 
     // Logs a one-line summary of the work done so far
     void LogStats(const char *when) const;
+
+    // False: this shader is not in the pack and can't be compiled here (phones have no compiler), so draws using it would be left out. Any thread
+    bool CanDraw(const uint8_t *container, uint32_t size) const;
+
+    // Every shader of the SPIR-V pack with the values of its specialization constant draws can ask for; true: a vertex shader
+    std::vector<std::pair<gfx::ShaderCode, bool>> PackShaders() const;
+    uint64_t PackId() const;
 
     // <exe>/cache (the containers / spirv folders' parent)
     std::filesystem::path cache_root() const { return containers_dir_.parent_path(); }
@@ -152,11 +166,13 @@ namespace sst::native
     std::filesystem::path cache_dir_;
     bool fast_ = false;                    // SHADER PRECISION: FAST (sst_fast_shaders at startup, and the exe has the fast pack)
     uint32_t version_ = 0;                 // disk cache version: pack::CacheVersion(fast_)
+    bool no_compiler_ = false;             // DXC isn't there (phones): only shaders in the pack are drawn
     std::filesystem::path containers_dir_; // <exe>/cache/containers: shaders missing from the pack, for the next build to bake
 
     mutable std::shared_mutex entries_mutex_;
     std::unordered_map<uint64_t, std::unique_ptr<ShaderEntry>> entries_;
     std::unordered_map<uint32_t, ShaderEntry *> objects_;
+    std::atomic<uint32_t> bind_version_{1};
 
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;

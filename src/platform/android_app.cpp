@@ -1,7 +1,10 @@
 // Android: the phone, its big CPU cores, thread priorities and the Java activity's services
 
+#include <map>
+#include <cerrno>
 #include <cstring>
 #include "platform/android_app.h"
+#include "platform/android_profile.h"
 
 #include "platform/cvars.h"
 #include "platform/paths.h"
@@ -30,9 +33,10 @@
 #include <unordered_map>
 #include <vector>
 
+SST_CVAR(bool, android_free_threads, true, "Android: no thread is tied to a core (the hot ones only get a higher priority; shader and pipeline compiling stays off the big cores)");
 SST_CVAR(int32_t, android_helpers_little, -1, "Android: helper threads (morph / memexport workers, vertex decoding, pipeline and shader workers, the GPU progress thread) stay off the big cores so the game's and the render thread have them; -1 = when the phone has 2 big cores or fewer, 0 = never, 1 = always");
 SST_CVAR(bool, android_perf_hint, true, "Android 13+: tell the system's power manager (ADPF performance hints) how long each game frame's work took against 1/60 s, so it raises the CPU clocks when frames run long");
-SST_CVAR(int32_t, android_own_core, -1, "Android: the render thread and the game's rendering thread each get a big core of their own, so a wake-up of one never lands on the other's core and takes turns with it (run 009: the game thread ran only 57% of its frame); -1 = when the phone has 2 or more big cores, 0 = never (both on all big cores), 1 = always");
+SST_CVAR(int32_t, android_own_core, -1, "Android: the render thread and the game's rendering thread each get a big core of their own, so a wake-up of one never lands on the other's core and takes turns with it; -1 = when the phone has 2 or more big cores, 0 = never (both on all big cores), 1 = always");
 SST_CVAR(bool, android_big_cores, true, "Android: the game's rendering thread and the render thread stay on the phone's big CPU cores (Snapdragon 845: cpu4-7); false leaves them to the scheduler");
 
 namespace sst::android
@@ -162,7 +166,14 @@ namespace sst::android
   {
     RaiseCurrentThreadPriority(-4, what);
     RegisterHotThread();
+    profile::StartThread(what);
     const uint64_t big = BigCores();
+
+    if (sst::cvars::android_free_threads.Get())
+    {
+      REXLOG_INFO("[sst-android] {} thread: not tied to a core (sst_android_free_threads)", what);
+      return;
+    }
 
     if (!big || !sst::cvars::android_big_cores.Get())
       return;
@@ -306,12 +317,148 @@ namespace sst::android
     std::atomic<uint32_t> g_render_frames{0};
   }
 
+  void ApplyThreadPlan(int plan)
+  {
+    struct Own
+    {
+      int nice = 0;
+      cpu_set_t cores;
+      int applied = 0;
+    };
+
+    static std::mutex s_mutex;
+    static std::map<int32_t, Own> s_threads;
+    static int s_logged = -1;
+    std::lock_guard lock(s_mutex);
+    std::vector<int32_t> hot;
+    {
+      std::lock_guard hot_lock(g_hot_mutex);
+      hot = g_hot_tids;
+    }
+
+    const uint64_t big = BigCores();
+    const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
+    DIR *dir = opendir("/proc/self/task");
+
+    if (!dir)
+      return;
+
+    int raised = 0, lowered = 0, moved = 0, refused = 0;
+    std::map<int32_t, Own> seen;
+
+    while (const dirent *e = readdir(dir))
+    {
+      const int32_t tid = std::atoi(e->d_name);
+
+      if (tid <= 0)
+        continue;
+
+      Own own;
+
+      if (const auto it = s_threads.find(tid); it != s_threads.end())
+        own = it->second;
+      else
+      {
+        errno = 0;
+        own.nice = getpriority(PRIO_PROCESS, id_t(tid));
+
+        if (errno || sched_getaffinity(tid, sizeof(own.cores), &own.cores) != 0)
+          continue; // (gone)
+
+        // Made by a hot thread under plan 1 or 2: its priority inherited
+        if (own.nice == -10)
+          own.nice = -4;
+      }
+
+      const bool is_hot = std::find(hot.begin(), hot.end(), tid) != hot.end();
+
+      // As it set itself up: nothing touched under plan 0 all along
+      if (plan != own.applied || plan != 0)
+      {
+        // -4: only the hot threads set it, the rest have it from the thread that made them. Below that: the vblank, the audio
+        const bool critical = !is_hot && own.nice < -4;
+        const int want = plan == 0 || critical ? own.nice : is_hot       ? -10
+                                                        : own.nice == -4 ? 0
+                                                                         : own.nice;
+        const int now = getpriority(PRIO_PROCESS, id_t(tid));
+
+        // The pipeline threads change their own as they go
+        if (now != want && (is_hot || own.nice == -4))
+        {
+          if (setpriority(PRIO_PROCESS, id_t(tid), want) != 0)
+            ++refused;
+          else
+            ++(want < now ? raised : lowered);
+        }
+
+        cpu_set_t cores = own.cores;
+
+        if (plan == 2 && !is_hot && !critical && big)
+        {
+          CPU_ZERO(&cores);
+
+          for (unsigned i = 0; i < n; ++i)
+            if (!(big >> i & 1) && CPU_ISSET(i, &own.cores))
+              CPU_SET(i, &cores);
+
+          if (!CPU_COUNT(&cores))
+            cores = own.cores;
+        }
+
+        cpu_set_t current;
+
+        if (sched_getaffinity(tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &cores))
+        {
+          if (sched_setaffinity(tid, sizeof(cores), &cores) != 0)
+            ++refused;
+          else
+            ++moved;
+        }
+
+        own.applied = plan;
+      }
+
+      seen.emplace(tid, own);
+    }
+
+    closedir(dir);
+    s_threads = std::move(seen);
+
+    if (!(s_logged >= 0 && (s_logged >> plan & 1)) || refused)
+    {
+      s_logged = (s_logged < 0 ? 0 : s_logged) | 1 << plan;
+      static int s_lines = 0;
+
+      if (s_lines++ < 12)
+        REXLOG_INFO("[sst-android] thread plan {}: {} threads, {} raised, {} lowered, {} given other cores, {} refused", plan, s_threads.size(), raised, lowered, moved, refused);
+    }
+  }
+
+  void AnyCoreThread()
+  {
+    const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
+    cpu_set_t set;
+    CPU_ZERO(&set);
+
+    for (unsigned i = 0; i < n; ++i)
+      CPU_SET(i, &set);
+
+    sched_setaffinity(0, sizeof(set), &set);
+    setpriority(PRIO_PROCESS, 0, 6);
+  }
+
   void HelperThread(const char *what)
   {
     const uint64_t big = BigCores();
     const int32_t mode = sst::cvars::android_helpers_little.Get();
     const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
     const uint64_t all = n >= 64 ? ~0ull : (1ull << n) - 1;
+
+    // Long compiles, which nothing in the frame waits for, still leave the big cores alone
+    const bool compiles = std::strcmp(what, "pipeline") == 0 || std::strcmp(what, "shader") == 0;
+
+    if (!compiles && sst::cvars::android_free_threads.Get())
+      return;
 
     if (!big || mode == 0 || (mode < 0 && std::popcount(big) > 2) || !(all & ~big))
       return;
@@ -473,11 +620,158 @@ namespace sst::android
 
       if (!top.empty())
         REXLOG_INFO("[sst-android] busiest threads (CPU per game frame, the core they last ran on): {}", top);
+
+      profile::Report();
     }
+  }
+
+  namespace
+  {
+    // The clocks the hot cores and the GPU ran at, sampled about once a second: a warm phone, or one saving power, lowers them long before the thermal state says so
+    struct Clocks
+    {
+      struct Row
+      {
+        std::string label, now_path, cap_path;
+        double scale = 1, sum = 0;
+        long low = 0, cap_low = 0, top = 0;
+        unsigned count = 0;
+      };
+
+      std::vector<Row> rows;
+      bool ready = false;
+
+      static long Read(const std::string &path)
+      {
+        long v = -1;
+
+        if (FILE *f = path.empty() ? nullptr : std::fopen(path.c_str(), "r"))
+        {
+          if (std::fscanf(f, "%ld", &v) != 1)
+            v = -1;
+
+          std::fclose(f);
+        }
+
+        return v;
+      }
+
+      void Init()
+      {
+        ready = true;
+        const uint64_t big = BigCores();
+        const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
+        auto cpu = [&](unsigned i, const char *what)
+        {
+          const std::string dir = std::format("/sys/devices/system/cpu/cpu{}/cpufreq/", i);
+          Row r;
+          r.label = std::format("{} (cpu{})", what, i);
+          r.now_path = dir + "scaling_cur_freq";
+          r.cap_path = dir + "scaling_max_freq";
+          r.scale = 1e-3;
+          r.top = Read(dir + "cpuinfo_max_freq");
+
+          if (Read(r.now_path) > 0)
+            rows.push_back(r);
+        };
+
+        cpu(big ? unsigned(63 - std::countl_zero(big)) : n - 1, "big cores");
+
+        if (big && !(big & 1))
+          cpu(0, "small cores");
+
+        for (const char *path : {"/sys/class/kgsl/kgsl-3d0/gpuclk", "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"})
+        {
+          if (Read(path) > 0)
+          {
+            Row r;
+            r.label = "GPU";
+            r.now_path = path;
+            r.cap_path = "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq";
+            r.scale = 1e-6;
+            r.top = Read("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
+            rows.push_back(r);
+            break;
+          }
+        }
+
+        if (rows.empty())
+          REXLOG_INFO("[sst-android] clocks: this device doesn't let apps read them");
+      }
+
+      void Sample()
+      {
+        if (!ready)
+          Init();
+
+        for (Row &r : rows)
+        {
+          const long now = Read(r.now_path), cap = Read(r.cap_path);
+
+          if (now <= 0)
+            continue;
+
+          r.sum += double(now);
+          r.low = r.count ? std::min(r.low, now) : now;
+
+          if (cap > 0)
+            r.cap_low = r.cap_low ? std::min(r.cap_low, cap) : cap;
+
+          ++r.count;
+        }
+      }
+
+      void Log()
+      {
+        std::string text;
+
+        for (Row &r : rows)
+        {
+          if (!r.count)
+            continue;
+
+          text += std::format("{}{} {:.0f} MHz avg, {:.0f} lowest", text.empty() ? "" : "; ", r.label, r.sum / r.count * r.scale, double(r.low) * r.scale);
+
+          if (r.top > 0)
+            text += std::format(" of {:.0f}", double(r.top) * r.scale);
+
+          if (r.cap_low > 0 && r.top > 0 && r.cap_low < r.top)
+            text += std::format(" (the system allowed {:.0f})", double(r.cap_low) * r.scale);
+
+          r.sum = 0;
+          r.count = 0;
+          r.low = r.cap_low = 0;
+        }
+
+        // Thermal headroom (Android 12+): 1.0 is where the system starts to throttle hard
+        using Acquire = void *(*)();
+        using Headroom = float (*)(void *, int);
+        static void *lib = dlopen("libandroid.so", RTLD_NOW);
+        static auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
+        static auto headroom = lib ? reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom")) : nullptr;
+        static void *manager = acquire && headroom ? acquire() : nullptr;
+
+        if (manager)
+        {
+          if (const float h = headroom(manager, 0); h == h && h > 0) // (NaN: not supported)
+            text += std::format("{}heat {:.2f} of 1.00", text.empty() ? "" : "; ", h);
+        }
+
+        if (!text.empty())
+          REXLOG_INFO("[sst-android] clocks: {}", text);
+      }
+    };
+
+    Clocks g_clocks; // The game's rendering thread only
   }
 
   void GameFrameDone()
   {
+    static unsigned clock_frames = 0;
+
+    if (++clock_frames % 60 == 0)
+      g_clocks.Sample();
+
     const int64_t cpu_ns = g_game_clock.Tick();
 
     if (cpu_ns > 0)
@@ -497,6 +791,7 @@ namespace sst::android
       REXLOG_INFO("[sst-android] thread load per frame: game thread {:.2f} ms on a CPU of {:.2f} ms ({:.0f}%), render thread {:.2f} ms of {:.2f} ms ({:.0f}%) - the rest waiting, or ready but not running",
                   g_game_clock.cpu_ms / f, g_game_clock.wall_ms / f, 100.0 * g_game_clock.cpu_ms / std::max(1e-6, g_game_clock.wall_ms), rc, rw, 100.0 * rc / std::max(1e-6, rw));
       ThreadCensus(f);
+      g_clocks.Log();
       g_game_clock.cpu_ms = g_game_clock.wall_ms = 0;
       g_game_clock.frames = 0;
     }

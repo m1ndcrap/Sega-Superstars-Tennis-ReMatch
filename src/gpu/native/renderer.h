@@ -10,10 +10,13 @@
 #include <condition_variable>
 #include <mutex>
 #include <string>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "gpu/native/front_cache.h"
 #include "gpu/native/gfx/gfx.h"
 #include "gpu/native/memexport.h"
 #include "gpu/native/model_lod.h"
@@ -91,6 +94,17 @@ namespace sst::native
     void Draw(const uint8_t *base, const DrawCall &call);
     void EndFrame(); // Swap
 
+    // The render thread: EndFrame leaves the wait for the GPU's previous frame to it, for after the game has been let go
+    void DeferWait() { wait_deferred_ = true; }
+    bool WaitsAfter() const;
+    void WaitPreviousFrame();
+
+    // For late_frames.h: the last frame's
+    double last_gpu_wait_ms() const { return last_gpu_wait_ms_; }
+    double last_gpu_frame_ms() const { return last_gpu_frame_ms_; }
+    double morph_wait_ms() const { return stats_.memexport_wait_ms; }
+    uint64_t draws() const { return stats_.draws; }
+
     // Game-thread copies of volatile texture data for this frame (native.cpp): physical [begin, end). Dropped at EndFrame
     void AddTextureSnapshot(uint32_t begin, uint32_t end, const uint8_t *data);
 
@@ -114,6 +128,9 @@ namespace sst::native
     // Render-target trace (--sst_native_rt_trace / F10): one frame's passes, clears, resolves and other events, logged at the frame's end
     void TraceEvent(const uint8_t *base, uint32_t device, const std::string &what);
     void LogStats(uint64_t frame);
+
+    // Render thread: the game created this shader
+    void PrepareShader(ShaderEntry *entry);
     uint64_t frames() const { return submitted_; }
 
     // Commands run on a separate render thread (perf log wording only)
@@ -122,6 +139,9 @@ namespace sst::native
     // sst graphics driver (command-processor thread)
     gfx::Texture *Acquire(uint32_t *slot, uint32_t *width, uint32_t *height);
     void Release(uint32_t slot);
+
+    // The DXGI format of the texture Acquire gave for this slot (it stays while the slot is held)
+    uint32_t OutputFormat(uint32_t slot) const { return slot < kOutputs ? output_format_[slot] : 0; }
 
     // Loading hold (game thread, after each Swap): a loading / arrival frame missing compiling pipelines isn't shown and the game waits here (up to sst_native_loading_hold_s): a longer load instead of missing materials
     void HoldForPipelines();
@@ -263,6 +283,37 @@ namespace sst::native
     };
 
     std::unordered_map<uint64_t, PassCost> pass_costs_;
+
+    // Diagnostics: the 3D scene's draws of a sampled frame timed one by one, and their pixels past the depth test counted; grouped by pixel shader, model file and state for the log
+    struct DrawMark
+    {
+      uint32_t mark;   // its timestamp: pass_marks_ index
+      uint32_t sample; // its pixel count (~0: none)
+      uint64_t ps = 0;
+      uint32_t model = 0; // ModelFileId
+      uint8_t state = 0;  // 1 blended, 2 alpha-tested, 4 writes depth, 8 skinned, 16 no depth test
+      uint32_t triangles = 0;
+    };
+
+    struct DrawCost
+    {
+      double ms = 0, order = 0;
+      uint64_t draws = 0, pixels = 0, triangles = 0;
+    };
+
+    static constexpr uint32_t kDrawMarkLimit = kPassMarks - 32;
+    gfx::TimestampPoolRef draw_samples_;
+    gfx::BufferRef draw_samples_readback_;
+    std::array<std::vector<DrawMark>, kSlots> draw_marks_;
+    std::array<uint32_t, kSlots> draw_samples_used_{};
+    std::array<uint32_t, kSlots> draw_pixels_{}; // the scene target's size in pixels
+    std::map<std::tuple<uint64_t, uint32_t, uint8_t>, DrawCost> draw_costs_;
+    uint64_t draw_cost_frames_ = 0, draw_screen_pixels_ = 0;
+    std::unordered_map<uint64_t, std::array<float, 96>> draw_constants_; // by pixel shader: the constants of a sampled draw (lights, fog: which of them do nothing)
+    std::unordered_set<uint64_t> draw_constants_logged_;
+    bool draw_sample_frame_ = false;
+    void ReadDrawCosts(uint32_t slot, const uint64_t *times);
+    void LogDrawCosts();
     uint64_t pass_frames_ = 0;
     void MarkPass(uint32_t rt, uint32_t w, uint32_t h, uint8_t kind);
     gfx::BufferRef timestamp_readback_;
@@ -280,11 +331,9 @@ namespace sst::native
 
     // Bytes of the constant file a shader reads: up to its highest register, or everything with relative addressing. Cached per entry
     uint32_t ConstantBytes(const ShaderEntry *entry);
-    std::unordered_map<const ShaderEntry *, uint32_t> constant_bytes_;
 
     // Float constant chunks the shader reads (bit i = c[16i .. 16i+15]; all 16 if unknown or relatively addressed), for the game thread
     uint32_t ConstantChunkMask(const ShaderEntry *entry);
-    std::unordered_map<const ShaderEntry *, uint32_t> constant_chunks_;
 
     // ConstantUse keys already published with this mask (saves a global lock per draw)
     std::unordered_map<uint64_t, uint32_t> constant_use_published_;
@@ -345,6 +394,17 @@ namespace sst::native
     D3D12_RESOURCE_STATES geo_state_ = D3D12_RESOURCE_STATE_COMMON;
     bool geo_failed_ = false;
     std::unordered_map<uint64_t, GeoEntry> geo_entries_;
+    FrontCache<GeoEntry, 16384> geo_front_;
+
+    GeoEntry &GeoFind(uint64_t key)
+    {
+      if (GeoEntry *e = geo_front_.Find(key))
+        return *e;
+
+      GeoEntry &e = geo_entries_[key];
+      geo_front_.Put(key, &e);
+      return e;
+    }
 
     bool CreateDescriptorsAndPlaceholders();
 
@@ -529,7 +589,15 @@ namespace sst::native
     std::unordered_map<uint64_t, MorphDecoded> morph_decoded_;
     std::vector<MemexportWrite> memexport_writes_;
     uint64_t morph_frame_id_ = ~0ull, memexport_write_seq_ = 0;
+#if defined(__aarch64__)
+#if defined(__ANDROID__)
+    static constexpr uint32_t kParallelDecodeMin = 3072; // The helpers may use the big cores: android_free_threads. ~75 ns a vertex, so from about 0.2 ms a draw
+#else
+    static constexpr uint32_t kParallelDecodeMin = 8192; // vertex_simd.h: waking other cores costs more than a small draw
+#endif
+#else
     static constexpr uint32_t kParallelDecodeMin = 1024;
+#endif
     void *measure_hash_state_ = nullptr; // (xxhash.h's XXH3_state_t)
     void CheckVsPositions(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count, uint32_t stream0, bool reads_morph, const float *host, uint32_t host_inputs);
 
@@ -568,6 +636,9 @@ namespace sst::native
       // Known to hold one value everywhere (a whole clear, nothing drawn since): its resolves clear their destination instead of copying. Colour: RGBA; depth: [0] = z (stencil not tracked)
       bool uniform = false;
       float uniform_value[4] = {};
+
+      // Its picture went to the screen with its texture (native_present_swap): whoever uses the target before clearing it whole gets the picture back first
+      bool swapped_out = false;
     };
 
     struct ResolvedTexture
@@ -710,6 +781,7 @@ namespace sst::native
 
     // Draw: one step per function (renderer_draw.cpp), each filling in the draw's DrawContext (draw_context.h); false = not drawn
     struct DrawContext;
+    bool MarkDraw(const DrawContext &d, uint32_t pixels);
     void PublishLeftOut(DrawContext &d, bool skinned); // shadow_skip.h
     // The superstar transformation's backdrop: > 1 = scale this draw up evenly about the screen's centre (renderer_backdrop.cpp)
     float BackdropScale(DrawContext &d);
@@ -778,7 +850,8 @@ namespace sst::native
     // The final bloom image is stored at the frame's size with a smooth upscale (sst_native_bloom_smooth), so the game's bilinear magnification doesn't band
     bool bloom_small_seen_ = false;
     std::unordered_set<uint32_t> bloom_final_pages_, bloom_early_pages_;
-    std::unordered_set<uint64_t> solid_vs_; // vertex shaders that drew solid geometry into the 3D scene this frame (FringeDepthPass)
+    std::array<uint64_t, 256> solid_seen_{}; // The ones just put in, by their low bits
+    std::unordered_set<uint64_t> solid_vs_;  // vertex shaders that drew solid geometry into the 3D scene this frame (FringeDepthPass)
     void FringeDepthPass(DrawContext &d);
     bool shadows_off_ = false;                             // no shadow map at all (CHAR SHADOWS and COURT SHADOWS both off)
     bool char_shadows_off_ = false;                        // SHADOWS OFF: skinned casters (characters, NPCs) left out of the shadow map
@@ -855,6 +928,7 @@ namespace sst::native
       uint32_t retries = 0; // (state 4: a morph snapshot without a shape, built again)
     };
     std::unordered_map<uint64_t, LodEntry> lod_entries_;
+    FrontCache<LodEntry, 4096> lod_front_;
     std::unique_ptr<model_lod::Builder> lod_builder_;
     uint32_t lod_file_loads_ = ~0u, lod_budget_used_ = 0, lod_logged_ = 0;
     uint64_t lod_frame_ = ~0ull;
@@ -884,6 +958,17 @@ namespace sst::native
 
     // Output ring (handed to the sst graphics driver) + depth
     std::array<gfx::TextureRef, kOutputs> outputs_;
+    // Vulkan, native_present_swap: the present gives the game's finished target to the output slot and takes the slot's texture for the next frame, instead of copying one into the other. The render-target view (an index as Rtv() / RtRtv() give)
+    // and SRV slot go with the texture, so views of frames in flight stay as they are. Slots hold 8-bit textures while that is possible (output_format_)
+    std::array<uint32_t, kOutputs> output_view_{}, output_srv_{};
+    std::array<uint32_t, kOutputs> output_format_{}; // DXGI
+    bool present_swap_wanted_ = false, present_swap_off_ = false;
+    uint32_t present_swap_misses_ = 0;  // frames copied although trading textures was wanted
+    int present_swap_from_ = -1;        // the slot that got the target last
+    uint32_t present_swap_refills_ = 0; // times the old picture was needed after all
+    uint32_t OutRtv() const { return output_view_[target_]; }
+    bool SwapPresent(HostRT &rt);
+    void RefillSwapped(HostRT &rt);
     std::array<uint64_t, kOutputs> output_seq_{}; // frame sequence held (0 = none)
     gfx::TextureRef depth_;
 
@@ -901,7 +986,9 @@ namespace sst::native
     uint64_t submitted_ = 0;
     bool recording_ = false;
     uint32_t frame_res_ = 0; // index into frames_
-    uint32_t target_ = 0;    // output slot being rendered
+    bool wait_deferred_ = false;
+    double last_gpu_wait_ms_ = 0, last_gpu_frame_ms_ = 0;
+    uint32_t target_ = 0; // output slot being rendered
 
     // Guest physical ranges written by memexport draws not run on the CPU this frame (--sst_native_memexport=false or failure); draws fetching from them are skipped
     std::vector<std::pair<uint32_t, uint32_t>> memexport_ranges_;
@@ -1040,6 +1127,15 @@ namespace sst::native
     };
 
     std::unordered_map<uint32_t, ResolvedObject> resolved_objects_;
+
+    struct ResolvedSlot
+    {
+      uint64_t frame = UINT64_MAX;
+      uint32_t object = 0, ucode = 0, binds = 0;
+      ShaderEntry *entry = nullptr;
+    };
+
+    std::array<ResolvedSlot, 1024> resolved_slots_{};
     std::vector<uint32_t> check_ucode_, check_indices_;
     std::vector<float> check_constants_, check_positions_;
 
@@ -1057,6 +1153,14 @@ namespace sst::native
     double frame_remade_wait_ms_ = 0;     // this frame's waiting for those
     static constexpr double kRemadeWaitMs = 50;
     void EvictPipelines();
+    // Pipelines linked from shaders compiled on their own (gfx::Device::LinkPipeline), and their whole versions on the way
+    void StartPipelineWorkers();
+    void OptimisePipeline(uint64_t hash, const struct PipelineJob &job);
+    void SwapOptimised();
+    std::vector<std::shared_ptr<PipelineJob>> optimising_;
+    std::unordered_set<const ShaderVariant *> prepared_;
+    uint64_t pipelines_optimised_ = 0, links_ = 0;
+    double link_ms_ = 0, link_max_ms_ = 0;
     std::unordered_set<uint64_t> failed_pipelines_;
     struct PipelineWorkers;
     std::unique_ptr<PipelineWorkers> pipeline_workers_;
@@ -1111,6 +1215,7 @@ namespace sst::native
       uint64_t textured_draws = 0, texture_placeholders = 0, shadow_placeholders = 0, skip_texture_wait = 0;
       uint64_t constants_uploaded = 0, constants_reused = 0;
       uint64_t resolves = 0, resolves_logged = 0;
+      uint64_t present_swaps = 0; // frames whose target went to the screen itself
       uint64_t resolves_done = 0, resolves_skipped = 0, rects_converted = 0, host_rts = 0, presented_from_resolve = 0, resolves_merged = 0, front_copies_skipped = 0, front_copies_run_late = 0, uniform_copies = 0, uniform_copies_skipped = 0, uniform_clears_skipped = 0, scene_direct = 0, scene_direct_swaps = 0, scene_direct_copies = 0;
       uint64_t glow_depth_fills = 0;
       uint64_t shimmer_occluded = 0; // (After Burner heat shimmer draws given the scene depth)

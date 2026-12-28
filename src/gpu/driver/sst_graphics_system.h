@@ -132,12 +132,13 @@ namespace sst::gpu
     // Vulkan frame copying with per-slot command buffers and fences
     bool SetupVulkan();
     void ShutdownVulkan();
-    bool RefreshVulkan(rex::gpu::Presenter::GuestOutputRefreshContext &context, VkImage native_frame, uint32_t width, uint32_t height);
+    bool RefreshVulkan(rex::gpu::Presenter::GuestOutputRefreshContext &context, VkImage native_frame, uint32_t width, uint32_t height, bool eight_bits);
 
     std::array<VkCommandPool, kFramesInFlight> vk_pools_{};
     std::array<VkCommandBuffer, kFramesInFlight> vk_buffers_{};
     std::array<VkFence, kFramesInFlight> vk_fences_{};
     PFN_vkCmdCopyImage vk_copy_image_ = nullptr;
+    PFN_vkCmdBlitImage vk_blit_image_ = nullptr; // a frame of 8 bits a channel into the presenter's 10-bit image
 #endif
 
 #if defined(_WIN32)
@@ -174,6 +175,7 @@ namespace sst::gpu
     void *image = nullptr; // ID3D12Resource, VkImage, or MTLTexture
     uint32_t slot = 0, width = 0, height = 0;
     uint32_t aspect_x = 16, aspect_y = 9;
+    uint32_t format = 0; // DXGI (FrameSource::format)
     std::unique_lock<std::mutex> lock;
   };
 

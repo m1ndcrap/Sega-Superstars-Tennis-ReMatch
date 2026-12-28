@@ -5,6 +5,7 @@
 #include "game/court_data.h"
 #include "game/mode.h"
 #include "gpu/native/guest_memory.h"
+#include "gpu/native/object_cull.h"
 
 #include "platform/cvars.h"
 #include <rex/logging/log_category.h>
@@ -25,9 +26,10 @@
 
 SST_CVAR(bool, shadow_skip, true, "Battery: shadow casters the renderer leaves out (SHADOWS LOW / MEDIUM: the court's) aren't issued at all - dropped before capture and before D3D's own draw, and an engine object draw that issued only those is skipped whole the next time");
 SST_CVAR(bool, shadow_skip_objects, true, "Battery, with sst_shadow_skip: skip the engine's whole object draw (its constants, matrices, streams) when it issued only left-out court casters last time");
-SST_CVAR(bool, shadow_skip_skinned_objects, true, "Battery, with sst_shadow_skip_objects: also skip whole the object draws that issued only left-out skinned casters (the crowd with SHADOWS LOW, OutRun's crowd, tree pieces) - log 400: ~1100 such calls a frame at Spring Valley, ~0.8 ms of the game thread");
+SST_CVAR(bool, shadow_skip_skinned_objects, true, "Battery, with sst_shadow_skip_objects: also skip whole the object draws that issued only left-out skinned casters (the crowd with SHADOWS LOW, OutRun's crowd, tree pieces)");
 SST_CVAR(bool, shadow_skip_d3d, true, "Battery, with sst_shadow_skip: a dropped draw skips D3D's own DrawIndexedVertices too (the command buffer it writes isn't drawn by the native renderer)");
-SST_CVAR(bool, crowd_cull, true, "Battery: the engine's skinned-object draws (crowds, animated scenery) get the view test its static ones have - wholly off the screen, not drawn (log 399: half of Spring Valley's crowd)");
+SST_CVAR(bool, crowd_cull, true, "Battery: the engine's skinned-object draws (crowds, animated scenery) get the view test its static ones have - wholly off the screen, not drawn");
+SST_CVAR(bool, object_cull, true, "Before the engine's object draw: skip it when every mesh is outside the view. The engine finds that out itself, but builds the view's planes for each object first");
 SST_CVAR(double, crowd_cull_margin, 1.5, "Battery, sst_crowd_cull: the object's bounding sphere's radius is taken this many times larger for the test (its animation may reach past the sphere it was given)");
 SST_CVAR_DECLARE(int32_t, shadow_quality);
 
@@ -127,6 +129,7 @@ namespace sst::native::shadow_skip
     KeyTable<8192> g_objects; // Skipped objects (game thread)
 
     std::atomic<uint32_t> g_device{0}, g_shadow_rt0{0}, g_shadow_target{0}, g_shadow_depth{0};
+    std::atomic<uint64_t> g_outside{0}, g_outside_asked{0};
     std::atomic<uint64_t> g_cull_ns{0}, g_cull_checked{0}, g_cull_culled{0}, g_cull_shadow_pass{0}, g_cull_other{0};
 
     // Guest addresses from sub_8212B550 / 8212B6E8: render globals (sphere transform +36), camera, identity matrix and frustum
@@ -143,7 +146,7 @@ namespace sst::native::shadow_skip
       uint64_t key = 0;
       uint32_t dropped = 0, dropped_skinned = 0, kept = 0;
       std::chrono::steady_clock::time_point t0;
-      bool tracked = false;
+      bool tracked = false, timed = false;
     };
 
     constexpr int kMaxDepth = 8;
@@ -225,7 +228,12 @@ namespace sst::native::shadow_skip
     Frame &f = t_frames[t_depth++];
     f = {};
     f.fn = fn;
-    f.t0 = std::chrono::steady_clock::now();
+    static thread_local uint32_t t_calls = 0;
+    f.timed = (++t_calls & 15) == 0; // (one in 16: the clock is read twice)
+
+    if (f.timed)
+      f.t0 = std::chrono::steady_clock::now();
+
     f.tracked = true;
     g_object_calls.fetch_add(1, std::memory_order_relaxed);
     const uint32_t device = g_device.load(std::memory_order_relaxed);
@@ -281,7 +289,7 @@ namespace sst::native::shadow_skip
     if (!f.tracked)
       return;
 
-    const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - f.t0).count());
+    const uint64_t ns = f.timed ? 16 * uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - f.t0).count()) : 0;
     const uint32_t shadow_rt0 = g_shadow_rt0.load(std::memory_order_relaxed);
 
     // Time only outermost object draws, grouped by target
@@ -324,6 +332,25 @@ namespace sst::native::shadow_skip
   {
     g_shadow_target.store(rt0, std::memory_order_relaxed);
     g_shadow_depth.store(depth, std::memory_order_relaxed);
+  }
+
+  bool WhollyOutside(const PPCContext &ctx, uint8_t *base)
+  {
+    const uint32_t obj = ctx.r3.u32;
+
+    if (!sst::cvars::object_cull.Get() || obj < 0x40000000u || (obj & 3))
+      return false;
+
+    static thread_local object_cull::ViewProjection view;
+    const auto ptr = [base](uint32_t a)
+    { return base + a + rex::memory::detail::PhysicalHostOffset(a); };
+    g_outside_asked.fetch_add(1, std::memory_order_relaxed);
+
+    if (!object_cull::Outside(obj, view, ptr))
+      return false;
+
+    g_outside.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   bool OutsideView(PPCContext &ctx, uint8_t *base)
@@ -443,6 +470,8 @@ namespace sst::native::shadow_skip
                                   Enabled() ? "on" : "off", dropped, skinned, checked, calls, skipped, published, double(sns) * 1e-9, sc, double(ons) * 1e-9, oc);
     out += std::format("\n[sst-native]   skinned objects (crowds, animated scenery) view-tested ({}): {} tested ({:.3f} s of the game thread for the tests), {} wholly off the screen and not drawn; not tested: {} in the shadow map's pass, {} on the engine's other path", sst::cvars::crowd_cull.Get() ? std::format("on, radius x{:.2f}", sst::cvars::crowd_cull_margin.Get()) : std::string("off"), cull_checked, double(cull_ns) * 1e-9, culled, cull_shadow, cull_other);
 
+    const uint64_t asked = g_outside_asked.exchange(0), outside = g_outside.exchange(0);
+    out += std::format("\n[sst-native]   engine objects checked before their draw (sst_object_cull {}): {} of {} wholly outside, left out", sst::cvars::object_cull.Get() ? "on" : "off", outside, asked);
     return out;
   }
 }

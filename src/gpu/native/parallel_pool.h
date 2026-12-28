@@ -51,17 +51,26 @@ namespace sst::native
         job_ = &fn;
         job_parts_ = parts;
         next_.store(0);
-        remaining_ = parts;
+        remaining_.store(parts, std::memory_order_relaxed);
         ++generation_;
       }
 
       wake_.notify_all();
       Work(fn, parts);
+
+      // The last pieces take a few microseconds; sleeping and being woken takes longer
+      for (int i = 0; i < 2000 && remaining_.load(std::memory_order_acquire); ++i)
+      {
+#if defined(__aarch64__)
+        __asm__ __volatile__("isb");
+#endif
+      }
+
       std::unique_lock lock(mutex_);
 
       // Wait for all parts and workers to finish before starting another job
       done_.wait(lock, [&]
-                 { return remaining_ == 0 && active_ == 0; });
+                 { return remaining_.load(std::memory_order_acquire) == 0 && active_ == 0; });
       job_ = nullptr;
     }
 
@@ -71,10 +80,12 @@ namespace sst::native
       for (uint32_t part; (part = next_.fetch_add(1)) < parts;)
       {
         fn(part);
-        std::lock_guard lock(mutex_);
 
-        if (--remaining_ == 0)
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        {
+          std::lock_guard lock(mutex_);
           done_.notify_all();
+        }
       }
     }
 
@@ -116,7 +127,8 @@ namespace sst::native
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     const std::function<void(uint32_t)> *job_ = nullptr;
-    uint32_t job_parts_ = 0, remaining_ = 0, active_ = 0;
+    uint32_t job_parts_ = 0, active_ = 0;
+    std::atomic<uint32_t> remaining_{0};
     std::atomic<uint32_t> next_{0};
     uint64_t generation_ = 0;
     bool quit_ = false;
