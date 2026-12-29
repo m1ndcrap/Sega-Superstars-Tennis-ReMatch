@@ -132,12 +132,13 @@ namespace sst::gpu
     // Vulkan frame copying with per-slot command buffers and fences
     bool SetupVulkan();
     void ShutdownVulkan();
-    bool RefreshVulkan(rex::gpu::Presenter::GuestOutputRefreshContext &context, VkImage native_frame, uint32_t width, uint32_t height);
+    bool RefreshVulkan(rex::gpu::Presenter::GuestOutputRefreshContext &context, VkImage native_frame, uint32_t width, uint32_t height, bool eight_bits);
 
     std::array<VkCommandPool, kFramesInFlight> vk_pools_{};
     std::array<VkCommandBuffer, kFramesInFlight> vk_buffers_{};
     std::array<VkFence, kFramesInFlight> vk_fences_{};
     PFN_vkCmdCopyImage vk_copy_image_ = nullptr;
+    PFN_vkCmdBlitImage vk_blit_image_ = nullptr; // a frame of 8 bits a channel into the presenter's 10-bit image
 #endif
 
 #if defined(_WIN32)
@@ -157,14 +158,11 @@ namespace sst::gpu
     std::mutex present_mutex_;
     std::condition_variable present_cv_;
     bool present_pending_ = false, present_quit_ = false;
-    uint32_t presents_coalesced_ = 0; // swaps that came while the previous one was still waiting to be presented
 
     // Swap pacing stats every 600 swaps: vblank intervals, frame timing, and swap duration
     uint64_t last_swap_ticks_ = 0;
     uint32_t swaps_ = 0, swaps_multi_vblank_ = 0, swaps_late_phase_ = 0;
     double phase_sum_ms_ = 0, phase_max_ms_ = 0, issue_sum_ms_ = 0, issue_max_ms_ = 0;
-    // "presenting" split: getting the native frame, the copy's fence wait and submit, and the presenter's own work (its submit, swapchain acquire, paint, present)
-    double split_frame_ms_ = 0, split_frame_max_ = 0, split_fence_ms_ = 0, split_fence_max_ = 0, split_submit_ms_ = 0, split_submit_max_ = 0, split_paint_ms_ = 0, split_paint_max_ = 0;
   };
 
   // Native frame with source locked until release
@@ -173,6 +171,7 @@ namespace sst::gpu
     void *image = nullptr; // ID3D12Resource, VkImage, or MTLTexture
     uint32_t slot = 0, width = 0, height = 0;
     uint32_t aspect_x = 16, aspect_y = 9;
+    uint32_t format = 0; // DXGI (FrameSource::format)
     std::unique_lock<std::mutex> lock;
   };
 

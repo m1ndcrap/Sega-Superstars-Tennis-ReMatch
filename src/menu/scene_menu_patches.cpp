@@ -57,10 +57,10 @@ namespace sst::menu::scene_files
     return std::clamp(hud::ShiftFor(CameraAspect()) / 0.109f, 0.0f, 1.0f);
   }
 
-  // Phone swoosh horizontal offset. A screen without the extra width (16:10) no longer moves it further right (0.03 in a9 and 0.01 in a10 opened a gap at the panel's top; the 10% smaller labels clear it)
+  // Phone swoosh horizontal offset
   float SwooshDx()
   {
-    return float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05)) + 0.0f * (1.0f - PhoneRoom());
+    return float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05));
   }
 
   // The labels' row scissors reach this much further right: the labels' own extra shift (0.045 on 16:10) on top
@@ -79,8 +79,7 @@ namespace sst::menu::scene_files
   void ShiftSwoosh(Scene &s);
 
   void ZoomMainMenu(Scene &s)
-  {
-    ShiftSwoosh(s);
+  {    ShiftSwoosh(s);
     // (10% smaller on a screen without a phone's extra width, so TOURNAMENT / ONLINE PLAY clear the swoosh)
     const float zoom = std::max(1.0f, float(std::clamp(sst::cvars::main_menu_zoom.Get(), 1.0, 1.4)) * (1.0f - 0.10f * (1.0f - PhoneRoom())));
     Bytes d, r;
@@ -97,7 +96,7 @@ namespace sst::menu::scene_files
     error.clear();
     int moved = 0;
 
-    if (!s.ReplaceIfFits(scenes::ShiftObjects(s.Dat(), s.dat_size, s.Rel(), s.rel_size, {kMainMenuBall}, -MainMenuTextDx(), d, r, error, moved), d, r, error))
+    if (!s.ReplaceIfFits(scenes::ShiftObjects(s.Dat(), s.dat_size, s.Rel(), s.rel_size, {kMainMenuBall, 0x84467194u}, -MainMenuTextDx(), d, r, error, moved), d, r, error))
       REXLOG_ERROR("[sst-menu] sstmainmenu.dat: the cursor's ball not moved ({})", error.empty() ? std::string("too large") : error);
 
     error.clear();

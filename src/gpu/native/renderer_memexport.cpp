@@ -129,6 +129,8 @@ namespace sst::native
       streams[stream_count++] = {(d[0] << 2) & 0x1FFFFFFFu, (d[3] & 0x7FFFFF) * (element ? element : 16), format, d[2] & 7};
     }
 
+    NoteMorphSource(memexport_ucode_.data(), dwords, memexport_constants_.data(), fetch);
+
     // (decoded morph output reused within the frame is no longer good where this writes)
     if (morph_frame_id_ != submitted_)
     {
@@ -189,6 +191,13 @@ namespace sst::native
     std::memcpy(job->loops, loops, sizeof(loops));
     std::memcpy(job->fetch, fetch, sizeof(fetch));
     job->indices.assign(memexport_indices_.begin(), memexport_indices_.begin() + call.count);
+    job->write_count = stream_count < 4 ? stream_count : 0; // (4: there may be more)
+
+    for (uint32_t i = 0; i < stream_count; ++i)
+    {
+      job->writes[i][0] = streams[i].begin;
+      job->writes[i][1] = streams[i].size;
+    }
 
     if (key)
     {

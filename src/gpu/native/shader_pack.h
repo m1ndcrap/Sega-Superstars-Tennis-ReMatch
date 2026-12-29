@@ -64,6 +64,10 @@ namespace sst::native::pack
   inline constexpr uint32_t kRuntimeSpecBitsVS = 0;
   inline constexpr uint32_t kRuntimeSpecBitsPS = 1u << 1; // sst::xenos::kSpecAlphaTest
 
+  // SPIR-V only, on top of those. DXIL reads g_SstFlat instead
+  inline constexpr uint32_t kSpecFlat = 1u << 2; // sst::xenos::kSpecFlat
+  inline constexpr uint32_t kSpecSoft = 1u << 3; // sst::xenos::kSpecSoft
+
   inline uint32_t RuntimeSpecBits(bool pixel) { return pixel ? kRuntimeSpecBitsPS : kRuntimeSpecBitsVS; }
 
   // Pack layout (little-endian, host):
@@ -144,6 +148,7 @@ namespace sst::native::pack
 
     bool empty() const { return count_ == 0; }
     uint32_t count() const { return count_; }
+    const Entry &at(uint32_t i) const { return entries_[i]; }
 
     // Entry for (hash, spec), or nullptr
     const Entry *Find(uint64_t hash, uint32_t spec) const

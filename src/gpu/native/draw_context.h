@@ -80,6 +80,9 @@ namespace sst::native
     uint32_t index_endian = 0, ib_first = 0; // (model_lod: the index swap mode, and where call.start's index sits in ib_src)
     GeoEntry *ientry = nullptr;              // geometry cache entry of the index data
     uint64_t ihash = 0;
+    void *lod = nullptr; // Renderer::LodEntry whose indices the draw will use (FindLod)
+    bool lod_looked = false;
+    bool flat = false; // no highlights, no reflections (FlatMaterial)
     bool index_hit = false;
 
     // Vertex data: each stream's guest (or game-thread copy) source
@@ -106,6 +109,8 @@ namespace sst::native
     bool draw_indexed = false;
     gfx::GpuAddress vsc_gpu = 0, psc_gpu = 0, shared_gpu = 0;
     const uint8_t *shared_cpu = nullptr;
+    uint32_t loose_quads = 0; // quads of a converted QUADLIST drawn with loose_gpu's constants instead of shared_gpu's
+    gfx::GpuAddress loose_gpu = 0;
     float half_x = 0, half_y = 0; // half-pixel offset (F9 capture)
   };
 }

@@ -871,6 +871,11 @@ namespace sst::native
   }
 
   // Checks on decoded morph-output vertices (--sst_native_diagnostics, --sst_native_check_vs), late writes (--sst_native_check_late_writes), early indexed draws, --sst_native_trace_vs. `host`: the decoded vertices
+  bool Renderer::DebugReadsVertices()
+  {
+    return sst::cvars::native_diagnostics.Get() || sst::cvars::native_check_vs.Get() || sst::cvars::native_check_vs_all.Get();
+  }
+
   void Renderer::DebugAfterVertexDecode(DrawContext &d, const uint8_t *host)
   {
     const uint8_t *base = d.base;

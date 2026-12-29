@@ -65,6 +65,9 @@ namespace sst::gpu
 
     frame.image = g_source.acquire(g_source.user, &frame.slot, &frame.width, &frame.height);
 
+    if (frame.image && g_source.format)
+      frame.format = g_source.format(g_source.user, frame.slot);
+
     if (g_source.display_aspect)
       g_source.display_aspect(g_source.user, &frame.aspect_x, &frame.aspect_y);
 

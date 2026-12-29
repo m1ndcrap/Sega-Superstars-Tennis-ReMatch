@@ -136,6 +136,10 @@ namespace rex::gpu::vulkan
     if (get_physical_device_properties2_supported)
     {
       REX_VK_STRUCT_EXTENSION(EXT_memory_budget)
+
+      // The native renderer: shader stages compiled ahead of time, linked when a draw needs them
+      REX_VK_STRUCT_EXTENSION(KHR_pipeline_library)
+      REX_VK_STRUCT_EXTENSION(EXT_graphics_pipeline_library)
     }
 
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0))
@@ -275,8 +279,19 @@ namespace rex::gpu::vulkan
     auto properties_ext_custom_border_color = objects::BuildStructure<VkPhysicalDeviceCustomBorderColorPropertiesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT);
     VulkanFeatures<VkPhysicalDeviceRobustness2FeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT> features_ext_robustness2;
 
+    VulkanFeatures<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT> features_ext_graphics_pipeline_library;
+    auto properties_ext_graphics_pipeline_library = objects::BuildStructure<VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT);
+    const bool pipeline_library = device->extensions_.ext_KHR_pipeline_library && device->extensions_.ext_EXT_graphics_pipeline_library;
+
     if (get_physical_device_properties2_supported)
     {
+      if (pipeline_library)
+      {
+        features_ext_graphics_pipeline_library.Link(supported_features_2, device_create_info);
+        properties_ext_graphics_pipeline_library.pNext = properties_2.pNext;
+        properties_2.pNext = &properties_ext_graphics_pipeline_library;
+      }
+
       if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0))
       {
         features_1_2.Link(supported_features_2, device_create_info);
@@ -728,6 +743,12 @@ namespace rex::gpu::vulkan
       {
         REX_VK_FEATURE_2(features_ext_robustness2, nullDescriptor)
       }
+    }
+
+    if (pipeline_library)
+    {
+      REX_VK_FEATURE_2(features_ext_graphics_pipeline_library, graphicsPipelineLibrary)
+      REX_VK_PROPERTY_2(properties_ext_graphics_pipeline_library, graphicsPipelineLibraryFastLinking)
     }
 
 #undef REX_VK_LIMIT

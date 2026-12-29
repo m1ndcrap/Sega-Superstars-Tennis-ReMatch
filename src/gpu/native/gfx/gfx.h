@@ -279,6 +279,18 @@ namespace sst::gfx
     virtual PipelineRef CreatePipeline(const PipelineDesc &desc, int32_t *error = nullptr) = 0;
     virtual std::unique_ptr<PipelineCache> OpenPipelineCache(const std::filesystem::path &path) = 0;
 
+    // Precompile shader stages using Vulkan pipeline libraries. Initialize once on a single thread.
+    virtual bool OpenShaderHalves(const std::filesystem::path & /*path*/) { return false; }
+
+    // Compiles one shader into that cache; keep: also held ready for LinkPipeline
+    virtual bool PrepareShader(const ShaderCode & /*code*/, bool /*vertex*/, bool /*keep*/) { return false; }
+
+    // A pipeline from two prepared shaders, in well under a millisecond. build: compile a missing one here; otherwise null when one isn't ready
+    virtual PipelineRef LinkPipeline(const PipelineDesc & /*desc*/, bool /*build*/) { return nullptr; }
+
+    // That cache (null: none): Save() and FileBytes()
+    virtual PipelineCache *ShaderHalvesCache() { return nullptr; }
+
     // Timestamps (null: unsupported)
     virtual TimestampPoolRef CreateTimestampPool(uint32_t count) = 0;
     virtual uint64_t TimestampFrequency() = 0;

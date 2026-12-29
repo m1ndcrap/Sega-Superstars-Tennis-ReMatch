@@ -37,12 +37,12 @@ namespace sst::native
 
   const Renderer::TextureUsage &Renderer::GetTextureUsage(const ShaderEntry *entry)
   {
-    auto [it, fresh] = texture_usage_.try_emplace(entry);
+    if (entry->render_texture_usage)
+      return *static_cast<const TextureUsage *>(entry->render_texture_usage);
 
-    if (!fresh)
-      return it->second;
-
-    TextureUsage &u = it->second;
+    TextureUsage &u = texture_usage_.try_emplace(entry).first->second;
+    u = {};
+    entry->render_texture_usage = &u;
     const std::vector<uint8_t> &ct = entry->container;
 
     auto ct32 = [&](size_t at) -> uint32_t

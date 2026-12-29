@@ -233,6 +233,7 @@ if(WIN32 OR SST_NATIVE_POSIX)
     src/gpu/native/shader_cache.cpp
     src/gpu/native/vertex_format.cpp
     src/gpu/native/memexport.cpp
+    src/gpu/native/memexport_blend.cpp
     src/gpu/native/memexport_gpu.cpp
     src/gpu/native/cpu_shader.cpp
     src/gpu/native/ucode_analysis.cpp
@@ -296,6 +297,8 @@ elseif(SST_NATIVE_ANDROID)
   # SDL's Java activity loads libSDL3.so, then libmain.so, and calls its SDL_main (main.cpp includes SDL_main.h)
   add_library(sst_rematch SHARED ${SSTREMATCH_SOURCES})
   set_target_properties(sst_rematch PROPERTIES OUTPUT_NAME main)
+  # The game's functions call each other directly: as exported functions of a shared library they went through its call table
+  target_link_options(sst_rematch PRIVATE -Wl,-Bsymbolic-functions)
 else()
   add_executable(sst_rematch ${SSTREMATCH_SOURCES})
 endif()
@@ -1214,7 +1217,7 @@ endif()
 # Android: libandroid / liblog, and libadrenotools, which loads a Mesa Turnip driver in place of the phone's own Qualcomm one when that one lacks what the renderer needs (the Pixel 3's stops at Vulkan 1.1).
 # Its hook libraries (libhook_impl.so, libmain_hook.so, ...) must sit in the APK's native library folder, so they are built next to libmain.so
 if(SST_NATIVE_ANDROID)
-  target_link_libraries(sst_rematch PRIVATE android log z)
+  target_link_libraries(sst_rematch PRIVATE android log mediandk z)
   set(SST_ADRENOTOOLS_DIR "" CACHE PATH "Android: a libadrenotools checkout with its linkernsbypass submodule (default: fetched from GitHub at the pinned commit)")
 
   if(SST_ADRENOTOOLS_DIR)

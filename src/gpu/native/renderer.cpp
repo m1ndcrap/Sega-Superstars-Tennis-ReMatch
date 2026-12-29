@@ -28,14 +28,24 @@ SST_CVAR(bool, native_gpu_one_ahead, true, "Native renderer: before submitting a
 #else
 SST_CVAR(bool, native_gpu_one_ahead, false, "Native renderer: before submitting a frame, wait until the GPU has finished the previous one, so at most one frame is queued ahead of the GPU and the presenter's copy and paint are not stuck behind several frames (GPU latency); false: up to three frames queued");
 #endif
+SST_CVAR(bool, native_gpu_wait_after_submit, true, "With sst_native_gpu_one_ahead: hand the frame to the GPU first, then wait for the previous one, so the GPU goes straight on to the next frame. false = wait first (the GPU idles for a moment every frame)");
 SST_CVAR(bool, native_memexport, true, "Native renderer: run memory-export (morph) vertex shaders on the CPU so characters' faces and morphing meshes appear");
 SST_CVAR(bool, native_present_queue, true, "Native renderer (render thread): show every frame once, in order, keeping one in reserve after a late frame (smooth, ~1 frame more latency). false = always show the newest frame");
 SST_CVAR(bool, native_geo_copy_at_end, true, "Native renderer: geometry stored in the cache this frame is copied into it at the frame's end, all together (not one copy in the middle of the drawing each - every one breaks the GPU's render pass)");
 SST_CVAR(bool, native_upload_prepass, true, "Native renderer: the frame's texture uploads are recorded apart and run before its drawing, in the same submission (not one copy in the middle of the drawing each - every one breaks the GPU's render pass)");
 SST_CVAR(bool, native_morph_reuse, true, "Native renderer: morph output (skinned characters) decoded once a frame and reused by later draws of the same vertices (shadow map, scene), unless a memexport wrote there since");
+SST_CVAR(bool, native_direct_blend, true, "Native renderer: the game's blend shape shaders run as plain code on the CPU instead of through the shader interpreter (same result, compared now and then; memexport_blend.h)");
+SST_CVAR(bool, native_decode_used_only, true, "Native renderer: of a morphing mesh drawn with a lighter index buffer (MODEL DETAIL LOW), only the vertices that one uses are decoded");
 SST_CVAR(bool, native_parallel_decode, true, "Native renderer: decode the vertices of big draws (1024+) on several threads (render thread time)");
 SST_CVAR(bool, native_ui_fit_3d_verdict, true, "Native renderer: a vertex shader whose big draws in a target measured 3D 64 times and never flat is measured for the UI fit only every 32nd draw after (CPU load)");
 SST_CVAR(bool, native_ui_fit_cache, true, "Native renderer: keep UI-fit measurements by shader, constants and vertex bytes, so an unchanged draw isn't run on the CPU again each frame (CPU load); false: measured every time");
+#if defined(__ANDROID__)
+SST_CVAR(bool, native_shader_halves, true, "Native renderer (Vulkan drivers with VK_EXT_graphics_pipeline_library, such as Turnip): compile each shader on its own when the game creates it, and link two of them at a draw in under a millisecond, instead of compiling the pair at its first draw while the game waits. false = as before");
+#else
+SST_CVAR(bool, native_shader_halves, false, "Native renderer (Vulkan drivers with VK_EXT_graphics_pipeline_library): compile each shader on its own when the game creates it, and link two of them at a draw in under a millisecond, instead of compiling the pair at its first draw");
+#endif
+SST_CVAR(bool, native_prepare_all_shaders, true, "With sst_native_shader_halves: compile every shader of the shader pack in the background, once per install, so no court meets one for the first time. false = only those the game creates");
+SST_CVAR(bool, native_optimise_pipelines, true, "With sst_native_shader_halves: compile the whole pipeline in the background once its linked version draws, and use that instead (a little less work for the GPU). false = keep the linked ones");
 SST_CVAR(int32_t, native_loading_hold_s, 120, "Native renderer: for 15 s after a court comes on, hold the game while pipelines it just needed compile (the court comes on only once it is complete), up to this many seconds per court (at most 300); 0 = never (materials pop in instead)");
 SST_CVAR(int32_t, native_present_wait_ms, 4, "Native renderer: at a swap, wait up to this long for the render thread to finish a new frame before showing the previous one again (0 = never wait)");
 SST_CVAR(int32_t, native_geometry_cache_mb, 384, "Native renderer: video memory for decoded vertex / index data kept between frames (0 = decode every draw)");
@@ -43,7 +53,6 @@ SST_CVAR(int32_t, native_slow_frame_ms, 0, "Native renderer, debug: log any fram
 SST_CVAR(bool, native_geometry_watch, true, "Native renderer: trust cached geometry across frames while the write watch reports its guest pages unwritten (hashed again every 60 frames); false: hash every cached buffer once a frame as before");
 SST_CVAR(bool, native_pipeline_async, true, "Native renderer: create new pipelines on background threads (a draw whose pipeline isn't ready yet is skipped for those frames instead of stalling)");
 SST_CVAR(bool, native_pipeline_library, true, "Native renderer: keep created pipelines in cache/pipelines.bin so later runs load them instead of compiling");
-SST_CVAR(int32_t, native_rt_trace_auto, 1800, "Native renderer debug: trace one frame automatically once this many frames of the 3D scene have been drawn (0 = never)");
 SST_CVAR(int32_t, native_rt_trace, 0, "Native renderer debug: log the render-target passes, clears and resolves of this frame number (F10 traces the next frame)");
 SST_CVAR(bool, native_render_targets, true, "Native renderer: emulate render targets and resolves (shadows, bloom, post-processing). false = everything drawn straight into the output (the earlier mode, with --sst_native_rt choosing targets)");
 SST_CVAR(bool, native_memexport_async, true, "Native renderer: run memory-export (morph) shaders on a background thread; draws reading their output wait for them");
@@ -52,7 +61,12 @@ SST_CVAR(bool, native_memexport_cache, true, "Native renderer: skip a memory-exp
 SST_CVAR(bool, gpu_morph_prev, true, "Native renderer, --sst_gpu_memexport=frame (battery): a draw reading last frame's morph output (replays) reads it from that run's GPU output instead of putting the memexport on the CPU too for 30 s. false = as before");
 SST_CVAR(bool, gpu_memexport_cpu, false, "Native renderer, --sst_gpu_memexport=frame: run every memory-export shader on the CPU as well (normally only the sampled runs, for the comparison, and the ones the GPU can't do)");
 // D3D12 on NVIDIA and D3D12 / Vulkan on Intel UHD 630 matched the CPU. D3D12 / Vulkan probe at startup and fall back to CPU on errors over 1%.
+#if defined(__ANDROID__)
+// Adreno 619: the GPU is the limit there, and skinning on it cost ~1.7 ms a frame that the pass timings don't show; the small cores have room for it
+SST_CVAR(std::string, gpu_memexport, "off", "Native renderer: memory-export (morph / skinning) shaders on the GPU (Metal, D3D12, Vulkan). off; verify: the CPU still does the work, a sample of its runs is repeated on the GPU and the outputs compared (the log's \"memexport GPU check\" line) - on a kernel specialised to each shader where it can be; verify-generic: the same on the generic kernel only; frame: every run also on the GPU in the frame's pre-pass, sampled ones compared after the frame");
+#else
 SST_CVAR(std::string, gpu_memexport, "frame", "Native renderer: memory-export (morph / skinning) shaders on the GPU (Metal, D3D12, Vulkan). off; verify: the CPU still does the work, a sample of its runs is repeated on the GPU and the outputs compared (the log's \"memexport GPU check\" line) - on a kernel specialised to each shader where it can be; verify-generic: the same on the generic kernel only; frame: every run also on the GPU in the frame's pre-pass, sampled ones compared after the frame");
+#endif
 SST_CVAR(std::string, native_memexport_dump, "", "Native renderer debug: write the first few runs of each memory-export (morph) shader to this folder (microcode, constants, fetch constants, indices, input vertex data and the output) for offline benchmarking of the interpreter");
 SST_CVAR(int32_t, native_memexport_threads, -1, "Native renderer: extra threads for memory-export (morph) shaders; -1 = automatic (half the CPU threads minus one, at most 6)");
 SST_CVAR(bool, native_check_vs, false, "Native renderer debug: run the vertex shaders of face (morph) draws on the CPU too and log vertices that jump on screen while the mesh stays put");
@@ -88,10 +102,14 @@ SST_CVAR(double, model_lod_ratio_char, 0.25, "MODEL DETAIL LOW: the share of a c
 SST_CVAR(double, model_lod_error, 0.03, "MODEL DETAIL LOW: the most a character model's shape may move, relative to the size of the piece");
 SST_CVAR(double, model_lod_error_court, 0.005, "MODEL DETAIL: the most a court model's shape may move, relative to its size (court pieces are large)");
 SST_CVAR(int32_t, native_lod_budget, 60000, "MODEL DETAIL / weld: vertices a frame copied for the builder thread (a court's first frame has more; the rest wait)");
-SST_CVAR(bool, native_model_stats, true, "Native renderer (diagnostics): count the 3D scene's and the shadow maps' draws / vertices by the model file (.gog) they come from, in the log");
 SST_CVAR(bool, native_present_from_target, true, "Native renderer (battery): the present reads the game's finished frame target directly instead of the front-buffer copy the game makes of it - one full-screen copy fewer a frame. The copy still runs if anything else needs it");
 SST_CVAR(bool, native_scene_direct, true, "Native renderer (battery): the 3D scene's copy - the texture the frame's composite samples - not made; its draws sample the scene's target itself (kept at the frame's 720 lines for that), and the copy is made later only if the target changes in part while the copy may still be needed (otherwise the target hands its texture over to the copy)");
 SST_CVAR(bool, native_uniform_copies, true, "Native renderer (battery): a resolve whose source holds one value everywhere (VIDEO > BLOOM OFF's black glow targets, a depth cleared and copied before anything is drawn) clears its destination instead of copying - or does nothing when the destination holds that value already");
+#if defined(__ANDROID__)
+SST_CVAR(bool, native_present_swap, true, "Native renderer (Vulkan): the game's finished frame goes to the screen as it is - its target and the display's image trade places each frame - instead of being copied once more. With BLOOM off and BRIGHTNESS 50 only; needs sst_native_present_from_target");
+#else
+SST_CVAR(bool, native_present_swap, false, "Native renderer (Vulkan): the game's finished frame goes to the screen as it is - its target and the display's image trade places each frame - instead of being copied once more. With BLOOM off and BRIGHTNESS 50 only; needs sst_native_present_from_target");
+#endif
 SST_CVAR(bool, native_frame_16bit, true, "Native renderer: draw the game's final 8-bit image (the full-size target the 3D scene, bloom and UI are combined in) and its copies at 16 bits per channel, so bloom halos fade smoothly instead of in bands. false = 8 bits, as on the Xbox 360");
 SST_CVAR(int32_t, court_shadowless_light, 85, "COURT SHADOWS OFF: the court and its scenery drawn at this percent of their light (as the PS2 / Wii versions' courts, which have no cast shadows; 100 = as lit)");
 SST_CVAR(int32_t, native_pass_sample, 32, "Native renderer: GPU time by pass measured on 1 frame in this many (each measured frame costs a little GPU time on MoltenVK)");
@@ -165,10 +183,15 @@ namespace sst::native
       int32_t threads = sst::cvars::native_memexport_threads.Get();
 
       if (threads < 0)
+#if defined(__ANDROID__)
+        threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 2, 0, 6);
+#else
         threads = std::clamp(int32_t(std::thread::hardware_concurrency()) / 2 - 1, 0, 6);
+#endif
 
       memexport_ = std::make_unique<MemexportRunner>(const_cast<uint8_t *>(physical_membase), uint32_t(std::min(threads, 16)));
-      REXLOG_INFO("[sst-native] memexport: {} worker threads", memexport_->worker_threads());
+      memexport_->direct_blend = sst::cvars::native_direct_blend.Get();
+      REXLOG_INFO("[sst-native] memexport: {} worker threads, blend shapes {}", memexport_->worker_threads(), memexport_->direct_blend ? "directly" : "by the interpreter");
     }
 
 #if defined(_WIN32)
@@ -218,6 +241,8 @@ namespace sst::native
         return false;
 
       gfx_->WriteRtv(Rtv(i), *outputs_[i], nullptr);
+      output_view_[i] = Rtv(i);
+      output_format_[i] = uint32_t(kOutputFormat);
       output_scale_[i] = Scale2{};
     }
 
@@ -374,6 +399,7 @@ namespace sst::native
     // finishes compiles, saves the pipeline cache
     pipeline_workers_.reset();
     pending_pipelines_.clear();
+    optimising_.clear();
     pipelines_.clear();
 
     if (textures_)
@@ -381,6 +407,7 @@ namespace sst::native
 
     geo_pool_.reset();
     geo_entries_.clear();
+    geo_front_.Clear();
     scene_direct_ = {};
     color_rts_.clear();
     depth_rts_.clear();
@@ -586,12 +613,14 @@ namespace sst::native
       const int b = std::clamp(sst::cvars::brightness.Get(), 0, 100);
       gamma_ = (0.9f + 0.006f * 50) / (0.9f + 0.006f * float(b));
       fps30_ = sst::cvars::fps_limit.Get() <= 30 || sst::perf::thermal::Thirty(); // (THERMAL MODE 30 FPS while hot)
+      CheckReflections();
       const int aa_type = sst::cvars::aa_type.Get();
       const uint32_t msaa = aa_type == 2 ? uint32_t(std::clamp(sst::cvars::aa_level.Get(), 2, 8)) : 1;
 
       if (msaa != msaa_ || fxaa_ != (aa_type == 1) || bloom_off_ != !sst::cvars::bloom.Get())
-        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa) : std::string("off"),
-                    sst::cvars::bloom.Get() ? "on" : "off");
+        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}, picture swap {}", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa)
+                                                                                                                              : std::string("off"),
+                    sst::cvars::bloom.Get() ? "on" : "off", sst::cvars::native_present_swap.Get() ? "on" : "off");
 
       msaa_ = msaa;
       fxaa_ = aa_type == 1;
@@ -644,7 +673,7 @@ namespace sst::native
       target_ = uint32_t(pick);
       output_seq_[target_] = 0;
 
-      if (output_scale_[target_] != scale_ || depth_scale_ != scale_)
+      if (output_scale_[target_] != scale_ || depth_scale_ != scale_ || (present_swap_wanted_ && output_format_[target_] != uint32_t(DXGI_FORMAT_R8G8B8A8_UNORM)))
         ApplyScale();
     }
 
@@ -669,6 +698,7 @@ namespace sst::native
     }
 
     EvictPipelines();
+    SwapOptimised();
 
     if (rescaled)
     {
@@ -688,6 +718,7 @@ namespace sst::native
     {
       // forget old keys (data is re-stored on next use)
       geo_entries_.clear();
+      geo_front_.Clear();
       ++geo_generation_;
       geo_offset_ = 0;
     }
@@ -744,8 +775,11 @@ namespace sst::native
     in_scene_pass_ = false;
     in_shadow_pass_ = false;
     ++stats_.frames_counted;
-    // (per-pass GPU timing on 1 frame in sst_native_pass_sample: on MoltenVK each timestamp is an extra blit pass and splits encoders)
+
+    // Per-pass GPU timing on 1 frame in sst_native_pass_sample: on MoltenVK each timestamp is an extra blit pass and splits encoders
     pass_sample_frame_ = submitted_ % uint64_t(std::max(sst::cvars::native_pass_sample.Get(), 1)) == 0;
+
+    log_details_ = sst::cvars::native_log_details.Get();
     MarkPass(0, 0, 0, 3);
 
     // (diagnostic, 1 frame in 32 for ~2 minutes: a frame-sized pass per render-target format on Metal; the end-of-frame half is in EndFrame)
@@ -753,14 +787,15 @@ namespace sst::native
       list_->FormatProbe(uint32_t(outputs_[target_]->desc.Width), outputs_[target_]->desc.Height, false);
 
     list_->Barrier(*outputs_[target_], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    list_->SetTargets(Rtv(target_), kOutputDsv);
+    list_->SetTargets(OutRtv(), kOutputDsv);
 
     bloom_small_seen_ = false;
     solid_vs_.clear();
+    solid_seen_.fill(0);
 
     // Start each frame defined (the game clears explicitly too)
     static constexpr float kBlack[4] = {0, 0, 0, 1};
-    list_->ClearRtv(Rtv(target_), kBlack);
+    list_->ClearRtv(OutRtv(), kBlack);
     list_->ClearDsv(kOutputDsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, last_depth_clear_, 0);
 
     if (capture_requested_ && EnsureCaptureResources())
@@ -793,6 +828,19 @@ namespace sst::native
   {
     if (textures_)
       textures_->AddUnchanged(base_page, hash);
+  }
+
+  bool Renderer::WaitsAfter() const { return sst::cvars::native_gpu_one_ahead.Get() && sst::cvars::native_gpu_wait_after_submit.Get(); }
+
+  // At most one frame queued ahead of the GPU: waits until it is done with the one before the last submitted
+  void Renderer::WaitPreviousFrame()
+  {
+    if (!gfx_ || !sst::cvars::native_gpu_one_ahead.Get())
+      return;
+
+    const uint64_t t0 = Tick();
+    gfx_->WaitFence(frames_[(frame_res_ + kSlots - 1) % kSlots].fence_value);
+    prof_.ticks[kPhFenceWait] += Tick() - t0;
   }
 
   void Renderer::EndFrame()
@@ -869,19 +917,14 @@ namespace sst::native
       }
     }
 
-    if (sst::cvars::native_gpu_one_ahead.Get())
-    {
-      // Recording this frame overlapped the GPU's work on the previous one; hand this one over only once that is done
-      const uint64_t t0 = Tick();
-      const auto c0 = std::chrono::steady_clock::now();
-      gfx_->WaitFence(frames_[(frame_res_ + kSlots - 1) % kSlots].fence_value);
-      prof_.ticks[kPhFenceWait] += Tick() - t0;
-      stats_.one_ahead_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
-    }
+    // At most one frame queued ahead of the GPU. Waiting here, before the submit, the GPU had nothing to do from the end of one frame until this thread had noticed it and handed over the next; after the submit the next frame is already there
+    const bool wait_after = sst::cvars::native_gpu_wait_after_submit.Get();
+
+    if (!wait_after)
+      WaitPreviousFrame();
 
     const auto t_submit = std::chrono::steady_clock::now();
     list_->End();
-    const auto t_ended = std::chrono::steady_clock::now();
     gfx::CommandList *uploads = nullptr;
 
     if (upload_open_)
@@ -898,12 +941,8 @@ namespace sst::native
       }
     }
 
-    const auto t_queued = std::chrono::steady_clock::now();
     frames_[frame_res_].fence_value = gfx_->Submit(*list_, uploads);
-    const auto t_done = std::chrono::steady_clock::now();
-    stats_.submit_call_ms += std::chrono::duration<double, std::milli>(t_done - t_submit).count();
-    stats_.submit_end_ms += std::chrono::duration<double, std::milli>(t_ended - t_submit).count();
-    stats_.submit_uploads_ms += std::chrono::duration<double, std::milli>(t_queued - t_ended).count();
+    stats_.submit_call_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_submit).count();
 
 #if defined(_WIN32)
     if (sst::gpu::DumpDeviceRemoved())
@@ -951,36 +990,7 @@ namespace sst::native
       rt_trace_.lines.clear();
     }
 
-    // (automatic: once a run, after this many frames of the 3D scene - half a minute into the first match)
-    bool auto_trace = false;
-    const bool had_scene = frame_had_scene_;
-
-    if (frame_had_scene_)
-    {
-      frame_had_scene_ = false;
-      auto_trace = sst::cvars::native_rt_trace_auto.Get() > 0 && ++scene_frames_ == uint64_t(sst::cvars::native_rt_trace_auto.Get());
-    }
-
-    // (After Burner's court, once per load, 20 s in: traces the resolve the heat shimmer samples and the draws around it, their depth state and target)
-    if (had_scene && sst::court::IsAfterburner())
-    {
-      if (const uint32_t loads = sst::court::CourtLoads(); loads != afterburner_court_)
-      {
-        afterburner_court_ = loads;
-        afterburner_frames_ = 0;
-      }
-
-      if (++afterburner_frames_ == 1200)
-      {
-        auto_trace = true;
-        REXLOG_INFO("[rt-trace] automatic trace of the next frame (After Burner's court, 20 s in: its heat shimmer)");
-      }
-    }
-
-    if (auto_trace && scene_frames_ == uint64_t(sst::cvars::native_rt_trace_auto.Get()))
-      REXLOG_INFO("[rt-trace] automatic trace of the next frame ({} frames into the 3D scene; sst_native_rt_trace_auto)", scene_frames_);
-
-    if (auto_trace || DebugKeyPressed(0x79) || (sst::cvars::native_rt_trace.Get() > 0 && submitted_ + 1 == uint64_t(sst::cvars::native_rt_trace.Get())))
+    if (DebugKeyPressed(0x79) || (sst::cvars::native_rt_trace.Get() > 0 && submitted_ + 1 == uint64_t(sst::cvars::native_rt_trace.Get())))
     {
       rt_trace_.active = true;
       rt_trace_.frame = submitted_ + 1;
@@ -1040,6 +1050,9 @@ namespace sst::native
         }
       }
 
+      if (pipeline_workers_)
+        pipeline_workers_->SetQuiet(hold_loading_);
+
       const int64_t budget_ms = int64_t(std::clamp(sst::cvars::native_loading_hold_s.Get(), 0, 300)) * 1000;
 
       // (the loading screen itself isn't held - that froze its animation; only the court's arrival waits)
@@ -1050,7 +1063,12 @@ namespace sst::native
         ++frames_held_;
 
         if (!hold_game_.exchange(true, std::memory_order_acq_rel))
+        {
           ++holds_;
+
+          if (pipeline_workers_)
+            pipeline_workers_->Burst();
+        }
       }
       // A frame missing draws for a pipeline first asked for mid-match isn't shown either (at most 3 in a row): the last complete one stays up, the game isn't held
       else if (skips && !hold_loading_ && latest_seq_ > 0 && skip_hidden_run_ < 3)
@@ -1072,6 +1090,10 @@ namespace sst::native
     }
 
     frame_cv_.notify_all();
+
+    // After submission, wait for the previous GPU frame before recording the next
+    if (wait_after && !wait_deferred_)
+      WaitPreviousFrame();
 
     // Frame pacing: wall time between Swaps
     const auto now = std::chrono::steady_clock::now();
@@ -1116,7 +1138,7 @@ namespace sst::native
 
     while (pipelines_outstanding_.load(std::memory_order_acquire) > 0 && spent + ms < budget_ms)
     {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
       ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     }
 
@@ -1137,9 +1159,17 @@ namespace sst::native
     {
       REXLOG_INFO("[sst-native]   pipelines: {} ready ({} from the pipeline cache), {} compiling, {:.1f} ms of background work this period, draws skipped while compiling {}, UI-like pipelines built at once {} ({:.1f} ms), cache file {} KB; loading holds so far {} ({} frames not shown; {} mid-match frames with a draw missing kept off screen; FPS LIMIT 30: {} frames left undrawn); freed earlier and asked for again {} ({} ready within the wait){}",
                   s.pipelines_created, s.pipelines_from_cache, pending_pipelines_.size(), s.pipeline_ms, s.skip_pipeline_pending, s.pipelines_urgent, s.pipeline_urgent_ms, pipeline_workers_->saved_bytes >> 10,
-                  holds_, frames_held_, frames_skip_hidden_, frames_fps30_skipped_, s.pipelines_remade, s.pipelines_remade_in_time, hold_loading_ ? " - on a loading screen" : submitted_ < hold_arrival_until_ ? " - a court just came on" : "");
+                  holds_, frames_held_, frames_skip_hidden_, frames_fps30_skipped_, s.pipelines_remade, s.pipelines_remade_in_time, hold_loading_ ? " - on a loading screen" : submitted_ < hold_arrival_until_ ? " - a court just came on"
+                                                                                                                                                                                                                : "");
 
       pipeline_workers_->SaveInBackground();
+
+      if (pipeline_workers_->halves)
+      {
+        REXLOG_INFO("[sst-native]   {}; {} pipelines linked in this period ({:.2f} ms avg, {:.2f} max), {} replaced by optimised ones so far", pipeline_workers_->Progress(), links_, links_ ? link_ms_ / double(links_) : 0.0, link_max_ms_, pipelines_optimised_);
+        links_ = 0;
+        link_ms_ = link_max_ms_ = 0;
+      }
 
       // What the workers finished this period (picked up by a draw or not), and where the driver's time went
       const auto [built, built_ms, built_max] = pipeline_workers_->TakeBuilt();
@@ -1152,8 +1182,8 @@ namespace sst::native
     if (textures_)
       REXLOG_INFO("[sst-native] {}; draws with textures {} (placeholders {}, shadow map stand-ins {}); scissored draws {}; frames with uploads ahead of the drawing {}", textures_->StatusLine(), s.textured_draws, s.texture_placeholders, s.shadow_placeholders, s.scissored_draws, s.upload_prepass_frames);
 
-      if (const std::string mem = gfx_->MemoryStats(); !mem.empty())
-        REXLOG_INFO("[sst-native] GPU memory: {}", mem);
+    if (const std::string mem = gfx_->MemoryStats(); !mem.empty())
+      REXLOG_INFO("[sst-native] GPU memory: {}", mem);
 
     // (CPU time by thread, every 6th period, ~1 minute: heat / battery)
     if (static int s_cpu_periods = 0; s_cpu_periods++ % 6 == 0)
@@ -1171,6 +1201,84 @@ namespace sst::native
 
     REXLOG_INFO("[sst-native] frame {}: {} draws, {} drawn ({} depth-only); skipped: shader {} pending {} fetch {} prim {} rt {} pipeline {} data {} cull {} memexport-target {} texture-wait {}; {} clears; pipelines {} ({} failed); shaders rebuilt from objects {}; upload {:.1f} MB; resolves {}; vertex buffers from draw-time copies {}",
                 frame, s.draws, s.drawn, s.depth_only, s.skip_shader, s.skip_pending, s.skip_decl, s.skip_prim, s.skip_rt, s.skip_pipeline, s.skip_data, s.skip_cull, s.skip_memexport, s.skip_texture_wait, s.clears, s.pipelines_created, s.pipelines_failed, s.shaders_from_objects, double(s.upload_bytes) / (1 << 20), s.resolves, s.vertex_copies_used);
+
+    // Taken whether logged or not: each starts its next period
+    const std::string driver = gfx_->SubmitStats();
+
+    // On Metal, each pass / copy's GPU time from its own stage timestamps: the per-pass marks above smear passes together on a tile-based GPU
+    if (const std::string enc = gfx_->EncoderStats(); !enc.empty())
+      REXLOG_INFO("[sst-native] perf: GPU by encoder (per frame): {}", enc);
+
+    if (memexport_)
+    {
+      if (const uint64_t wrong = memexport_->blend_mismatches.load())
+        REXLOG_WARN("[sst-native] blend shapes: differed from the interpreter in {} comparisons, turned off", wrong);
+    }
+
+    if (const std::string check = GpuMemexportCheckText(); !check.empty())
+      REXLOG_INFO("[sst-native]   memexport GPU check: {}", check);
+
+    if (log_details_)
+      LogDetails(frame, driver);
+
+    if (sst::cvars::native_check_late_writes.Get())
+      REXLOG_INFO("[sst-native]   late writes: {} draws checked, {} data ranges changed after the draw ({} of them index data)", s.late_checked, s.late_changed, s.late_changed_index);
+
+    if (sst::cvars::native_check_vs.Get() || sst::cvars::native_check_vs_all.Get())
+    {
+      REXLOG_INFO("[sst-native]   VS check: {} on-screen jump checks, {} draws with a vertex jumping alone", s.check_jump_checks, s.check_jump_draws);
+
+      std::vector<const CheckEntry *> sometimes;
+
+      for (const auto &[k, e] : check_entries_)
+      {
+        if (e.flagged && e.flagged < e.checked)
+          sometimes.push_back(&e);
+      }
+
+      std::sort(sometimes.begin(), sometimes.end(), [](auto *a, auto *b)
+                { return a->flagged > b->flagged; });
+
+      REXLOG_INFO("[sst-native]   VS check: {} draws run on the CPU, {} with far-out vertices; {} shader/buffer pairs only sometimes far out:", s.check_draws, s.check_flagged, sometimes.size());
+
+      for (size_t i = 0; i < sometimes.size() && i < 12; ++i)
+        REXLOG_INFO("[sst-native]     VS {:016X} buffer {:08X} prim {}{}: {} of {} draws", sometimes[i]->vs, sometimes[i]->stream, sometimes[i]->prim, sometimes[i]->morph ? " (morph output)" : "", sometimes[i]->flagged, sometimes[i]->checked);
+
+      check_entries_.clear();
+    }
+
+    memexport_costs_.clear();
+    backdrop_checked_ = backdrop_scaled_ = 0;
+    backdrop_ms_ = 0;
+    if (morph_history_.size() > 4096)
+      morph_history_.clear();
+
+    last_stats_frame_ = frame;
+
+    // Per-interval counters
+    const uint64_t created = s.pipelines_created, failed = s.pipelines_failed, from_cache = s.pipelines_from_cache;
+    const uint64_t logged = s.skip_shader_logged, clear_logged = s.clear_logged, sample_logged = s.sample_logged, bad_logged = s.memexport_bad_logged, consumer_bad_logged = s.morph_consumer_bad_logged, check_logged = s.check_logged, jump_logged = s.morph_jump_logged, modified_logged = s.morph_modified_logged, check_jump_logged = s.check_jump_logged, late_logged = s.late_logged, rebinds_logged = s.shader_rebinds_logged;
+    s = Stats{};
+    s.clear_logged = clear_logged;
+    s.sample_logged = sample_logged;
+    s.memexport_bad_logged = bad_logged;
+    s.check_logged = check_logged;
+    s.morph_jump_logged = jump_logged;
+    s.morph_modified_logged = modified_logged;
+    s.check_jump_logged = check_jump_logged;
+    s.late_logged = late_logged;
+    s.shader_rebinds_logged = rebinds_logged;
+    s.morph_consumer_bad_logged = consumer_bad_logged;
+    s.pipelines_created = created;
+    s.pipelines_failed = failed;
+    s.pipelines_from_cache = from_cache;
+    s.skip_shader_logged = logged;
+  }
+
+  // The long statistics (sst_native_log_details), before LogStats starts the next period
+  void Renderer::LogDetails(uint64_t frame, const std::string &driver)
+  {
+    const auto &s = stats_;
 
     if (s.measured_draws || s.measured_cached || s.measured_known_3d)
       REXLOG_INFO("[sst-native] ui fit: {} draws measured on the CPU ({} 3D, stopped after the probe; {} big batches sampled), {} answered from earlier measurements, {} known 3D by their shader", s.measured_draws, s.measured_3d_early, s.measured_sampled, s.measured_cached, s.measured_known_3d);
@@ -1197,23 +1305,6 @@ namespace sst::native
       const double frames = double(std::max<uint64_t>(s.frames_counted, 1));
       std::string top;
 
-      // (the 4 heaviest ones' Xbox shaders saved once to cache/top_shaders/<hash>.bin, to inspect their translated code)
-      if (shaders_)
-      {
-        for (size_t i = 0; i < v.size() && i < 4; ++i)
-        {
-          const ShaderEntry *e = v[i].second.entry;
-
-          if (!e || e->container.empty() || !top_shaders_saved_.insert(v[i].first).second)
-            continue;
-
-          std::error_code ec;
-          const auto dir = shaders_->cache_root() / "top_shaders";
-          std::filesystem::create_directories(dir, ec);
-          std::ofstream(dir / std::format("{:016X}.bin", v[i].first), std::ios::binary).write(reinterpret_cast<const char *>(e->container.data()), std::streamsize(e->container.size()));
-        }
-      }
-
       for (size_t i = 0; i < v.size() && i < 12; ++i)
         top += std::format(" {:016X} {:.0f}k in {:.0f} ({:.0f}%);", v[i].first, double(v[i].second.vertices) / frames / 1000.0, double(v[i].second.draws) / frames, 100.0 * double(v[i].second.vertices) / double(std::max<uint64_t>(total, 1)));
 
@@ -1229,7 +1320,8 @@ namespace sst::native
         continue;
 
       std::vector<std::pair<uint32_t, Stats::ModelLoad>> v(m.begin(), m.end());
-      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.vertices > b.second.vertices; });
+      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b)
+                { return a.second.vertices > b.second.vertices; });
       uint64_t verts = 0, indices = 0, draws = 0;
 
       for (const auto &[k, l] : v)
@@ -1258,7 +1350,9 @@ namespace sst::native
     {
       const double frames = double(std::max<uint64_t>(s.frames_counted, 1));
       REXLOG_INFO("[sst-native]   model detail {} (weld {}): {:.0f} draws a frame with lighter indices, {:.1f}k -> {:.1f}k triangles a frame; builds {} asked, {} done ({} not worth it, {:.1f} ms on the builder thread), {} kept",
-                  sst::cvars::model_detail.Get() <= 0 ? "LOW" : sst::cvars::model_detail.Get() == 1 ? "MEDIUM" : "HIGH", sst::cvars::native_weld.Get() ? "on" : "off", double(s.lod_draws) / frames,
+                  sst::cvars::model_detail.Get() <= 0 ? "LOW" : sst::cvars::model_detail.Get() == 1 ? "MEDIUM"
+                                                                                                    : "HIGH",
+                  sst::cvars::native_weld.Get() ? "on" : "off", double(s.lod_draws) / frames,
                   double(s.lod_triangles_before) / frames / 1000.0, double(s.lod_triangles_after) / frames / 1000.0, s.lod_jobs, s.lod_built, s.lod_useless, s.lod_build_ms, lod_entries_.size());
       REXLOG_INFO("[sst-native]   model detail: simplified a frame - court {:.0f} draws, people / scenery animated {:.0f} ({:.0f} of them from files not seen loaded), characters {:.0f}; "
                   "kept whole (welded only, sst_model_lod_opaque_only): {:.0f} alpha-tested, {:.0f} blended, {:.0f} other draws without depth writes / test, {:.0f} with a depth bias",
@@ -1280,8 +1374,8 @@ namespace sst::native
     const MemexportStats &m = memexport_stats_;
 
     REXLOG_INFO("[sst-native]   memexport: {} draws, {} run ({} in the background, render thread waited {} times), constants: {} files uploaded, {} reused", s.memexport_draws, s.memexport_run, s.memexport_async, s.memexport_waits, s.constants_uploaded, s.constants_reused);
-    REXLOG_INFO("[sst-native]   render targets: {} host targets made, resolves {} done / {} skipped / {} halves merged into the other half's copy, rectangle lists {}, frames shown from the front-buffer resolve {} ({} of them from the frame's target, its copy not made; copies run late {}); clears after resolves: {} deferred, {} dropped (cleared again first), {} merged into a whole clear, {} run; render passes not loading their target (whole copies) {}; glow layer depth from the scene {}, heat shimmer draws depth-tested {}; copies of one value: {} cleared instead, {} not needed (held it already), {} clears of it skipped; 3D scene sampled in place of its copy {} times ({} handed its texture over, {} copied after all)",
-                s.host_rts, s.resolves_done, s.resolves_skipped, s.resolves_merged, s.rects_converted, s.presented_from_resolve, s.front_copies_skipped, s.front_copies_run_late, s.rect_clears_deferred, s.rect_clears_dropped, s.rect_clears_merged, s.rect_clears_run, list_ ? list_->DiscardedLoads() : 0, s.glow_depth_fills, s.shimmer_occluded,
+    REXLOG_INFO("[sst-native]   render targets: {} host targets made, resolves {} done / {} skipped / {} halves merged into the other half's copy, rectangle lists {}, frames shown from the front-buffer resolve {} ({} of them from the frame's target, its copy not made, {} of those without the copy to the screen's image either; copies run late {}); clears after resolves: {} deferred, {} dropped (cleared again first), {} merged into a whole clear, {} run; render passes not loading their target (whole copies) {}; glow layer depth from the scene {}, heat shimmer draws depth-tested {}; copies of one value: {} cleared instead, {} not needed (held it already), {} clears of it skipped; 3D scene sampled in place of its copy {} times ({} handed its texture over, {} copied after all)",
+                s.host_rts, s.resolves_done, s.resolves_skipped, s.resolves_merged, s.rects_converted, s.presented_from_resolve, s.front_copies_skipped, s.present_swaps, s.front_copies_run_late, s.rect_clears_deferred, s.rect_clears_dropped, s.rect_clears_merged, s.rect_clears_run, list_ ? list_->DiscardedLoads() : 0, s.glow_depth_fills, s.shimmer_occluded,
                 s.uniform_copies, s.uniform_copies_skipped, s.uniform_clears_skipped, s.scene_direct, s.scene_direct_swaps, s.scene_direct_copies);
     REXLOG_INFO("[sst-native]   shadow map casters: {} characters / NPCs (skinned), {} court and scenery; {} left out (CHAR SHADOWS / COURT SHADOWS off), {} kept as mission objects / Planet Superstar's, {} trees' rigid pieces (OutRun / Monkey Ball, MEDIUM), {} rackets (the characters' unskinned parts); court draws darkened (COURT SHADOWS off) {}", s.shadow_char_draws, s.shadow_court_draws, s.shadow_left_out, s.shadow_mission_objects, s.shadow_rigid_left, s.shadow_rackets, s.court_darkened);
 
@@ -1302,24 +1396,15 @@ namespace sst::native
     if (backdrop_checked_)
       REXLOG_INFO("[sst-native]   superstar backdrop: {} draws checked in the cutscene ({:.2f} ms of the render thread), {} scaled up to cover the screen", backdrop_checked_, backdrop_ms_, backdrop_scaled_);
 
-    backdrop_checked_ = backdrop_scaled_ = 0;
-    backdrop_ms_ = 0;
-
     REXLOG_INFO("[sst-native]   geometry cache: vertex hits {}, index hits {} ({} trusted without re-hashing, {} of them across frames by the write watch; {} watch arms, {} false alarms{}), stored {} ({:.1f} MB; {} left for a later frame), dynamic (decoded each time) {}, flushes {}; {} keys, {:.0f} of {} MB used",
                 s.geo_vertex_hits, s.geo_index_hits, s.geo_trusted, s.geo_watch_trusted, s.geo_watch_arms, s.geo_watch_false, geo_watch_off_ ? "; watch OFF" : "", s.geo_stores, double(s.geo_store_bytes) / (1 << 20), s.geo_store_later, s.geo_dynamic, s.geo_flushes, geo_entries_.size(), double(geo_offset_) / (1 << 20), geo_pool_size_ >> 20);
 
     {
       const double frames = double(std::max<uint64_t>(1, frame - last_stats_frame_));
-      REXLOG_INFO("[sst-native]   vertex phase (this period): geometry hashing {:.1f} ms for {:.1f} MB, decoding {:.1f} ms; vertices decoded ({} big draws split across threads; {} draws / {} vertices of morph output reused from earlier in the frame): morph output {}, dynamic {}, cache misses {}, not cacheable (user memory / rectangles / cache off) {}, computed fetch {}; {} of them by the float fast path",
-                  s.vtx_hash_ms, double(s.vtx_hash_bytes) / (1 << 20), s.vtx_decode_ms, s.vtx_parallel_draws, s.vtx_morph_reused, s.vtx_morph_reused_vertices, s.vtx_decoded_morph, s.vtx_decoded_dynamic, s.vtx_decoded_miss, s.vtx_decoded_uncacheable, s.vtx_decoded_computed, s.vtx_decoded_fast);
+      REXLOG_INFO("[sst-native]   vertex phase (this period): geometry hashing {:.1f} ms for {:.1f} MB, decoding {:.1f} ms; vertices decoded ({} big draws split across threads; {} draws / {} vertices of morph output reused from earlier in the frame): morph output {}, dynamic {}, cache misses {}, not cacheable (user memory / rectangles / cache off) {}, computed fetch {}; {} of them by the float fast path; {} left out (not used by the lighter models), {} morph draws decoded whole; {} draws with flat materials (REFLECTIONS); blend shapes' inputs: {} known, {} hashed, {} changes",
+                  s.vtx_hash_ms, double(s.vtx_hash_bytes) / (1 << 20), s.vtx_decode_ms, s.vtx_parallel_draws, s.vtx_morph_reused, s.vtx_morph_reused_vertices, s.vtx_decoded_morph, s.vtx_decoded_dynamic, s.vtx_decoded_miss, s.vtx_decoded_uncacheable, s.vtx_decoded_computed, s.vtx_decoded_fast, s.vtx_decoded_left_out, s.vtx_morph_whole, s.flat_draws, source_contents_.size(), s.morph_source_hashes, s.morph_source_changes);
 
-      // (the submit phase: how much is the driver turning the frame into Metal, how much our own work)
-      const std::string driver = gfx_->SubmitStats();
-      REXLOG_INFO("[sst-native]   frame end (per frame): waiting for the GPU to finish the previous frame {:.2f} ms (sst_native_gpu_one_ahead), render targets {:.2f} ms, driver submit {:.2f} ms (ending the command list {:.2f}, upload list and GPU decodes {:.2f}, the submit {:.2f}){}{}", s.one_ahead_wait_ms / frames, s.submit_targets_ms / frames, s.submit_call_ms / frames, s.submit_end_ms / frames, s.submit_uploads_ms / frames, (s.submit_call_ms - s.submit_end_ms - s.submit_uploads_ms) / frames, driver.empty() ? "" : "; driver (per call): ", driver);
-
-      // (on Metal, each pass / copy's GPU time from its own stage timestamps: the per-pass marks above smear passes together on a tile-based GPU)
-      if (const std::string enc = gfx_->EncoderStats(); !enc.empty())
-        REXLOG_INFO("[sst-native] perf: GPU by encoder (per frame): {}", enc);
+      REXLOG_INFO("[sst-native]   frame end (per frame): waiting for the GPU to finish the previous frame {:.2f} ms (sst_native_gpu_one_ahead, {} the submit), render targets {:.2f} ms, driver submit {:.2f} ms{}{}", s.one_ahead_wait_ms / frames, sst::cvars::native_gpu_wait_after_submit.Get() ? "after" : "before", s.submit_targets_ms / frames, s.submit_call_ms / frames, driver.empty() ? "" : "; driver (per call): ", driver);
     }
 
     REXLOG_INFO("[sst-native]   memexport: {} draws, {} on the GPU only ({} kept on the CPU too: a draw read past their output), {} run on the CPU ({:.2f} ms total, {:.3f} ms/frame), {} cached ({} output writes no longer undoing morph reuse), {} not run; totals: {} vertices, {} elements, bad address {}, bad format {}, out of range {}, fetch out of bounds {}, malformed {}, per-vertex {}",
@@ -1341,11 +1426,7 @@ namespace sst::native
       }
 
       REXLOG_INFO("[sst-native]   memexport by shader:{}", text);
-      memexport_costs_.clear();
     }
-
-    if (const std::string check = GpuMemexportCheckText(); !check.empty())
-      REXLOG_INFO("[sst-native]   memexport GPU check: {}", check);
 
     if (s.fetch_remapped)
       REXLOG_INFO("[sst-native]   draws whose inputs sat in other fetch slots (matched by register): {}", s.fetch_remapped);
@@ -1358,37 +1439,6 @@ namespace sst::native
 
     REXLOG_INFO("[sst-native]   morph checks: {} draws with implausible output; consumers {} (reading past the output {}, stale {}, implausible inputs {}); jump checks {}, draws with jumping vertices {}; output changed before use {}; last frame's output read: {} from its GPU output, {} the CPU's (guest memory), {} not decodable on the GPU (CPU too from the next frame)",
                 s.memexport_bad_outputs, s.morph_consumers, s.morph_consumer_overrun, s.morph_consumer_stale, s.morph_consumer_bad, s.morph_jump_checks, s.morph_jump_draws, s.morph_modified, s.morph_prev_gpu, s.morph_prev_cpu, s.morph_prev_gpu_failed);
-
-    if (morph_history_.size() > 4096)
-      morph_history_.clear();
-
-    last_stats_frame_ = frame;
-
-    if (sst::cvars::native_check_late_writes.Get())
-      REXLOG_INFO("[sst-native]   late writes: {} draws checked, {} data ranges changed after the draw ({} of them index data)", s.late_checked, s.late_changed, s.late_changed_index);
-
-    if (sst::cvars::native_check_vs.Get() || sst::cvars::native_check_vs_all.Get())
-    {
-      REXLOG_INFO("[sst-native]   VS check: {} on-screen jump checks, {} draws with a vertex jumping alone", s.check_jump_checks, s.check_jump_draws);
-
-      std::vector<const CheckEntry *> sometimes;
-
-      for (const auto &[k, e] : check_entries_)
-      {
-        if (e.flagged && e.flagged < e.checked)
-          sometimes.push_back(&e);
-      }
-
-      std::sort(sometimes.begin(), sometimes.end(), [](auto *a, auto *b)
-                { return a->flagged > b->flagged; });
-
-      REXLOG_INFO("[sst-native]   VS check: {} draws run on the CPU, {} with far-out vertices; {} shader/buffer pairs only sometimes far out:", s.check_draws, s.check_flagged, sometimes.size());
-
-      for (size_t i = 0; i < sometimes.size() && i < 12; ++i)
-        REXLOG_INFO("[sst-native]     VS {:016X} buffer {:08X} prim {}{}: {} of {} draws", sometimes[i]->vs, sometimes[i]->stream, sometimes[i]->prim, sometimes[i]->morph ? " (morph output)" : "", sometimes[i]->flagged, sometimes[i]->checked);
-
-      check_entries_.clear();
-    }
 
     std::vector<std::pair<uint64_t, uint64_t>> rts(s.render_targets.begin(), s.render_targets.end());
 
@@ -1404,24 +1454,5 @@ namespace sst::native
     }
 
     REXLOG_INFO("[sst-native]   render target 0 (object[size word]:draws){}", rt_text);
-
-    // Per-interval counters
-    const uint64_t created = s.pipelines_created, failed = s.pipelines_failed, from_cache = s.pipelines_from_cache;
-    const uint64_t logged = s.skip_shader_logged, clear_logged = s.clear_logged, sample_logged = s.sample_logged, bad_logged = s.memexport_bad_logged, consumer_bad_logged = s.morph_consumer_bad_logged, check_logged = s.check_logged, jump_logged = s.morph_jump_logged, modified_logged = s.morph_modified_logged, check_jump_logged = s.check_jump_logged, late_logged = s.late_logged, rebinds_logged = s.shader_rebinds_logged;
-    s = Stats{};
-    s.clear_logged = clear_logged;
-    s.sample_logged = sample_logged;
-    s.memexport_bad_logged = bad_logged;
-    s.check_logged = check_logged;
-    s.morph_jump_logged = jump_logged;
-    s.morph_modified_logged = modified_logged;
-    s.check_jump_logged = check_jump_logged;
-    s.late_logged = late_logged;
-    s.shader_rebinds_logged = rebinds_logged;
-    s.morph_consumer_bad_logged = consumer_bad_logged;
-    s.pipelines_created = created;
-    s.pipelines_failed = failed;
-    s.pipelines_from_cache = from_cache;
-    s.skip_shader_logged = logged;
   }
 }

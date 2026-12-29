@@ -235,9 +235,14 @@ namespace sst::native
         front_skipped_.insert(present_page_);
         ++stats_.front_copies_skipped;
         ++stats_.presented_from_resolve;
-        SetRTState(rt, kShaderRead, false);
-        Blit(rt.srv, 0, 0, Rtv(target_), kOutputFormat, full, false, gamma_, sst::cvars::present_dither.Get() ? 0x201u : 1u);
-        restore_rt = &rt; // Restore after overlays
+
+        if (!SwapPresent(rt))
+        {
+          SetRTState(rt, kShaderRead, false);
+          Blit(rt.srv, 0, 0, OutRtv(), DXGI_FORMAT(output_format_[target_]), full, false, gamma_, sst::cvars::present_dither.Get() ? 0x201u : 1u);
+          restore_rt = &rt; // Restore after overlays
+        }
+
         shown_direct = true;
 
         static bool s_logged = false;
@@ -310,21 +315,21 @@ namespace sst::native
           // E: same as B without dither
           list_->SplitPass();
           list_->PassLabel(9, "timing E: 8-bit copy -> output, no dither");
-          Blit(t8->srv, 0, 0, Rtv(target_), kOutputFormat, full, present_source_->rb_swapped, gamma_, 1u);
+          Blit(t8->srv, 0, 0, OutRtv(), DXGI_FORMAT(output_format_[target_]), full, present_source_->rb_swapped, gamma_, 1u);
           list_->SplitPass();
           list_->PassLabel(13, "timing B: 8-bit copy -> output");
-          Blit(t8->srv, 0, 0, Rtv(target_), kOutputFormat, full, present_source_->rb_swapped, gamma_, sst::cvars::present_dither.Get() ? 0x201u : 1u);
+          Blit(t8->srv, 0, 0, OutRtv(), DXGI_FORMAT(output_format_[target_]), full, present_source_->rb_swapped, gamma_, sst::cvars::present_dither.Get() ? 0x201u : 1u);
           list_->SplitPass();
           list_->PassLabel(4, "present");
         }
       }
 
-      Blit(present_source_->srv, 0, 0, Rtv(target_), kOutputFormat, full, present_source_->rb_swapped, gamma_, sst::cvars::present_dither.Get() ? 0x201u : 1u);
+      Blit(present_source_->srv, 0, 0, OutRtv(), DXGI_FORMAT(output_format_[target_]), full, present_source_->rb_swapped, gamma_, sst::cvars::present_dither.Get() ? 0x201u : 1u);
     }
     else if (last_color_rt_ && last_color_rt_->srv)
     {
       SetRTState(*last_color_rt_, kShaderRead);
-      Blit(last_color_rt_->srv, 0, 0, Rtv(target_), kOutputFormat, full, false, gamma_, last_color_rt_->samples);
+      Blit(last_color_rt_->srv, 0, 0, OutRtv(), DXGI_FORMAT(output_format_[target_]), full, false, gamma_, last_color_rt_->samples);
       restore_rt = last_color_rt_;
       restore_flush = true;
     }
@@ -361,7 +366,7 @@ namespace sst::native
     if (!n)
       return;
 
-    gfx::Pipeline *pso = GetBlitPipeline(kOutputFormat, 5);
+    gfx::Pipeline *pso = GetBlitPipeline(DXGI_FORMAT(output_format_[target_]), 5);
 
     if (!pso)
       return;
@@ -396,7 +401,7 @@ namespace sst::native
 
     list_->SetLayout(gfx::Layout::kBlit);
     list_->SetPipeline(*pso);
-    list_->SetTargets(Rtv(target_), gfx::CommandList::kNoView);
+    list_->SetTargets(OutRtv(), gfx::CommandList::kNoView);
     list_->SetTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     if (font_srv != TextureCache::kNone)
@@ -467,7 +472,7 @@ namespace sst::native
       fps_last_frames_ = frames;
     }
 
-    gfx::Pipeline *pso = GetBlitPipeline(kOutputFormat, 3);
+    gfx::Pipeline *pso = GetBlitPipeline(DXGI_FORMAT(output_format_[target_]), 3);
 
     if (!pso)
       return;
@@ -484,7 +489,7 @@ namespace sst::native
     list_->SetPipeline(*pso);
     const int32_t c[4] = {int32_t(box.left), int32_t(box.top), px, int32_t(fps_tenths_)};
     list_->SetBlitConstants(c, 4);
-    list_->SetTargets(Rtv(target_), gfx::CommandList::kNoView);
+    list_->SetTargets(OutRtv(), gfx::CommandList::kNoView);
     const D3D12_VIEWPORT vp = {float(box.left), float(box.top), float(box.right - box.left), float(box.bottom - box.top), 0, 1};
     list_->SetViewport(vp);
     list_->SetScissor(box);

@@ -65,7 +65,18 @@ namespace sst::native
     bool SDLCALL OnEvent(void *, SDL_Event *e)
     {
       if (e->type == SDL_EVENT_LOW_MEMORY)
+      {
+#if defined(__ANDROID__)
+        // Android sends this whenever the app is hidden too: only what's really left counts
+        if (const uint64_t left = AppMemoryHeadroom(); left > (1500ull << 20))
+        {
+          REXLOG_INFO("[sst-native] low-memory event with {} MB left: nothing freed", left >> 20);
+          return true;
+        }
+#endif
+
         NoteShortage();
+      }
 
       return true;
     }

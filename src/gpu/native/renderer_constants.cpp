@@ -38,8 +38,8 @@ namespace sst::native
     if (!e)
       return 16;
 
-    if (auto it = constant_bytes_.find(e); it != constant_bytes_.end())
-      return it->second;
+    if (e->render_constant_bytes >= 0)
+      return uint32_t(e->render_constant_bytes);
 
     uint32_t result = 4096;
     uint64_t used[4];
@@ -57,7 +57,7 @@ namespace sst::native
       result = uint32_t(std::max(top + 1, 1)) * 16;
     }
 
-    constant_bytes_.emplace(e, result);
+    e->render_constant_bytes = int32_t(result);
     return result;
   }
 
@@ -66,8 +66,8 @@ namespace sst::native
     if (!e)
       return 0xFFFF;
 
-    if (auto it = constant_chunks_.find(e); it != constant_chunks_.end())
-      return it->second;
+    if (e->render_constant_chunks >= 0)
+      return uint32_t(e->render_constant_chunks);
 
     uint32_t result = 0xFFFF;
     uint64_t used[4];
@@ -83,7 +83,7 @@ namespace sst::native
       }
     }
 
-    constant_chunks_.emplace(e, result);
+    e->render_constant_chunks = int32_t(result);
     return result;
   }
 

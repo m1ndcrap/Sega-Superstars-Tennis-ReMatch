@@ -37,5 +37,7 @@ namespace sst::xenos
   // Spec-constant bits
   inline constexpr uint32_t kSpecR11G11B10Normal = 1u << 0;
   inline constexpr uint32_t kSpecAlphaTest = 1u << 1;
+  inline constexpr uint32_t kSpecSoft = 1u << 3; // no reflections, the reflecting materials' highlights halved (only shaders with an added cube map have it)
+  inline constexpr uint32_t kSpecFlat = 1u << 2; // no highlights, no reflections (sst_shine.h). SPIR-V only: the D3D12 renderer sets g_SstFlat
 
 }

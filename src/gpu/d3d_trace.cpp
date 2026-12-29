@@ -402,8 +402,38 @@ namespace
 #define SST_TRACE_VALUE(ADDR, NAME) \
   SST_TRACE_EX(ADDR, Histo(std::string(NAME " = ") + std::to_string(ctx.r4.u32)), (void)0)
 
-SST_HOOK(82302210, OnCreateShader(kVS, ctx, base), OnShaderCreated(kVS, ctx), const uint32_t native_container = ctx.r3.u32, sst::native::OnCreateShader(base, native_container, ctx.r3.u32))
-SST_HOOK(82302100, OnCreateShader(kPS, ctx, base), OnShaderCreated(kPS, ctx), const uint32_t native_container = ctx.r3.u32, sst::native::OnCreateShader(base, native_container, ctx.r3.u32))
+// Tracks engine shader compilation. Unsupported shaders fall back to the model's generic shader
+namespace
+{
+  thread_local bool t_engine_compile = false;
+}
+
+extern "C" void __imp__sub_822DB440(PPCContext &__restrict, uint8_t *);
+extern "C" REX_FUNC(sub_822DB440)
+{
+  t_engine_compile = true;
+  __imp__sub_822DB440(ctx, base);
+  t_engine_compile = false;
+}
+
+extern "C" void __imp__sub_822DB238(PPCContext &__restrict, uint8_t *);
+extern "C" REX_FUNC(sub_822DB238)
+{
+  t_engine_compile = true;
+  __imp__sub_822DB238(ctx, base);
+  t_engine_compile = false;
+}
+
+#define SST_KEEP_GENERIC                                                    \
+  if (t_engine_compile && sst::native::KeepGenericShader(base, ctx.r3.u32)) \
+  {                                                                         \
+    ctx.r3.u64 = 0;                                                         \
+    return;                                                                 \
+  }                                                                         \
+  const uint32_t native_container = ctx.r3.u32
+
+SST_HOOK(82302210, OnCreateShader(kVS, ctx, base), OnShaderCreated(kVS, ctx), SST_KEEP_GENERIC, sst::native::OnCreateShader(base, native_container, ctx.r3.u32))
+SST_HOOK(82302100, OnCreateShader(kPS, ctx, base), OnShaderCreated(kPS, ctx), SST_KEEP_GENERIC, sst::native::OnCreateShader(base, native_container, ctx.r3.u32))
 SST_TRACE_EX(82300988, OnSetShader(kVS, ctx), (void)0)
 SST_TRACE_EX(82300688, OnSetShader(kPS, ctx), (void)0)
 SST_TRACE(82300308)
@@ -412,6 +442,24 @@ SST_TRACE(82300CA8)
 SST_TRACE(82300BA0)
 SST_TRACE(822FD9D8)
 SST_TRACE(822FDAF8)
+
+#if defined(__ANDROID__)
+#define SST_D3D_SKIP_CONSTANTS_DEFAULT true
+#else
+#define SST_D3D_SKIP_CONSTANTS_DEFAULT false
+#endif
+
+// Skip redundant shader constant writes when the native renderer is active
+SST_CVAR(bool, d3d_skip_constants, SST_D3D_SKIP_CONSTANTS_DEFAULT, "Battery: D3D's copies of the shader constants in its command buffer aren't written (nor read back by the GPU thread): the native renderer doesn't use them");
+
+extern "C" void __imp__sub_823123D0(PPCContext &__restrict, uint8_t *);
+extern "C" REX_FUNC(sub_823123D0)
+{
+  if (sst::cvars::d3d_skip_constants.Get() && sst::native::Active())
+    return;
+
+  __imp__sub_823123D0(ctx, base);
+}
 
 // A shadow caster the renderer leaves out is dropped here, D3D's own draw not run: shadow_skip.h
 extern "C" void __imp__sub_8230C870(PPCContext &__restrict, uint8_t *);

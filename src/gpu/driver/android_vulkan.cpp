@@ -1,4 +1,4 @@
-// Android Vulkan driver selection: system driver or Mesa Turnip via adrenotools
+// Android: the phone's own Vulkan driver, or Mesa Turnip through adrenotools
 
 #include "gpu/driver/android_vulkan.h"
 
@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -30,8 +31,11 @@
 #include <utility>
 #include <vector>
 
-SST_CVAR(std::string, android_gpu_driver, "auto", "Android: the Vulkan driver - auto (the phone's own when it can run the renderer, else Turnip), system (the phone's own), turnip (Mesa Turnip through adrenotools: a driver .zip or .so in the app folder's gpu_driver/, else the one built into the APK)");
+SST_CVAR(std::string, android_gpu_driver, "auto", "Android: the Vulkan driver - auto (the phone's own when it can run the renderer, else Turnip), system (the phone's own), turnip (Mesa Turnip through adrenotools: "
+                                                  "a driver .zip or .so in the app folder's gpu_driver/, else the one built into the APK)");
 SST_CVAR(bool, android_gpu_turbo, false, "Android (Adreno): keep the GPU at its top clock while the game runs (adrenotools; the phone's thermal limits still apply). More heat for steadier frames");
+
+SST_CVAR(std::string, android_tu_debug, "auto", "Android: TU_DEBUG flags for the bundled Turnip driver, e.g. sysmem or gmem (render in memory / in tiles); auto: sysmem on GPUs where it measured faster (Adreno 619), else none; none: the driver decides per pass");
 
 namespace sst::gpu::android
 {
@@ -394,8 +398,8 @@ namespace sst::gpu::android
                           { return bytes; });
     }
 
-    // Load Turnip through adrenotools; return the Vulkan loader handle or null
-    void *OpenTurnip(std::string &which)
+    // Loads Turnip through adrenotools, or returns nullptr on failure.
+    void *OpenTurnip(std::string &which, const std::string &gpu)
     {
       fs::path driver = ImportPlayerDriver();
       std::error_code ec;
@@ -409,7 +413,21 @@ namespace sst::gpu::android
       if (driver.empty())
         return nullptr;
 
-      // adrenotools requires trailing slashes on directory paths
+      // Turnip debug flags: sysmem for direct rendering, gmem for tiled rendering.
+      std::string tu_debug = sst::cvars::android_tu_debug.Get();
+
+      // Prefer sysmem on Adreno 619 for better performance.
+      if (tu_debug == "auto")
+        tu_debug = gpu.find("619") != std::string::npos ? "sysmem" : "";
+      else if (tu_debug == "none")
+        tu_debug.clear();
+
+      if (!tu_debug.empty())
+      {
+        setenv("TU_DEBUG", tu_debug.c_str(), 1);
+        REXLOG_INFO("[sst-gpu] Android: TU_DEBUG={} for Turnip on {} (sst_android_tu_debug {})", tu_debug, gpu, sst::cvars::android_tu_debug.Get());
+      }
+
       const std::string hooks = sst::android::NativeLibraryDir().string() + "/", dir = driver.parent_path().string() + "/", name = driver.filename().string();
       void *lib = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, hooks.c_str(), dir.c_str(), name.c_str(), nullptr, nullptr);
       which = driver.string();
@@ -452,7 +470,7 @@ namespace sst::gpu::android
     }
 
     std::string which;
-    void *turnip = OpenTurnip(which);
+    void *turnip = OpenTurnip(which, own.device);
     const Probe mesa = ProbeLibrary(turnip);
 
     if (turnip && mesa.ok)
@@ -476,7 +494,6 @@ namespace sst::gpu::android
     const std::string text = std::format("This phone's graphics driver ({}) can't run the game's renderer: it lacks {}.\n\n"
                                          "Adreno phones (Pixel 3 and others) can use the Mesa Turnip driver instead: put a Turnip driver .zip (an adrenotools package) in\n{}\nand start the game again.",
                                          own.loaded ? Describe(own) : std::string("not started"), own.loaded ? own.missing : std::string("Vulkan"), (sst::paths::DataDir() / "gpu_driver").string());
-
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SST Rematch: graphics driver", text.c_str(), nullptr);
   }
 }

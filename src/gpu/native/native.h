@@ -32,6 +32,9 @@ namespace sst::native
   // Create{Vertex,Pixel}Shader: `container` is the guest shader container (r3 before the call), `object` the returned shader object.
   void OnCreateShader(const uint8_t *base, uint32_t container, uint32_t object);
 
+  // Keep the model's generic shader if the compiled shader is unavailable to the renderer
+  bool KeepGenericShader(const uint8_t *base, uint32_t container);
+
   // DrawIndexedVertices(dev, prim, base_vertex, start_index, index_count)
   // DrawVertices(dev, prim, start_vertex, vertex_count)
   // DrawVerticesUP(dev, prim, vertex_count, data, stride)

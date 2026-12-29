@@ -35,6 +35,9 @@ SST_CVAR_DECLARE(bool, native_vertex_fast_path);
 SST_CVAR_DECLARE(bool, native_ui_fit_3d_verdict);
 SST_CVAR_DECLARE(bool, native_parallel_decode);
 SST_CVAR_DECLARE(bool, native_morph_reuse);
+SST_CVAR_DECLARE(int32_t, reflections);
+SST_CVAR_DECLARE(bool, native_direct_blend);
+SST_CVAR_DECLARE(bool, native_decode_used_only);
 SST_CVAR_DECLARE(bool, native_geo_copy_at_end);
 SST_CVAR_DECLARE(bool, native_ui_fit_cache);
 SST_CVAR_DECLARE(bool, native_debug_shading);
@@ -47,6 +50,9 @@ SST_CVAR_DECLARE(bool, native_geometry_watch);
 SST_CVAR_DECLARE(int32_t, native_slow_frame_ms);
 SST_CVAR_DECLARE(bool, native_pipeline_async);
 SST_CVAR_DECLARE(bool, native_pipeline_library);
+SST_CVAR_DECLARE(bool, native_shader_halves);
+SST_CVAR_DECLARE(bool, native_prepare_all_shaders);
+SST_CVAR_DECLARE(bool, native_optimise_pipelines);
 SST_CVAR_DECLARE(int32_t, native_rt_trace);
 SST_CVAR_DECLARE(bool, native_render_targets);
 SST_CVAR_DECLARE(bool, native_memexport_async);
@@ -72,9 +78,10 @@ SST_CVAR_DECLARE(bool, native_ui_fit_skip_3d);
 SST_CVAR_DECLARE(bool, native_wide_targets);
 SST_CVAR_DECLARE(bool, native_frame_16bit);
 SST_CVAR_DECLARE(bool, native_present_from_target);
+SST_CVAR_DECLARE(bool, native_present_swap);
 SST_CVAR_DECLARE(bool, native_scene_direct);
 SST_CVAR_DECLARE(bool, native_uniform_copies);
-SST_CVAR_DECLARE(bool, native_model_stats);
+SST_CVAR_DECLARE(bool, native_log_details);
 SST_CVAR_DECLARE(bool, native_weld);
 SST_CVAR_DECLARE(bool, native_layout_cache);
 SST_CVAR_DECLARE(int32_t, model_detail);
@@ -553,6 +560,8 @@ namespace sst::native
     gfx::PipelineRef pso;
     int32_t error = 0; // the backend's failure code
     bool from_library = false;
+    bool whole = false;  // compile the whole pipeline (optimising a linked one)
+    bool linked = false; // made from shaders compiled on their own: the whole one follows
     double ms = 0;
     std::atomic<int> state{0}; // 0 pending, 1 done, 2 failed
   };

@@ -38,6 +38,7 @@ namespace sst::native::model_lod
     const size_t element_count = job.elements.size();
     const size_t key_bytes = element_count * 16;
     std::vector<uint32_t> decoded(size_t(n) * element_count * 4, 0);
+    const bool morph = job.shape_bytes && job.shapes.size() == size_t(n) * job.shape_bytes;
 
     for (uint32_t v = 0; v < n; ++v)
     {
@@ -46,7 +47,7 @@ namespace sst::native::model_lod
         const Element &el = job.elements[e];
         uint32_t *out = &decoded[(size_t(v) * element_count + e) * 4];
 
-        if (el.stream < 0 || size_t(el.stream) >= job.streams.size())
+        if (el.stream < 0 || size_t(el.stream) >= job.streams.size() || (morph && el.stream == job.morph_stream))
           continue;
 
         const Stream &s = job.streams[el.stream];
@@ -67,8 +68,71 @@ namespace sst::native::model_lod
       std::unordered_map<std::string_view, uint32_t, ViewHash> seen;
       seen.reserve(n * 2);
       const char *bytes = reinterpret_cast<const char *>(decoded.data());
+      std::vector<char> joined;
+      const size_t joined_bytes = key_bytes + job.shape_bytes;
 
-      for (uint32_t v = 0; v < n; ++v)
+      if (morph)
+      {
+        joined.resize(size_t(n) * joined_bytes);
+
+        for (uint32_t v = 0; v < n; ++v)
+        {
+          std::memcpy(&joined[v * joined_bytes], bytes + size_t(v) * key_bytes, key_bytes);
+          std::memcpy(&joined[v * joined_bytes + key_bytes], &job.shapes[size_t(v) * job.shape_bytes], job.shape_bytes);
+        }
+
+        // LOW: a corner may use a neighbour's tangent / binormal (usage 6 / 7) if it points nearly the same way. The models have one per triangle corner, so nothing would be shared otherwise
+        std::vector<size_t> tangents;
+
+        for (size_t e = 0; e < element_count && job.loose; ++e)
+        {
+          if (job.elements[e].usage == 6 || job.elements[e].usage == 7)
+          {
+            tangents.push_back(e);
+
+            for (uint32_t v = 0; v < n; ++v)
+              std::fill_n(&joined[v * joined_bytes + e * 16], 16, char(0));
+          }
+        }
+
+        auto close = [&](uint32_t a, uint32_t b)
+        {
+          for (size_t e : tangents)
+          {
+            float p[4], q[4];
+            std::memcpy(p, &decoded[(size_t(a) * element_count + e) * 4], 16);
+            std::memcpy(q, &decoded[(size_t(b) * element_count + e) * 4], 16);
+            const float dot = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+            const float pp = p[0] * p[0] + p[1] * p[1] + p[2] * p[2], qq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+
+            if (p[3] != q[3] || (std::memcmp(p, q, 16) && !(dot > 0.0f && dot * dot >= 0.75f * pp * qq))) // (within 30 degrees)
+              return false;
+          }
+
+          return true;
+        };
+
+        std::vector<uint32_t> next(n, ~0u); // other representatives with the same key
+
+        for (uint32_t v = 0; v < n; ++v)
+        {
+          const auto [it, added] = seen.emplace(std::string_view(&joined[v * joined_bytes], joined_bytes), v);
+          uint32_t r0 = it->second;
+
+          while (!added && !close(r0, v) && next[r0] != ~0u)
+            r0 = next[r0];
+
+          if (!added && !close(r0, v))
+          {
+            next[r0] = v;
+            r0 = v;
+          }
+
+          rep[v] = r0;
+        }
+      }
+
+      for (uint32_t v = 0; v < n && !morph; ++v)
         rep[v] = seen.emplace(std::string_view(bytes + size_t(v) * key_bytes, key_bytes), v).first->second;
     }
 
