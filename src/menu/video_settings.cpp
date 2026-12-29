@@ -52,14 +52,29 @@ namespace sst::menu::video
     // Quality presets: the rows they set
     struct PresetRows
     {
-      int shadows, resolution, render_scale, aa_type, aa_level;
+      const char *name;
+      int shadow_quality, shadows, bloom, court_detail, model_detail, reflections, resolution, render_scale, aa_type, aa_level;
     };
 
-    constexpr PresetRows kPresets[3] = {
-        {2, 1, 10, kAaOff, 1}, // LOW: 512 shadows, 720p, 100%, AA off
-        {3, 2, 10, kFxaa, 1},  // MEDIUM: 1024 shadows, 1080p, FXAA
-        {4, 3, 10, kMsaa, 1},  // HIGH: 2048 shadows, 1440p, MSAA 4x
+    constexpr PresetRows kPresets[kCustom] = {
+        // SHADOWS, SHADOW RES, BLOOM, COURT DETAIL (3 VERY LOW, 1 LOW, 2 MEDIUM, 0 HIGH), MODEL DETAIL, REFLECTIONS, RESOLUTION, RENDER SCALE, ANTI-ALIASING
+        {"VERY LOW", 0, 1, 0, 3, 0, 0, 1, 5, kAaOff, 1}, // no shadows, no crowd, 720p with the 3D at 75%
+        {"LOW", 1, 2, 0, 1, 0, 0, 1, 10, kAaOff, 1},     // 720p; what a Galaxy Tab A9+ (Snapdragon 695) holds 60 fps with (run 064)
+        {"MEDIUM", 2, 3, 1, 2, 1, 1, 2, 10, kFxaa, 1},   // 1080p, FXAA, simpler courts and scenery
+        {"HIGH", 3, 3, 1, 0, 2, 1, 2, 10, kFxaa, 1},     // 1080p, FXAA, everything the Xbox 360 shows
+        {"ULTRA", 3, 4, 1, 0, 2, 1, 4, 10, kMsaa, 1},    // 2160p (or the most the monitor shows), 2048 shadows, MSAA 4x
     };
+
+    // A preset's RESOLUTION: at most what the monitor shows
+    int PresetResolution(const Settings &s, const PresetRows &q)
+    {
+      int v = q.resolution;
+
+      while (v > 0 && !ResolutionFits(s, v))
+        --v;
+
+      return v;
+    }
 
     // The aspect ratio the window shows: the presenter's (4:3 picked after startup shows 16:9 until the restart, as the renderer does)
     float WindowAspect(const Settings &s, const BootSettings &boot)
@@ -73,19 +88,30 @@ namespace sst::menu::video
     BootSettings g_boot;
     std::function<void(const sst::window::Request &)> g_set_window;
 
-    // The preset the rows match (CUSTOM if none)
-    void UpdatePreset(Settings &s)
+    // The preset the rows match (CUSTOM if none). The monitor counts (PresetResolution) and isn't known yet when the settings load, so the page asks again
+    int MatchPreset(const Settings &s)
     {
-      s.v[kPreset] = kCustom;
-
-      for (int p = 0; p < 3; ++p)
+      for (int p = 0; p < kCustom; ++p)
       {
         const PresetRows &q = kPresets[p];
 
-        if (s.v[kShadows] == q.shadows && s.v[kResolution] == q.resolution && s.v[kRenderScale] == q.render_scale && s.v[kAaType] == q.aa_type && (q.aa_type != kMsaa || s.v[kAaLevel] == q.aa_level))
-          s.v[kPreset] = p;
+        if (s.v[kShadowQuality] != q.shadow_quality || (q.shadow_quality != 0 && s.v[kShadows] != q.shadows))
+          continue; // (SHADOWS OFF: SHADOW RES doesn't matter)
+
+        if (s.v[kBloom] != q.bloom || s.v[kCourtDetail] != q.court_detail || s.v[kModelDetail] != q.model_detail || s.v[kReflections] != q.reflections)
+          continue;
+
+        if (s.v[kRenderScale] != q.render_scale || s.v[kAaType] != q.aa_type || (q.aa_type == kMsaa && s.v[kAaLevel] != q.aa_level))
+          continue;
+
+        if (s.v[kResolution] == PresetResolution(s, q))
+          return p;
       }
+
+      return kCustom;
     }
+
+    void UpdatePreset(Settings &s) { s.v[kPreset] = MatchPreset(s); }
 
     // The list position whose value is nearest
     int NearestIndex(const int *values, int n, int value)
@@ -257,7 +283,7 @@ namespace sst::menu::video
     }
 
     f << "# sst_rematch video settings (Options > Settings > VIDEO). Values are list\n"
-         "# positions: preset 0 low 1 medium 2 high 3 custom; shadow_resolution 0-4 = 128-2048;\n"
+         "# positions: preset (follows the others) 0 very low 1 low 2 medium 3 high 4 ultra 5 custom; shadow_resolution 0-4 = 128-2048;\n"
          "# shadow_quality 0 off 1 low (players / COM only) 2 medium (no court shadows) 3 high;\n"
          "# bloom 0 off 1 on; court_detail 0 high 1 low (as the PS2 version) 2 medium (low, the singles crowd on doubles / ball game courts) 3 very low (low, no crowd); model_detail 0 low (simpler court and characters) 1 medium (simpler court) 2 high;\n"
          "# reflections 0 off (flat materials) 1 on;\n"
@@ -356,8 +382,13 @@ namespace sst::menu::video
   void ApplyPreset(Settings &s, int preset)
   {
     const PresetRows &q = kPresets[preset];
+    s.v[kShadowQuality] = q.shadow_quality;
     s.v[kShadows] = q.shadows;
-    s.v[kResolution] = q.resolution;
+    s.v[kBloom] = q.bloom;
+    s.v[kCourtDetail] = q.court_detail;
+    s.v[kModelDetail] = q.model_detail;
+    s.v[kReflections] = q.reflections;
+    s.v[kResolution] = PresetResolution(s, q);
     s.v[kRenderScale] = q.render_scale;
     s.v[kAaType] = q.aa_type;
     s.v[kAaLevel] = q.aa_level;
@@ -370,11 +401,11 @@ namespace sst::menu::video
       return; // only MSAA has levels
 
     const RowInfo &info = kRowInfo[row];
-    const int count = row == kPreset ? 3 : info.count; // (CUSTOM is shown, not picked)
-    int v = s.v[row];
+    const int count = row == kPreset ? int(kCustom) : info.count; // (CUSTOM is shown, not picked)
+    int v = row == kPreset ? MatchPreset(s) : s.v[row];
 
     if (row == kPreset && v == kCustom)
-      v = dir > 0 ? -1 : 3; // into LOW (right) or HIGH (left)
+      v = dir > 0 ? -1 : int(kCustom); // into VERY LOW (right) or ULTRA (left)
 
     // COURT DETAIL's values (0 HIGH, 1 LOW, 2 MEDIUM, 3 VERY LOW: LOW keeps the ini's 1) step in their shown order
     if (row == kCourtDetail)
@@ -433,9 +464,10 @@ namespace sst::menu::video
     switch (row)
     {
     case kPreset:
-      return v == kLow ? "LOW" : v == kMedium ? "MEDIUM"
-                             : v == kHigh     ? "HIGH"
-                                              : "CUSTOM";
+    {
+      const int preset = MatchPreset(s);
+      return preset == kCustom ? "CUSTOM" : kPresets[preset].name;
+    }
 
     case kFullscreen:
 

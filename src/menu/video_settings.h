@@ -54,7 +54,7 @@ namespace sst::menu::video
   };
 
   constexpr std::array<RowInfo, kRows> kRowInfo = {{
-      {"preset", "QUALITY PRESET", 4, false},
+      {"preset", "QUALITY PRESET", 6, false},
       {"fullscreen", "FULLSCREEN", 2, false},
       {"shadow_resolution", "SHADOW RES", 5, false}, // (the resolution: "SHADOW RESOLUTION" is wider than the label column, and the pause menu's font has no Q)
       {"shadow_quality", "SHADOWS", 4, false},       // (was CHAR SHADOWS + COURT SHADOWS: their ini keys are read once, Load)
@@ -117,9 +117,11 @@ namespace sst::menu::video
 
   enum Preset : int
   {
+    kVeryLow,
     kLow,
     kMedium,
     kHigh,
+    kUltra,
     kCustom // shown, not picked
   };
 
@@ -133,7 +135,7 @@ namespace sst::menu::video
   // Each row's value is its position in the row's list (see the ini's header comment for what they mean)
   struct Settings
   {
-    std::array<int, kRows> v = {kMedium, 0, 3, 3, 1, 0, 2, 1, 0, 1, 1, 10, kAaOff, 1, 1, 0, 0, 1, 10};
+    std::array<int, kRows> v = {kCustom, 0, 3, 3, 1, 0, 2, 1, 0, 1, 1, 10, kAaOff, 1, 1, 0, 0, 1, 10};
     bool operator==(const Settings &) const = default;
   };
 
@@ -156,6 +158,7 @@ namespace sst::menu::video
   void Apply(const Settings &s);
   void SetWindowHandler(std::function<void(const sst::window::Request &)> handler);
 
+  // All the rows a preset covers: shadows, bloom, court / model detail, reflections, resolution (at most what the monitor shows), render scale, anti-aliasing
   void ApplyPreset(Settings &s, int preset);
 
   // Left / right on a row (dir -1 / +1); the preset follows the rows it covers

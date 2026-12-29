@@ -625,8 +625,8 @@ namespace sst::native
       const uint32_t msaa = aa_type == 2 ? uint32_t(std::clamp(sst::cvars::aa_level.Get(), 2, 8)) : 1;
 
       if (msaa != msaa_ || fxaa_ != (aa_type == 1) || bloom_off_ != !sst::cvars::bloom.Get())
-        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}, picture swap {} (a53)", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa)
-                                                                                                                                    : std::string("off"),
+        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}, picture swap {}", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa)
+                                                                                                                              : std::string("off"),
                     sst::cvars::bloom.Get() ? "on" : "off", sst::cvars::native_present_swap.Get() ? "on" : "off");
 
       msaa_ = msaa;
