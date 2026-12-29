@@ -1,6 +1,6 @@
 SST Rematch for iPhone / iPad
 
-Needs an iPhone or iPad with an A14 chip or newer (iPhone 12 or later, iPad Air 4 or later, M1 iPads), iOS / iPadOS 16.4 or newer
+Needs an iPhone or iPad with an A14 chip or newer (iPhone 12 or later, iPad Air 4 or later, iPad 10th generation or later, M1 iPads) and iOS / iPadOS 18 or newer
 
 1. Install sst_rematch_ios.ipa with your sideloading tool (xtool, AltStore, SideStore, Sideloadly, ...). With a free Apple ID, it must be re-signed every 7 days (AltSotre and SideStore have built-in refreshers in their apps).
 2. Open the app once, then close it: that creates its folder.

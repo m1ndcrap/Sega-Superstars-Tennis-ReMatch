@@ -1180,7 +1180,7 @@ endif()
 # sign it with the player's Apple ID when installing
 if(SST_NATIVE_IOS)
   if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(_sst_min_ios "16.4")
+    set(_sst_min_ios "18.0") # (the Metal renderer needs residency sets)
   else()
     set(_sst_min_ios "${CMAKE_OSX_DEPLOYMENT_TARGET}")
   endif()

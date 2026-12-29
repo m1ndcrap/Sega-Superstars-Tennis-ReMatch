@@ -1,12 +1,12 @@
 # Usage: cmake -DEXE_DIR=<build folder> -DSRC_DIR=<this folder> -DOUT_DIR=<output folder>
-#   -DNAME=<package name> [-DVERSION=x.y] [-DMIN_IOS=16.4] [-DSDK_VERSION=18.5] [-DLLVM_SUFFIX=-20] -P package.cmake
+#   -DNAME=<package name> [-DVERSION=x.y] [-DMIN_IOS=18.0] [-DSDK_VERSION=18.5] [-DLLVM_SUFFIX=-20] -P package.cmake
 # Packages SSTRematch.app as an IPA on macOS or Linux/WSL using Xcode or LLVM tools. Bundles the executable, metadata, icons, shader packs, and libraries as frameworks (Metal only). Game data is supplied separately in Documents/assets. Final signing is handled by the sideloading tool.
 
 if(NOT VERSION)
   set(VERSION "1.0")
 endif()
 if(NOT MIN_IOS)
-  set(MIN_IOS "16.4")
+  set(MIN_IOS "18.0")
 endif()
 
 set(_payload "${OUT_DIR}/Payload")

@@ -97,7 +97,7 @@
                 "CMAKE_SYSTEM_PROCESSOR": "arm64",
                 "CMAKE_OSX_SYSROOT": "iphoneos",
                 "CMAKE_OSX_ARCHITECTURES": "arm64",
-                "CMAKE_OSX_DEPLOYMENT_TARGET": "16.4",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "18.0",
                 "CMAKE_C_COMPILER": "clang",
                 "CMAKE_CXX_COMPILER": "clang++",
                 "CMAKE_C_FLAGS": "-mcpu=apple-a14",
@@ -120,7 +120,7 @@
             "binaryDir": "${sourceDir}/out/build/${presetName}",
             "toolchainFile": "${sourceDir}/cmake/ios-linux.toolchain.cmake",
             "cacheVariables": {
-                "CMAKE_OSX_DEPLOYMENT_TARGET": "16.4",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "18.0",
                 "CMAKE_C_FLAGS": "-mcpu=apple-a14",
                 "CMAKE_CXX_FLAGS": "-mcpu=apple-a14",
                 "CMAKE_MACOSX_BUNDLE": "OFF",
