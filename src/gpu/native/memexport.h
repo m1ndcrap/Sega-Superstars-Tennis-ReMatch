@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -98,6 +99,10 @@ namespace sst::native
     // Waits until every job up to and including `ticket` has finished.
     void Wait(uint64_t ticket);
     uint64_t finished() const; // highest finished ticket
+
+    // Blend shape shaders without the interpreter (memexport_blend.h); turns itself off when a comparison differs
+    std::atomic<bool> direct_blend{true};
+    std::atomic<uint64_t> blend_runs{0}, blend_mismatches{0};
 
   private:
     struct Pool;

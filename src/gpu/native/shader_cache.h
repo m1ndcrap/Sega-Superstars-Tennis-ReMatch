@@ -139,6 +139,11 @@ namespace sst::native
 
     // Every shader of the SPIR-V pack with the values of its specialization constant draws can ask for; true: a vertex shader
     std::vector<std::pair<gfx::ShaderCode, bool>> PackShaders() const;
+
+    bool spirv() const { return format_ == gfx::ShaderFormat::kSpirv; }
+
+    // Pixel shaders in the pack that can leave out their shine
+    uint32_t PackFlatShaders() const;
     uint64_t PackId() const;
 
     // <exe>/cache (the containers / spirv folders' parent)

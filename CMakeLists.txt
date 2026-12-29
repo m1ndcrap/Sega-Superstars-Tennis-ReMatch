@@ -233,6 +233,7 @@ if(WIN32 OR SST_NATIVE_POSIX)
     src/gpu/native/shader_cache.cpp
     src/gpu/native/vertex_format.cpp
     src/gpu/native/memexport.cpp
+    src/gpu/native/memexport_blend.cpp
     src/gpu/native/memexport_gpu.cpp
     src/gpu/native/cpu_shader.cpp
     src/gpu/native/ucode_analysis.cpp

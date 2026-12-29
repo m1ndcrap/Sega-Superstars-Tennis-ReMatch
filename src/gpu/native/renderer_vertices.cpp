@@ -1,5 +1,6 @@
 // Vertex layouts, indices, streams and uploads
 
+#include "gpu/native/memexport_blend.h"
 #include "gpu/native/draw_context.h"
 #include "game/court_data.h"
 #include "gpu/native/parallel_pool.h"
@@ -980,6 +981,35 @@ namespace sst::native
         }
       }
 
+      // A morphing mesh drawn with a lighter index buffer: decode only the vertices that one names
+      const std::vector<uint32_t> *used = nullptr;
+
+      if (reads_morph && call.indexed && !computed_fetch && !rect_list && !call.up_data && !capture_active_ && !DebugReadsVertices() && sst::cvars::native_decode_used_only.Get())
+      {
+        LodEntry *const lod = FindLod(d);
+        d.lod = lod;
+        d.lod_looked = true;
+
+        if (lod)
+        {
+          if (lod->used.empty())
+          {
+            lod->used = lod->indices;
+
+            for (uint32_t &i : lod->used)
+              i -= d.vmin;
+
+            std::sort(lod->used.begin(), lod->used.end());
+            lod->used.erase(std::unique(lod->used.begin(), lod->used.end()), lod->used.end());
+          }
+
+          if (lod->used.back() < vertex_count && lod->used.size() * 10 < size_t(vertex_count) * 9)
+            used = &lod->used;
+        }
+
+        stats_.vtx_morph_whole += !used;
+      }
+
       // Reuse decoded morph vertices within a frame until an overlapping memexport write.
       uint64_t morph_key = 0;
       uint32_t morph_begin = UINT32_MAX, morph_end = 0;
@@ -1035,8 +1065,16 @@ namespace sst::native
         if (ok && morph_begin < morph_end)
         {
           morph_key = XXH3_64bits(words, n * sizeof(uint64_t)) | 1;
+          auto it = morph_decoded_.find(morph_key);
 
-          if (auto it = morph_decoded_.find(morph_key); it != morph_decoded_.end())
+          if (used && it == morph_decoded_.end())
+          {
+            const uint64_t part[2] = {morph_key, static_cast<LodEntry *>(d.lod)->key};
+            morph_key = XXH3_64bits(part, sizeof(part)) | 1;
+            it = morph_decoded_.find(morph_key);
+          }
+
+          if (it != morph_decoded_.end())
           {
             bool written = false;
 
@@ -1090,7 +1128,7 @@ namespace sst::native
           capture_host_ = nullptr;
           list_->SetVertexBuffer(0, gpu_vb, vertex_count * host_stride, host_stride);
 
-          if (morph_key && morph_decoded_.size() < 4096)
+          if (morph_key && !used && morph_decoded_.size() < 4096)
             morph_decoded_[morph_key] = {gpu_vb, vertex_count * host_stride, memexport_write_seq_, morph_begin, morph_end};
 
           list_->SetVertexBuffer(kZeroInputSlot, zero_buffer_->gpu, 256, 0);
@@ -1112,7 +1150,7 @@ namespace sst::native
         if (computed_fetch)
           stats_.vtx_decoded_computed += vertex_count;
         else if (reads_morph)
-          stats_.vtx_decoded_morph += vertex_count;
+          stats_.vtx_decoded_morph += used ? used->size() : vertex_count;
         else if (ventry)
           stats_.vtx_decoded_miss += vertex_count;
         else if (GeoCacheUsable() && !call.up_data && !rect_list)
@@ -1316,34 +1354,59 @@ namespace sst::native
 
             // Split large decodes across workers and caller; wait before returning.
             const uint32_t words = uint32_t(plan_n) * 4;
+            const uint32_t decode_count = used ? uint32_t(used->size()) : vertex_count;
 
-            if (vertex_count >= kParallelDecodeMin && sst::cvars::native_parallel_decode.Get() && !capture_active_)
+            // Vertices, or entries of the list, [v0, v1)
+            const auto decode_part = [&](uint32_t v0, uint32_t v1)
+            {
+              if (!used)
+              {
+                decode(v0, v1, out + size_t(v0) * words);
+                return;
+              }
+
+              const uint32_t *const list = used->data();
+
+              for (uint32_t i = v0; i < v1;)
+              {
+                uint32_t end = i + 1;
+
+                while (end < v1 && list[end] == list[end - 1] + 1)
+                  ++end;
+
+                decode(list[i], list[end - 1] + 1, out + size_t(list[i]) * words);
+                i = end;
+              }
+            };
+
+            if (decode_count >= kParallelDecodeMin && sst::cvars::native_parallel_decode.Get() && !capture_active_)
             {
               if (!decode_pool_)
                 decode_pool_ = std::make_unique<ParallelPool>(2);
 
 #if defined(__ANDROID__)
               // Small pieces, each thread taking the next: with one third each, the big core waited for the small ones to end theirs
-              const uint32_t parts = (vertex_count + 511) / 512;
+              const uint32_t parts = (decode_count + 511) / 512;
 #else
-              const uint32_t parts = std::min(decode_pool_->threads() + 1, (vertex_count + kParallelDecodeMin / 2 - 1) / (kParallelDecodeMin / 2));
+              const uint32_t parts = std::min(decode_pool_->threads() + 1, (decode_count + kParallelDecodeMin / 2 - 1) / (kParallelDecodeMin / 2));
 #endif
-              const uint32_t chunk = (vertex_count + parts - 1) / parts;
+              const uint32_t chunk = (decode_count + parts - 1) / parts;
               decode_pool_->Run(parts, [&](uint32_t part)
                                 {
-                const uint32_t v0 = part * chunk, v1 = std::min(vertex_count, v0 + chunk);
+                const uint32_t v0 = part * chunk, v1 = std::min(decode_count, v0 + chunk);
 
                 if (v0 < v1)
-                  decode(v0, v1, out + size_t(v0) * words); });
+                  decode_part(v0, v1); });
               ++stats_.vtx_parallel_draws;
             }
             else
             {
-              decode(0, vertex_count, out);
+              decode_part(0, decode_count);
             }
 
             out += size_t(vertex_count) * words;
-            stats_.vtx_decoded_fast += vertex_count;
+            stats_.vtx_decoded_fast += decode_count;
+            stats_.vtx_decoded_left_out += vertex_count - decode_count;
           }
           else
           {
@@ -1519,6 +1582,10 @@ namespace sst::native
     {
       // Welded / simplified model indices (model_lod.h)
     }
+    else if (d.lod)
+    {
+      return false; // No room for them, and the vertices the original indices need may not have been decoded
+    }
     else if (call.indexed && index_hit)
     {
       ++stats_.geo_index_hits;
@@ -1560,22 +1627,185 @@ namespace sst::native
   }
 
   // Build model LOD off-thread (sst_native_lod_budget): weld eligible triangle lists; simplify courts/NPCs at MEDIUM or LOW, characters at LOW. True: indices bound and draw_count set.
-  bool Renderer::BindLod(DrawContext &d)
+  void Renderer::NoteMorphSource(const uint32_t *ucode, uint32_t dwords, const float *constants, const uint32_t *fetch)
+  {
+    const memexport_blend::Shader &shader = memexport_blend::Recognise(ucode, dwords);
+
+    if (!shader.targets)
+      return;
+
+    uint32_t stream[4];
+    std::memcpy(stream, constants, 16);
+    const uint32_t fc0 = fetch[2 * shader.slot], fc1 = fetch[2 * shader.slot + 1];
+
+    if ((stream[0] >> 30) != 1 || stream[1] != 0x4B000000u || ((stream[2] >> 8) & 0x3F) != 36 || (fc0 & 3) != 3)
+      return;
+
+    if (morph_sources_.size() > 4096)
+      morph_sources_.clear();
+
+    const uint32_t begin = (stream[0] << 2) & 0x1FFFFFFFu;
+    MorphSource &s = morph_sources_[begin];
+    s.end = begin + 4 * (stream[3] & 0x7FFFFFu);
+    s.src = fc0 & 0x1FFFFFFCu;
+    s.src_bytes = fc1 & 0x03FFFFFCu;
+    s.stride = 4 * shader.stride;
+    s.shapes = shader.targets + 1;
+    s.frame = submitted_;
+
+    for (uint32_t i = 0; i < s.shapes; ++i)
+      s.offsets[i] = 4 * uint32_t(shader.offsets[i]);
+  }
+
+  uint64_t Renderer::MorphSourceContent(uint32_t phys, uint32_t bytes)
+  {
+    constexpr uint32_t kMaxChanges = 24;
+
+    if (source_contents_.size() > 4096)
+      source_contents_.clear();
+
+    SourceContent &c = source_contents_[uint64_t(phys) << 32 | bytes];
+
+    if (c.frame == submitted_ || c.changes >= kMaxChanges)
+      return c.changes >= kMaxChanges ? 0 : c.hash;
+
+    if (!GeoWatchUsable())
+      return 0;
+
+    c.frame = submitted_;
+
+    // No watch for it: looked at every 8th frame. None has ever changed under its address so far
+    if (c.hash && c.false_alarms > 8 && ((submitted_ + (phys >> 7)) & 7) != 0)
+      return c.hash;
+
+    const uint32_t stamp = write_watch::Stamp(phys, bytes); // Before the hash: a write during it moves the next one
+
+    if (c.armed && c.stamp == stamp)
+      return c.hash;
+
+    // Pages shared with something rewritten all the time: no more faults for them
+    const bool watch = c.false_alarms <= 8;
+
+    if (watch)
+      write_watch::Arm(phys, bytes);
+
+    const uint64_t hash = XXH3_64bits(physical_membase_ + phys, bytes) | 1;
+    ++stats_.morph_source_hashes;
+
+    if (c.hash && c.hash != hash)
+    {
+      ++stats_.morph_source_changes;
+
+      if (++c.changes == kMaxChanges)
+        REXLOG_INFO("[sst-native] blend shape input at {:08X} ({} bytes) keeps changing: its draws are decoded whole", phys, bytes);
+    }
+    else if (c.hash)
+    {
+      ++c.false_alarms;
+    }
+
+    c.hash = hash;
+    c.stamp = stamp;
+    c.armed = watch;
+    return c.changes >= kMaxChanges ? 0 : hash;
+  }
+
+  // The blend shape run a morph draw reads (null: none, more than one, or other vertex data that isn't from loaded model files), which stream has it and the draw's first vertex in it
+  const Renderer::MorphSource *Renderer::FindMorphSource(const DrawContext &d, uint32_t &stream, uint32_t &first, uint32_t &file_base)
+  {
+    const MorphSource *found = nullptr;
+    const uint32_t count = d.vmax - d.vmin + 1;
+
+    auto from_file = [&](uint32_t phys)
+    {
+      const uint32_t file = ModelFileId(phys);
+      return file && file < model_names_.size() && !model_names_[file].empty() && model_names_[file][0] != '(';
+    };
+
+    // Why a morph draw is decoded whole: the first few, for the log
+    auto miss = [&](const char *why, uint32_t i) -> const MorphSource *
+    {
+      if (morph_miss_logged_ < 12 && LogOnce(0xD600000000000000ull ^ (uint64_t(d.vs_entry ? d.vs_entry->hash : 0) >> 8) ^ uint64_t(i) << 50))
+      {
+        ++morph_miss_logged_;
+        std::string text;
+
+        for (uint32_t k = 0; k < d.fetch_stream_count; ++k)
+        {
+          const uint32_t phys = d.resolved[k].phys, file = phys ? ModelFileId(phys + d.first_vertex * d.fetch_streams[k].stride) : 0;
+          text += std::format(" [{:08X} stride {} {}]", phys, d.fetch_streams[k].stride, file < model_names_.size() ? model_names_[file] : std::string());
+        }
+
+        REXLOG_INFO("[sst-native] morph draw decoded whole: {} (stream {}), vertices {}+{}, streams{}", why, i, d.first_vertex, count, text);
+      }
+
+      return nullptr;
+    };
+
+    for (uint32_t i = 0; i < d.fetch_stream_count; ++i)
+    {
+      if (!d.resolved[i].phys)
+        return miss("user memory", i);
+
+      const uint64_t begin = d.resolved[i].phys + uint64_t(d.first_vertex) * d.fetch_streams[i].stride;
+      const uint64_t end = begin + uint64_t(count) * d.fetch_streams[i].stride;
+      auto it = morph_sources_.upper_bound(uint32_t(begin));
+
+      if (it != morph_sources_.begin() && (--it)->second.frame == submitted_ && end <= it->second.end)
+      {
+        const MorphSource &s = it->second;
+
+        if (found || d.fetch_streams[i].stride != 12 || (begin - it->first) % 12)
+          return miss(found ? "two morph outputs" : "another layout", i);
+
+        first = uint32_t((begin - it->first) / 12);
+
+        if ((uint64_t(first) + count) * s.stride > s.src_bytes || !GuestPhysicalReadable(s.src, s.src_bytes))
+          return miss("its shapes can't be read", i);
+
+        found = &s;
+        stream = i;
+      }
+      else if (!from_file(uint32_t(begin)) || !from_file(uint32_t(end - 1)))
+      {
+        return miss("a stream that isn't in a loaded model file", i);
+      }
+      else if (!file_base)
+      {
+        file_base = uint32_t(begin);
+      }
+    }
+
+    if (!found)
+      return miss("no blend shape run wrote it", 0);
+
+    return file_base ? found : miss("nothing but the blend's output", 0);
+  }
+
+  Renderer::LodEntry *Renderer::FindLod(DrawContext &d)
   {
     const DrawCall &call = d.call;
     const int detail = std::clamp(sst::cvars::model_detail.Get(), 0, 2);
     // Simplify morph snapshots at LOW; never weld changing morph vertices.
     const bool morph = d.reads_morph;
-    const bool weld = sst::cvars::native_weld.Get() && !morph;
+    uint32_t morph_stream = 0, morph_first = 0, morph_file = 0;
+    const bool possible = call.indexed && !d.convert && !d.rect_list && call.prim == 4 && !d.computed_fetch && d.vmax >= d.vmin;
+    const MorphSource *source = morph && possible && sst::cvars::native_weld.Get() ? FindMorphSource(d, morph_stream, morph_first, morph_file) : nullptr;
+    const uint64_t shapes_hash = source ? MorphSourceContent(source->src, source->src_bytes) : 0;
 
-    if ((!weld && detail >= 2) || (morph && detail != 0) || !call.indexed || d.convert || d.rect_list || call.prim != 4 || d.computed_fetch || !d.ientry || !d.ihash || !d.ib_src || !(in_scene_pass_ || in_shadow_pass_) || !d.fetch_stream_count || d.vmax < d.vmin || call.count < 3)
-      return false;
+    if (!shapes_hash)
+      source = nullptr;
 
-    const uint32_t stream_base = FirstStreamPhys(d);
+    const bool weld = sst::cvars::native_weld.Get() && (!morph || source);
+
+    if ((!weld && detail >= 2) || (morph && !source && detail != 0) || !call.indexed || d.convert || d.rect_list || call.prim != 4 || d.computed_fetch || !d.ientry || !d.ihash || !d.ib_src || !(in_scene_pass_ || in_shadow_pass_) || !d.fetch_stream_count || d.vmax < d.vmin || call.count < 3)
+      return nullptr;
+
+    const uint32_t stream_base = source ? morph_file : FirstStreamPhys(d);
     const uint32_t file = ModelFileId(stream_base);
 
     if (!file || file >= model_names_.size() || model_names_[file].empty())
-      return false;
+      return nullptr;
 
     const std::string &name = model_names_[file];
     const bool skinned = Skinned(d.vs_entry);
@@ -1583,7 +1813,7 @@ namespace sst::native
     const bool unknown_file = name.rfind("(not a known", 0) == 0;
 
     if (name[0] == '(' && !(unknown_file && skinned && !morph))
-      return false;
+      return nullptr;
 
     const bool character = name.rfind("characters\\", 0) == 0;
     const bool npc = skinned && !morph && (unknown_file || name.rfind("stadium\\", 0) == 0);
@@ -1614,8 +1844,10 @@ namespace sst::native
 
     bool simplify = ((court || npc) && detail <= 1) || (character && detail == 0);
 
-    if (morph && !character)
-      return false;
+    if (source)
+      simplify = false; // (the welded shape is the same picture; one frame's shape says little about the others)
+    else if (morph && !character)
+      return nullptr;
 
     // Restrict simplification to opaque draws to avoid warped skies and alpha-tested details.
     if (simplify && sst::cvars::model_lod_opaque_only.Get())
@@ -1670,10 +1902,10 @@ namespace sst::native
 
     // Include vertex bytes in unknown-file keys to detect reused memory.
     if (unknown_file && !simplify)
-      return false;
+      return nullptr;
 
     if (!weld && !simplify)
-      return false;
+      return nullptr;
 
     if (!lod_builder_)
       lod_builder_ = std::make_unique<model_lod::Builder>();
@@ -1711,6 +1943,7 @@ namespace sst::native
 
         e.state = r.useful ? 2 : 3;
         e.indices = std::move(r.indices);
+        e.used.clear();
         e.tris_before = r.triangles_before;
         e.tris_after = r.triangles_after;
         ++stats_.lod_built;
@@ -1742,14 +1975,14 @@ namespace sst::native
         content = XXH3_64bits(d.resolved[0].src + begin, size_t(bytes));
     }
 
-    uint64_t words[16 + 3 * kMaxStreams] = {d.ihash, call.start, call.count, call.base_vertex, d.vmin, d.vmax, d.index32, d.key.layout_hash, uint64_t(weld) | uint64_t(simplify) << 1,
+    uint64_t words[16 + 3 * kMaxStreams] = {d.ihash, call.start, call.count, call.base_vertex, d.vmin, d.vmax, d.index32, d.key.layout_hash, uint64_t(weld) | uint64_t(simplify) << 1 | uint64_t(source && detail == 0) << 2,
                                             std::bit_cast<uint32_t>(ratio), std::bit_cast<uint32_t>(error), lod_file_loads_, d.fetch_stream_count, content,
                                             std::bit_cast<uint64_t>(sst::cvars::model_lod_uv_weight.Get()), 0};
     size_t nw = 16;
 
     for (uint32_t i = 0; i < d.fetch_stream_count && i < kMaxStreams; ++i)
     {
-      words[nw++] = d.resolved[i].phys;
+      words[nw++] = source && i == morph_stream ? shapes_hash + morph_first : d.resolved[i].phys; // (the shapes themselves, not where they are)
       words[nw++] = d.fetch_streams[i].stride;
       words[nw++] = d.resolved[i].endian;
     }
@@ -1763,6 +1996,7 @@ namespace sst::native
       const auto put = lod_entries_.try_emplace(key);
       found = &put.first->second;
       added = put.second;
+      found->key = key;
       lod_front_.Put(key, found);
     }
 
@@ -1786,7 +2020,7 @@ namespace sst::native
           lod_entries_.erase(key); // Retry next frame
         }
 
-        return false;
+        return nullptr;
       }
 
       lod_budget_used_ += count;
@@ -1794,8 +2028,8 @@ namespace sst::native
       job->key = key;
       job->weld = weld;
       job->simplify = simplify;
-      job->loose = simplify && (character || npc);
-      job->snapshot = morph;
+      job->loose = source ? detail == 0 : simplify && (character || npc);
+      job->snapshot = morph && !source;
       job->ratio = ratio;
       job->error = error;
       job->uv_weight = float(std::max(sst::cvars::model_lod_uv_weight.Get(), 0.0));
@@ -1852,6 +2086,19 @@ namespace sst::native
         job->streams.push_back(std::move(s));
       }
 
+      if (source)
+      {
+        job->morph_stream = int(morph_stream);
+        job->shape_bytes = 6 * source->shapes;
+        job->shapes.resize(size_t(count) * job->shape_bytes);
+        const uint8_t *in = physical_membase_ + source->src + morph_first * source->stride;
+        uint8_t *out = job->shapes.data();
+
+        for (uint32_t v = 0; v < count; ++v, in += source->stride)
+          for (uint32_t k = 0; k < source->shapes; ++k, out += 6)
+            std::memcpy(out, in + source->offsets[k], 6);
+      }
+
       for (size_t h = 0; h < d.host_elements.size(); ++h)
       {
         const DrawContext::HostElement &he = d.host_elements[h];
@@ -1868,12 +2115,20 @@ namespace sst::native
       e.state = 1;
       ++stats_.lod_jobs;
       lod_builder_->Submit(std::move(job));
-      return false;
+      return nullptr;
     }
 
-    if (e.state != 2 || e.indices.empty())
+    return e.state == 2 && !e.indices.empty() ? &e : nullptr;
+  }
+
+  bool Renderer::BindLod(DrawContext &d)
+  {
+    LodEntry *const found = d.lod_looked ? static_cast<LodEntry *>(d.lod) : FindLod(d);
+
+    if (!found)
       return false;
 
+    LodEntry &e = *found;
     const uint32_t bytes = uint32_t(e.indices.size() * 4);
 
     if (e.geo.size == bytes && e.geo.generation == geo_generation_)

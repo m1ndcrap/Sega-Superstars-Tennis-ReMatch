@@ -531,7 +531,7 @@ namespace sst::native
     const GpuMorphOutput *PrevGpuOutput(uint64_t begin, uint64_t end) const; // (the latest of last frame's runs writing into [begin, end))
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> gpu_decode_check_last_;
     std::chrono::steady_clock::time_point gpu_decode_check_any_{};
-    const uint8_t *gpu_decode_pending_ = nullptr; // (the sampled draw's GPU output, for GpuDecodeCheck)
+    const uint8_t *gpu_decode_pending_ = nullptr; // The sampled draw's GPU output, for GpuDecodeCheck
     uint64_t gpu_decode_pending_vs_ = 0;
     struct GpuDecodeSample
     {
@@ -557,6 +557,7 @@ namespace sst::native
     {
       bool ok = false, flat = false;
       float x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+      uint32_t loose = 0; // Quads not touching the top or bottom edge (up to 16 quads)
     };
 
     DrawExtent MeasureDraw(const uint8_t *base, const DrawCall &call, uint32_t vs_obj, const ShaderEntry *vs_entry, uint32_t first_vertex, uint32_t vertex_count, uint64_t data_hash = 0);
@@ -808,6 +809,7 @@ namespace sst::native
       bool fit = false;               // squeezed into the centred 16:9 box
       float edge_a = 0, edge_b = 0;   // a layer on one edge of the frame: clip x' = a x + b (0: none)
       float edge_ay = 0, edge_by = 0; // (screens taller than 16:9) a layer on the top or bottom edge: clip y' = a y + b (0: none)
+      uint32_t loose = 0;             // with edge_ay: quads of the batch that are fitted to the box all the same (ui_quads.h)
       bool fill = false;              // the movie behind the main menu, stretched to the screen's right edge (edge_a / edge_b)
       bool cover = false;             // (phones) the title screen's movie: scaled up evenly to cover the whole screen (cropped above and below)
     };
@@ -820,6 +822,7 @@ namespace sst::native
     bool DebugFilterDraw(DrawContext &d);
     bool DebugBisectHides(DrawContext &d);
     void DebugAfterVertexDecode(DrawContext &d, const uint8_t *host);
+    static bool DebugReadsVertices(); // whether that looks at all of a morph draw's vertices
     void DebugMarkDraw(DrawContext &d);
     void DebugAfterDraw(DrawContext &d);
 
@@ -914,6 +917,13 @@ namespace sst::native
     uint32_t ModelFileId(uint32_t phys);
     // A draw from a character's own model file (characters\<name>\<name>.gog): its unskinned parts are the racket (and its superstar effects)
     bool CharacterModelDraw(const DrawContext &d);
+    void CheckReflections();
+    static bool ReflectionsOn();
+    bool FlatMaterial(const DrawContext &d);
+    bool FromModelFile(const DrawContext &d, const char *prefix); // any of the draw's vertex data
+    int reflections_seen_ = -1;
+    std::vector<ShaderEntry *> shiny_; // pixel shaders of the game's that have versions for it
+    std::unordered_set<const ShaderEntry *> known_shiny_;
 
     // BuildVertexLayout's results by shader + live fetch words (LayoutCacheEntry is complete only in renderer_vertices.cpp, hence shared_ptr)
     struct LayoutCacheEntry;
@@ -925,15 +935,45 @@ namespace sst::native
       std::vector<uint32_t> indices;
       GeoEntry geo;
       uint32_t tris_before = 0, tris_after = 0;
-      uint32_t retries = 0; // (state 4: a morph snapshot without a shape, built again)
+      uint64_t key = 0;
+      std::vector<uint32_t> used; // Sorted referenced vertices; only these are decoded for morphs
+      uint32_t retries = 0;       // Retries for morph snapshots missing shapes
     };
     std::unordered_map<uint64_t, LodEntry> lod_entries_;
     FrontCache<LodEntry, 4096> lod_front_;
     std::unique_ptr<model_lod::Builder> lod_builder_;
     uint32_t lod_file_loads_ = ~0u, lod_budget_used_ = 0, lod_logged_ = 0;
     uint64_t lod_frame_ = ~0ull;
+
+    // Where this frame's blend shape runs read from, by where they write (3 floats a vertex): vertices with the same shapes can share one
+    struct MorphSource
+    {
+      uint32_t end = 0;                // of the output
+      uint32_t src = 0, src_bytes = 0; // the input buffer
+      uint32_t stride = 0, shapes = 0; // bytes a vertex; base and targets
+      uint32_t offsets[5] = {};        // bytes
+      uint64_t frame = ~0ull;
+    };
+    std::map<uint32_t, MorphSource> morph_sources_;
+    uint32_t morph_miss_logged_ = 0;
+    void NoteMorphSource(const uint32_t *ucode, uint32_t dwords, const float *constants, const uint32_t *fetch);
+
+    // file_base: an address in the model file the draw's other vertex data comes from
+    const MorphSource *FindMorphSource(const DrawContext &d, uint32_t &stream, uint32_t &first, uint32_t &file_base);
+
+    // What such an input buffer holds (the game fills them itself, outside its model files): a hash, taken again only after a write; 0: it keeps changing
+    struct SourceContent
+    {
+      uint64_t hash = 0, frame = ~0ull;
+      uint32_t stamp = 0, changes = 0, false_alarms = 0;
+      bool armed = false;
+    };
+
+    std::unordered_map<uint64_t, SourceContent> source_contents_;
+    uint64_t MorphSourceContent(uint32_t phys, uint32_t bytes);
+    LodEntry *FindLod(DrawContext &d); // the entry if it is ready, else null (starts building it)
     bool BindLod(DrawContext &d);
-    std::unordered_set<uint64_t> top_shaders_saved_; // (the heaviest vertex shaders' containers written to cache/top_shaders)
+    std::unordered_set<uint64_t> top_shaders_saved_; // The heaviest vertex shaders' containers written to cache/top_shaders
     bool draw_composite_ = false;
     bool draw_texture_deferred_ = false; // this draw samples a texture whose upload waits for a later frame (BindTextures): not drawn
     bool draw_movie_ = false;            // this draw samples a movie's Y plane (1280x720, k_8: CRI's textures)
@@ -1236,7 +1276,7 @@ namespace sst::native
       double submit_targets_ms = 0, submit_call_ms = 0;             // (frame end: presenting the render targets / the driver's submit)
       double submit_end_ms = 0, submit_uploads_ms = 0;
       double one_ahead_wait_ms = 0;
-      uint64_t vtx_hash_bytes = 0, vtx_decoded_morph = 0, vtx_decoded_dynamic = 0, vtx_decoded_miss = 0, vtx_decoded_uncacheable = 0, vtx_decoded_computed = 0, vtx_decoded_fast = 0;
+      uint64_t vtx_hash_bytes = 0, vtx_decoded_morph = 0, vtx_decoded_dynamic = 0, vtx_decoded_miss = 0, vtx_decoded_uncacheable = 0, vtx_decoded_computed = 0, vtx_decoded_fast = 0, vtx_decoded_left_out = 0, vtx_morph_whole = 0, flat_draws = 0, morph_source_hashes = 0, morph_source_changes = 0;
       uint64_t scissored_draws = 0;
       uint64_t pipelines_created = 0, pipelines_failed = 0, pipelines_from_cache = 0, skip_pipeline_pending = 0;
       double pipeline_ms = 0;

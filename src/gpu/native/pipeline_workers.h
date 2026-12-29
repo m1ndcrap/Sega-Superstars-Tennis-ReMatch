@@ -38,6 +38,18 @@ namespace sst::native
         {
           const std::string f = e.path().filename().string();
 
+          std::error_code size_ec;
+
+          // Reuse the previous shader cache if it is below 160 MB.
+          if (f.ends_with(".vulkan.bin") && f.starts_with(base + "_") && f.size() == name.size() + 11 && f != name + ".vulkan.bin" && !std::filesystem::exists(sst::paths::FastCacheDir() / (name + ".vulkan.bin"), size_ec) &&
+              e.file_size(size_ec) < (160u << 20))
+          {
+            std::filesystem::rename(e.path(), sst::paths::FastCacheDir() / (name + ".vulkan.bin"), size_ec);
+
+            if (!size_ec)
+              continue;
+          }
+
           if (f.ends_with(".vulkan.bin") && (f == base + ".vulkan.bin" || (f.starts_with(base + "_") && f.size() == name.size() + 11)) && f != name + ".vulkan.bin")
             old.push_back(e.path());
         }
@@ -431,13 +443,26 @@ namespace sst::native
 
         {
           std::unique_lock lock(mutex);
+
+          // Precompile shaders on small cores during menus, movies and loading screens. Disable most gameplay compilation on Android to avoid FPS drops.
+#if defined(__ANDROID__)
+          constexpr bool kDuringPlay = false;
+#else
+          constexpr bool kDuringPlay = true;
+#endif
+          const auto idle = [&]
+          { return quiet.load(std::memory_order_relaxed); };
           const auto pack_turn = [&]
-          { return pack_next < pack.size() && ((!big && index == 0) || quiet.load(std::memory_order_relaxed)); };
+          { return !big && pack_next < pack.size() && (idle() || (kDuringPlay && index == 0)); };
+          const auto created_turn = [&]
+          { return !big && !created.empty() && (idle() || kDuringPlay); };
+          const auto whole_turn = [&] // Allow one worker during gameplay to reduce GPU load
+          { return !big && !whole.empty() && (index == 0 || idle() || kDuringPlay); };
           const auto big_turn = [&]
-          { return (burst && !queue.empty()) || (quiet.load(std::memory_order_relaxed) && (!queue.empty() || !created.empty() || pack_turn())); };
+          { return !queue.empty() && (burst || quiet.load(std::memory_order_relaxed)); };
 
           wake.wait(lock, [&]
-                    { return quit || (big ? big_turn() : !queue.empty() || !created.empty() || !whole.empty() || pack_turn()); });
+                    { return quit || (big ? big_turn() : !queue.empty() || created_turn() || whole_turn() || pack_turn()); });
 
           if (quit)
             return;
@@ -452,15 +477,15 @@ namespace sst::native
             if (queue.empty())
               burst = false;
           }
-          else if (!created.empty())
-          {
-            shader = created.front();
-            created.pop_front();
-          }
-          else if (!whole.empty() && !big)
+          else if (whole_turn())
           {
             job = std::move(whole.front());
             whole.pop_front();
+          }
+          else if (created_turn())
+          {
+            shader = created.front();
+            created.pop_front();
           }
         }
 

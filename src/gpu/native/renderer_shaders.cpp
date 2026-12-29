@@ -1,5 +1,6 @@
 // The bound shaders (objects the hooks missed are rebuilt) and CPU runs of a draw's vertex shader (debug checks, computed fetch indices)
 
+#include "gpu/native/ui_quads.h"
 #include "gpu/native/draw_context.h"
 #include "gpu/native/renderer_debug.h"
 
@@ -326,6 +327,8 @@ namespace sst::native
     MemexportStats ignored;
     bool any = false, flat = true;
     float x0 = FLT_MAX, x1 = -FLT_MAX, y0 = FLT_MAX, y1 = -FLT_MAX;
+    const bool quads = vertex_count % 4 == 0 && vertex_count <= 4 * ui_quads::kMax;
+    std::array<ui_quads::Box, ui_quads::kMax> boxes;
 
     // Runs the shader for check_indices_ and folds the positions into the extent
     auto run = [&]() -> bool
@@ -350,6 +353,9 @@ namespace sst::native
 
         const float x = p[0] / p[3], y = p[1] / p[3];
         x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+
+        if (quads)
+          boxes[(check_indices_[v] - first_vertex) / 4].Add(x, y);
       }
 
       return true;
@@ -410,7 +416,7 @@ namespace sst::native
     if (!any)
       return e;
 
-    e = {true, flat, x0, x1, y0, y1};
+    e = {true, flat, x0, x1, y0, y1, quads && flat ? ui_quads::Loose(boxes, vertex_count / 4) : 0};
     return e;
   }
 

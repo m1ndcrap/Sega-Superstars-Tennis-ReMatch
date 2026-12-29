@@ -108,6 +108,30 @@ namespace sst::native
       pipeline_workers_->PreparePack(shaders_->PackShaders(), shaders_->PackId());
   }
 
+  // Reflections changed: the other versions of the game's shaders are prepared
+  void Renderer::CheckReflections()
+  {
+    const int mode = ReflectionsOn();
+
+    if (mode == reflections_seen_ || !shaders_)
+      return;
+
+    const uint32_t able = shaders_->PackFlatShaders();
+
+    if (!mode && !able)
+      REXLOG_WARN("[sst-native] reflections OFF: the shader pack is from before this setting (bake it again: tools/gather_shaders.py --pack); shiny materials stay");
+    else
+      REXLOG_INFO("[sst-native] reflections {} ({} shaders in the pack can go without)", mode ? "ON" : "OFF", able);
+
+    const bool changed = reflections_seen_ >= 0;
+    reflections_seen_ = mode;
+
+    // The shaders the game has so far, in the versions this setting needs
+    if (changed)
+      for (size_t i = 0; i < shiny_.size(); ++i)
+        PrepareShader(shiny_[i]);
+  }
+
   // Render thread, when the game creates a shader: compiled now instead of at its first draw
   void Renderer::PrepareShader(ShaderEntry *entry)
   {
@@ -122,8 +146,21 @@ namespace sst::native
     const bool vertex = entry->stage == ShaderStage::kVertex;
     const uint32_t bits = pack::RuntimeSpecBits(!vertex) & entry->spec_mask.load(std::memory_order_relaxed);
 
-    for (const uint32_t spec : {0u, bits})
+    const uint32_t mask = !vertex && shaders_->spirv() ? entry->spec_mask.load(std::memory_order_relaxed) : 0;
+    const uint32_t flat = mask & pack::kSpecFlat;
+    const bool on = ReflectionsOn();
+
+    // Preserve reflections where Eggman's glasses may need them.
+    const bool shiny = on || !flat || (mask & pack::kSpecSoft);
+
+    if (flat && known_shiny_.insert(entry).second)
+      shiny_.push_back(entry);
+
+    for (const uint32_t spec : {0u, bits, flat, flat | bits})
     {
+      if ((spec & flat) ? on : !shiny)
+        continue;
+
       if (const ShaderVariant *v = shaders_->GetVariant(entry, spec); v && prepared_.insert(v).second)
         pipeline_workers_->Prepare({v->dxil.data(), v->dxil.size(), v->spec}, vertex);
     }

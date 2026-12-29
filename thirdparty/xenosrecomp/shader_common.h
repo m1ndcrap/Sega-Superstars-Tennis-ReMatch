@@ -3,6 +3,10 @@
 
 #define SPEC_CONSTANT_R11G11B10_NORMAL (1 << 0)
 #define SPEC_CONSTANT_ALPHA_TEST (1 << 1)
+#ifdef SST_RECOMP
+#define SPEC_CONSTANT_FLAT (1 << 2)
+#define SPEC_CONSTANT_SOFT (1 << 3)
+#endif
 
 #ifdef UNLEASHED_RECOMP
 #define SPEC_CONSTANT_BICUBIC_GI_FILTER (1 << 2)
@@ -49,11 +53,24 @@ struct PushConstants
     uint g_VertexIndexBase : packoffset(c17.y);   \
     float2 g_InvRenderScale : packoffset(c17.z);  \
     float4 g_ClipTransform : packoffset(c18);     \
-    uint g_SstDepthFlip : packoffset(c19.x);
+    uint g_SstDepthFlip : packoffset(c19.x);      \
+    uint g_SstFlat : packoffset(c19.y);
 
 uint g_SpecConstants();
 
 #endif
+
+// A highlight or a reflection (sst_shine.h), 0 with reflections off. SPIR-V: the specialization constant, so the driver drops everything that only led to it
+#ifdef __spirv__
+#define SST_SHINE_BITS (g_SpecConstants() >> 2)
+#else
+#define SST_SHINE_BITS g_SstFlat // 1 flat, 2 soft
+#endif
+
+// select, not ?:, which would branch
+#define sstShine(x) select((SST_SHINE_BITS & 1) != 0, 0.0, x)
+#define sstGloss(x) select((SST_SHINE_BITS & 1) != 0, 0.0, select((SST_SHINE_BITS & 2) != 0, 0.5 * (x), x))
+#define sstReflect(x) select((SST_SHINE_BITS & 3) != 0, 0.0, x)
 
 Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
 Texture3D<float4> g_Texture3DDescriptorHeap[] : register(t0, space1);

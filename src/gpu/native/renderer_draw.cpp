@@ -673,6 +673,40 @@ namespace sst::native
     return true;
   }
 
+  bool Renderer::ReflectionsOn()
+  {
+    return sst::cvars::reflections.Get() != 0;
+  }
+
+  // Reflections OFF: whether this draw's material goes without its highlights and reflections
+  bool Renderer::FlatMaterial(const DrawContext &d)
+  {
+    const uint32_t mask = d.ps_entry ? d.ps_entry->spec_mask.load(std::memory_order_relaxed) : 0;
+
+    if (ReflectionsOn() || !(mask & sst::xenos::kSpecFlat))
+      return false;
+
+    // Preserve Eggman's glasses reflections, identified by their 648 indices (we're preserving because his goggles look lifeless without them; the PS2/Wii games had a baked gloss texture for them instead since those SD versions already had reflections off)
+    constexpr uint32_t kEggmanGlasses = 648;
+    return !((mask & sst::xenos::kSpecSoft) && d.call.count == kEggmanGlasses && FromModelFile(d, "characters\\eggman\\"));
+  }
+
+  bool Renderer::FromModelFile(const DrawContext &d, const char *prefix)
+  {
+    if (d.call.up_data)
+      return false;
+
+    for (uint32_t i = 0; i < d.fetch_stream_count; ++i)
+    {
+      const uint32_t file = ModelFileId(be32(d.base, d.dev + kDevFetchConstants + 8 * d.fetch_streams[i].slot) & 0x1FFFFFFCu);
+
+      if (file && file < model_names_.size() && model_names_[file].starts_with(prefix))
+        return true;
+    }
+
+    return false;
+  }
+
   // Cull empty draws and request shader variants; skip pending compiles, prioritize urgent ones
   bool Renderer::SelectShaderVariants(DrawContext &d)
   {
@@ -696,6 +730,12 @@ namespace sst::native
       ++stats_.skip_cull;
       return false;
     }
+
+    d.flat = FlatMaterial(d);
+    stats_.flat_draws += d.flat;
+
+    if (d.flat && shaders_->spirv())
+      ps_spec |= sst::xenos::kSpecFlat;
 
     d.vs = shaders_->GetVariant(d.vs_entry, d.vs_spec, true);
     d.ps = ps_entry ? shaders_->GetVariant(d.ps_entry, ps_spec, true) : nullptr;
@@ -834,6 +874,7 @@ namespace sst::native
     bool ui_fit = false, box_clip = false;
     float edge_a = 0.0f, edge_b = 0.0f;   // Edge transform: x' = a x + b (0 if unused)
     float edge_ay = 0.0f, edge_by = 0.0f; // (taller than 16:9) y' = a y + b (0 if unused)
+    uint32_t loose = 0;                   // quads that keep out of it
     bool right_side = false;              // (measured: flat, from inside the left edge to the right edge)
 
     if ((ui_fit_x_ != 1.0f || ui_fit_y_ != 1.0f) && sst::cvars::native_ui_fit.Get() && color_rt && !color_rt->depth && color_rt->width * 10 >= width_ * 9 && !shadow_surfaces_.count(rt0))
@@ -965,6 +1006,9 @@ namespace sst::native
                 edge_ay = (1.0f - ext.y0 * k) / (1.0f - ext.y0);
                 edge_by = 1.0f - edge_ay;
               }
+
+              if (d.convert && call.prim == 13 && !call.indexed)
+                loose = ext.loose;
             }
           }
         }
@@ -1046,7 +1090,13 @@ namespace sst::native
       REXLOG_INFO("[sst-native] aspect: 2D fitted to the 16:9 box's height ({:.3f}){}", ui_fit_y_, edge_ay != 0.0f ? ", a layer kept on the top / bottom edge" : draw_movie_ ? ", a movie"
                                                                                                                                                                              : "");
 
-    return {ui_fit, edge_a, edge_b, edge_ay, edge_by, movie_fill, cover};
+    if (edge_ay == 0.0f || edge_a != 0.0f || cover)
+      loose = 0;
+
+    if (loose && LogOnce(0xD300000000000010ull))
+      REXLOG_INFO("[sst-native] aspect: {} of {} quads in a layer on the top / bottom edge are apart from it: fitted to the 16:9 box like the texts", std::popcount(loose), vertex_count / 4);
+
+    return {ui_fit, edge_a, edge_b, edge_ay, edge_by, loose, movie_fill, cover};
   }
 
   // Bind constants (256 big-endian float4s per stage + shared), textures, UI fit, viewport and scissor
@@ -1079,7 +1129,8 @@ namespace sst::native
       return false;
 
     {
-      uint32_t sc[80] = {}; // [76] (c19.x): g_SstDepthFlip
+      uint32_t sc[80] = {}; // [76] (c19.x): g_SstDepthFlip, [77]: g_SstFlat
+      sc[77] = d.flat;
 
       for (int i = 0; i < 16; ++i)
       {
@@ -1224,6 +1275,22 @@ namespace sst::native
       cap_half_y = half_y;
       std::memcpy(shared.cpu, sc, sizeof(sc));
       d.shared_cpu = shared.cpu;
+
+      // The batch's quads apart from the layer on the edge: the plain fit
+      if (fit.loose && vp.Width > 0 && vp.Height > 0)
+      {
+        if (const Upload loose = Allocate(512); loose.cpu)
+        {
+          const float hw = vp.Width * 0.5f / draw_scale.x, hh = vp.Height * 0.5f / draw_scale.y;
+          const float vcx = vp.TopLeftX / draw_scale.x + hw, vcy = vp.TopLeftY / draw_scale.y + hh;
+          const float ct[4] = {ui_fit_x_, ui_fit_y_, (vcx - fit_cx) * (ui_fit_x_ - 1.0f) / hw, (vcy - fit_cy) * (1.0f - ui_fit_y_) / hh};
+          std::memcpy(&sc[72], ct, sizeof(ct));
+          std::memcpy(loose.cpu, sc, sizeof(sc));
+          d.loose_quads = fit.loose;
+          d.loose_gpu = loose.gpu;
+        }
+      }
+
       d.viewport = vp;
       list_->SetViewport(vp);
 
@@ -1323,6 +1390,7 @@ namespace sst::native
         depth_rt->uniform = false;
       }
 
+      // Keep the target pair nonzero (0 means rebind); use 64-bit arithmetic to avoid overflow
       const uint64_t pair = ((uint64_t(RtRtv(color_rt->view)) + 1) << 32) | (depth_rt ? depth_rt->view + 1 : 0);
 
       if (pair != pass_pair_)
@@ -1383,7 +1451,25 @@ namespace sst::native
 
     const bool counted = draw_sample_frame_ && rt_mode && in_scene_pass_ && MarkDraw(d, color_rt ? color_rt->width * color_rt->height : 0);
 
-    if (d.draw_indexed)
+    if (d.loose_quads && d.draw_indexed && d.convert)
+    {
+      // Group consecutive quads of the same type (6 indices each)
+      const uint32_t quads = d.draw_count / 6;
+
+      for (uint32_t q = 0; q < quads;)
+      {
+        const bool loose = (d.loose_quads >> q) & 1;
+        uint32_t end = q + 1;
+
+        while (end < quads && bool((d.loose_quads >> end) & 1) == loose)
+          ++end;
+
+        list_->SetDrawConstants(d.vsc_gpu, d.psc_gpu, loose ? d.loose_gpu : d.shared_gpu);
+        list_->DrawIndexed(6 * (end - q), 6 * q, 0);
+        q = end;
+      }
+    }
+    else if (d.draw_indexed)
       list_->DrawIndexed(d.draw_count, 0, d.convert || d.rect_list ? 0 : -int32_t(d.vmin));
     else
       list_->Draw(d.draw_count, 0);

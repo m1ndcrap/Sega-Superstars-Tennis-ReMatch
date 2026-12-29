@@ -5,6 +5,7 @@
 
 #include "gpu/native/cpu_shader.h"
 #include "gpu/native/cpu_shader_values.h"
+#include "gpu/native/memexport_blend.h"
 #include "gpu/native/ucode_analysis.h"
 
 #include <rex/xenos/ucode.h>
@@ -496,6 +497,32 @@ namespace sst::native
     if (!ucode || dwords < 3 || !constants.float_constants || !constants.bool_constants || !constants.fetch_constants || !membase_)
       return false;
 
+    // Blend shapes: written out directly, now and then next to the interpreter to compare
+    memexport_blend::Run blend;
+    bool compare = false;
+
+    if (direct_blend && !force_per_vertex && count)
+    {
+      const memexport_blend::Shader &shader = memexport_blend::Recognise(ucode, dwords);
+
+      if (shader.targets && memexport_blend::Prepare(shader, constants, membase_, vertex_indices, count, blend))
+      {
+        const uint64_t n = blend_runs.fetch_add(1, std::memory_order_relaxed);
+        compare = n < 64 || n % 512 == 0;
+
+        if (!compare)
+        {
+          memexport_blend::Blend(blend, vertex_indices, count, membase_ + blend.out_begin);
+          stats->vertices += count;
+          stats->elements += 3 * uint64_t(count);
+          stats->last_format = 36;
+          stats->last_base = blend.out_begin;
+          stats->last_count = blend.out_count;
+          return true;
+        }
+      }
+    }
+
     uint32_t temp_count;
     const bool per_vertex = NeedsPerVertexFlow(ucode, dwords, &temp_count) || force_per_vertex;
     const uint32_t lanes = per_vertex ? 1 : kLanes;
@@ -553,6 +580,26 @@ namespace sst::native
     }
 
     stats->vertices += count;
+
+    if (compare)
+    {
+      thread_local std::vector<uint8_t> mine;
+      mine.resize(12 * (size_t(blend.last) + 1));
+      memexport_blend::Blend(blend, vertex_indices, count, mine.data());
+
+      for (uint32_t i = 0; i < count; ++i)
+      {
+        const size_t at = 12 * size_t(vertex_indices[i]);
+
+        if (std::memcmp(mine.data() + at, membase_ + blend.out_begin + at, 12))
+        {
+          blend_mismatches.fetch_add(1, std::memory_order_relaxed);
+          direct_blend = false; // (the interpreter's result is the one in memory)
+          break;
+        }
+      }
+    }
+
     return true;
   }
 

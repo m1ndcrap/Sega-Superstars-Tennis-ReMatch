@@ -34,6 +34,8 @@ SST_CVAR(bool, native_present_queue, true, "Native renderer (render thread): sho
 SST_CVAR(bool, native_geo_copy_at_end, true, "Native renderer: geometry stored in the cache this frame is copied into it at the frame's end, all together (not one copy in the middle of the drawing each - every one breaks the GPU's render pass)");
 SST_CVAR(bool, native_upload_prepass, true, "Native renderer: the frame's texture uploads are recorded apart and run before its drawing, in the same submission (not one copy in the middle of the drawing each - every one breaks the GPU's render pass)");
 SST_CVAR(bool, native_morph_reuse, true, "Native renderer: morph output (skinned characters) decoded once a frame and reused by later draws of the same vertices (shadow map, scene), unless a memexport wrote there since");
+SST_CVAR(bool, native_direct_blend, true, "Native renderer: the game's blend shape shaders run as plain code on the CPU instead of through the shader interpreter (same result, compared now and then; memexport_blend.h)");
+SST_CVAR(bool, native_decode_used_only, true, "Native renderer: of a morphing mesh drawn with a lighter index buffer (MODEL DETAIL LOW), only the vertices that one uses are decoded");
 SST_CVAR(bool, native_parallel_decode, true, "Native renderer: decode the vertices of big draws (1024+) on several threads (render thread time)");
 SST_CVAR(bool, native_ui_fit_3d_verdict, true, "Native renderer: a vertex shader whose big draws in a target measured 3D 64 times and never flat is measured for the UI fit only every 32nd draw after (CPU load)");
 SST_CVAR(bool, native_ui_fit_cache, true, "Native renderer: keep UI-fit measurements by shader, constants and vertex bytes, so an unchanged draw isn't run on the CPU again each frame (CPU load); false: measured every time");
@@ -195,7 +197,8 @@ namespace sst::native
 #endif
 
       memexport_ = std::make_unique<MemexportRunner>(const_cast<uint8_t *>(physical_membase), uint32_t(std::min(threads, 16)));
-      REXLOG_INFO("[sst-native] memexport: {} worker threads", memexport_->worker_threads());
+      memexport_->direct_blend = sst::cvars::native_direct_blend.Get();
+      REXLOG_INFO("[sst-native] memexport: {} worker threads, blend shapes {}", memexport_->worker_threads(), memexport_->direct_blend ? "directly" : "by the interpreter");
     }
 
 #if defined(_WIN32)
@@ -617,11 +620,12 @@ namespace sst::native
       const int b = std::clamp(sst::cvars::brightness.Get(), 0, 100);
       gamma_ = (0.9f + 0.006f * 50) / (0.9f + 0.006f * float(b));
       fps30_ = sst::cvars::fps_limit.Get() <= 30 || sst::perf::thermal::Thirty(); // (THERMAL MODE 30 FPS while hot)
+      CheckReflections();
       const int aa_type = sst::cvars::aa_type.Get();
       const uint32_t msaa = aa_type == 2 ? uint32_t(std::clamp(sst::cvars::aa_level.Get(), 2, 8)) : 1;
 
       if (msaa != msaa_ || fxaa_ != (aa_type == 1) || bloom_off_ != !sst::cvars::bloom.Get())
-        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}, picture swap {} (a46)", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa)
+        REXLOG_INFO("[sst-native] anti-aliasing {}, bloom {}, picture swap {} (a53)", aa_type == 1 ? std::string("FXAA") : msaa > 1 ? std::format("{}x MSAA", msaa)
                                                                                                                                     : std::string("off"),
                     sst::cvars::bloom.Get() ? "on" : "off", sst::cvars::native_present_swap.Get() ? "on" : "off");
 
@@ -1390,8 +1394,8 @@ namespace sst::native
 
     {
       const double frames = double(std::max<uint64_t>(1, frame - last_stats_frame_));
-      REXLOG_INFO("[sst-native]   vertex phase (this period): geometry hashing {:.1f} ms for {:.1f} MB, decoding {:.1f} ms; vertices decoded ({} big draws split across threads; {} draws / {} vertices of morph output reused from earlier in the frame): morph output {}, dynamic {}, cache misses {}, not cacheable (user memory / rectangles / cache off) {}, computed fetch {}; {} of them by the float fast path",
-                  s.vtx_hash_ms, double(s.vtx_hash_bytes) / (1 << 20), s.vtx_decode_ms, s.vtx_parallel_draws, s.vtx_morph_reused, s.vtx_morph_reused_vertices, s.vtx_decoded_morph, s.vtx_decoded_dynamic, s.vtx_decoded_miss, s.vtx_decoded_uncacheable, s.vtx_decoded_computed, s.vtx_decoded_fast);
+      REXLOG_INFO("[sst-native]   vertex phase (this period): geometry hashing {:.1f} ms for {:.1f} MB, decoding {:.1f} ms; vertices decoded ({} big draws split across threads; {} draws / {} vertices of morph output reused from earlier in the frame): morph output {}, dynamic {}, cache misses {}, not cacheable (user memory / rectangles / cache off) {}, computed fetch {}; {} of them by the float fast path; {} left out (not used by the lighter models), {} morph draws decoded whole; {} draws with flat materials (REFLECTIONS); blend shapes' inputs: {} known, {} hashed, {} changes",
+                  s.vtx_hash_ms, double(s.vtx_hash_bytes) / (1 << 20), s.vtx_decode_ms, s.vtx_parallel_draws, s.vtx_morph_reused, s.vtx_morph_reused_vertices, s.vtx_decoded_morph, s.vtx_decoded_dynamic, s.vtx_decoded_miss, s.vtx_decoded_uncacheable, s.vtx_decoded_computed, s.vtx_decoded_fast, s.vtx_decoded_left_out, s.vtx_morph_whole, s.flat_draws, source_contents_.size(), s.morph_source_hashes, s.morph_source_changes);
 
       // (the submit phase: how much is the driver turning the frame into Metal, how much our own work)
       const std::string driver = gfx_->SubmitStats();
@@ -1418,6 +1422,12 @@ namespace sst::native
       {
         const MemexportShaderCost &c = costs[i].second;
         text += std::format(" {:016X}: {:.1f} ms, {} runs ({} cached), {:.0f} ns/vertex, {} on the GPU only ({} vertices);", costs[i].first, c.ms, c.runs, c.cached, c.vertices ? 1e6 * c.ms / double(c.vertices) : 0.0, c.gpu, c.vertices_gpu);
+      }
+
+      if (memexport_)
+      {
+        const uint64_t runs = memexport_->blend_runs.load(), wrong = memexport_->blend_mismatches.load();
+        text += wrong ? std::format(" blend shapes: DIFFERED from the interpreter in {} comparisons, turned off", wrong) : std::format(" blend shapes run directly: {} so far, all comparisons equal", runs);
       }
 
       REXLOG_INFO("[sst-native]   memexport by shader:{}", text);

@@ -129,6 +129,8 @@ namespace sst::native
       streams[stream_count++] = {(d[0] << 2) & 0x1FFFFFFFu, (d[3] & 0x7FFFFF) * (element ? element : 16), format, d[2] & 7};
     }
 
+    NoteMorphSource(memexport_ucode_.data(), dwords, memexport_constants_.data(), fetch);
+
     // (decoded morph output reused within the frame is no longer good where this writes)
     if (morph_frame_id_ != submitted_)
     {

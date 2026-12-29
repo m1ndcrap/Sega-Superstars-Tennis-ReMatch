@@ -446,6 +446,9 @@ extern "C" REX_FUNC(sub_821DFBC0)
     {
       MainMenuTouchCursor(ctx, base, ctx.r4.u32, call.Int(0) == 1);
       g_main_list_ms = NowMsNatives();
+
+      if (video::kPhone)
+        touch_menus::MainMenuCursorSample(ctx, base, ctx.r4.u32, call.Int(0));
     }
 
     return;

@@ -33,6 +33,7 @@ SST_CVAR(bool, bloom, true, "Bloom / glow (VIDEO page)");
 SST_CVAR(bool, court_shadows, true, "(old: SHADOWS - sst_shadow_quality - replaced it) court shadows");
 SST_CVAR(bool, fps_counter, false, "FPS counter in the top-left corner (VIDEO page)");
 SST_CVAR_DECLARE(bool, fast_shaders);
+SST_CVAR(int32_t, reflections, 1, "REFLECTIONS (VIDEO page): 1 ON, 0 OFF - materials without their highlights and reflections, courts and characters (flat, as in the PS2 / Wii versions; Eggman's glasses keep theirs)");
 SST_CVAR(int32_t, model_detail, 2, "MODEL DETAIL (VIDEO page): 0 LOW - simpler court and character models, 1 MEDIUM - simpler court models, 2 HIGH - the Xbox 360's models (gpu/native/model_lod.h)");
 SST_CVAR_DECLARE(int32_t, court_detail); // (game/court_detail.cpp) // SHADER PRECISION (gpu/native/shader_cache.cpp)
 
@@ -163,6 +164,7 @@ namespace sst::menu::video
     s.v[kBloom] = sst::cvars::bloom.Get() ? 1 : 0;
     s.v[kCourtDetail] = std::clamp(sst::cvars::court_detail.Get(), 0, 3);
     s.v[kModelDetail] = std::clamp(sst::cvars::model_detail.Get(), 0, 2);
+    s.v[kReflections] = std::clamp(sst::cvars::reflections.Get(), 0, 1);
     s.v[kFpsCounter] = sst::cvars::fps_counter.Get() ? 1 : 0;
     s.v[kShaderPrecision] = sst::cvars::fast_shaders.Get() ? 1 : 0;
     UpdatePreset(s);
@@ -258,6 +260,7 @@ namespace sst::menu::video
          "# positions: preset 0 low 1 medium 2 high 3 custom; shadow_resolution 0-4 = 128-2048;\n"
          "# shadow_quality 0 off 1 low (players / COM only) 2 medium (no court shadows) 3 high;\n"
          "# bloom 0 off 1 on; court_detail 0 high 1 low (as the PS2 version) 2 medium (low, the singles crowd on doubles / ball game courts) 3 very low (low, no crowd); model_detail 0 low (simpler court and characters) 1 medium (simpler court) 2 high;\n"
+         "# reflections 0 off (flat materials) 1 on;\n"
          "# shader_precision 0 accurate 1 fast; resolution 0-4 = 480p 720p 1080p 1440p 2160p; aspect_ratio 0-4 = 4:3 16:9 16:10\n"
          "# 21:9 32:9; render_scale 0-10 = 50-100%; aa_type 0 off 1 FXAA 2 MSAA; aa_level\n"
          "# 0-2 = 2x 4x 8x; fps_limit 0 = 30, 1 = 60; thermal_mode 0 off, 1 resolution, 2 30 fps (phones); brightness 0-20 = 0-100.\n"
@@ -300,6 +303,7 @@ namespace sst::menu::video
     set("sst_shadow_quality", std::to_string(s.v[kShadowQuality]));
     set("sst_court_detail", std::to_string(s.v[kCourtDetail]));
     set("sst_model_detail", std::to_string(s.v[kModelDetail]));
+    set("sst_reflections", std::to_string(s.v[kReflections]));
     set_bool("sst_fps_counter", s.v[kFpsCounter]);
     set_bool("sst_fast_shaders", s.v[kShaderPrecision]); // read when the renderer starts
     set_bool("sst_fullscreen", s.v[kFullscreen]);
@@ -436,6 +440,8 @@ namespace sst::menu::video
     case kFullscreen:
 
     case kBloom:
+
+    case kReflections:
 
     case kFpsCounter:
 

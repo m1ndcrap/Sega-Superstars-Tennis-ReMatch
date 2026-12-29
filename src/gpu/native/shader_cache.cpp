@@ -672,13 +672,26 @@ namespace sst::native
       if (model != 0 && model != 4)
         continue;
 
+      const uint32_t bits = pack::RuntimeSpecBits(model == 4) & e.spec_mask;
+
+      // Reflections' versions aren't among them: those of the shaders the game creates are prepared as it does, PrepareShader
       out.push_back({{code, e.size, 0}, model == 0});
 
-      if (const uint32_t bits = pack::RuntimeSpecBits(model == 4) & e.spec_mask)
+      if (bits)
         out.push_back({{code, e.size, bits}, model == 0});
     }
 
     return out;
+  }
+
+  uint32_t ShaderCache::PackFlatShaders() const
+  {
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < pack_.count(); ++i)
+      n += (pack_.at(i).spec_mask & pack::kSpecFlat) != 0;
+
+    return n;
   }
 
   uint64_t ShaderCache::PackId() const
