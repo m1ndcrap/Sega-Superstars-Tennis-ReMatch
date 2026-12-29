@@ -598,6 +598,14 @@ if(SST_NATIVE_IOS OR SST_NATIVE_ANDROID)
 
   if(_sst_ios_packs)
     message(STATUS "sst_rematch: ${_sst_mobile} shader packs from ${SST_SPIRV_PACK_DIR}")
+
+    # An old copy still draws, but settings made since (REFLECTIONS) do nothing and newer shaders are missing
+    foreach(_p IN ITEMS spirv.pack spirv_fast.pack)
+      if(EXISTS "${SST_SPIRV_PACK_DIR}/${_p}" AND EXISTS "${_sst_pack_default}/${_p}" AND NOT "${SST_SPIRV_PACK_DIR}/${_p}" IS_NEWER_THAN "${_sst_pack_default}/${_p}")
+        message(WARNING "sst_rematch: ${SST_SPIRV_PACK_DIR}/${_p} is older than the one in ${_sst_pack_default}. Configure with -DSST_SPIRV_PACK_DIR=${_sst_pack_default} to use the new one")
+      endif()
+    endforeach()
+
     add_custom_command(TARGET sst_rematch POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:sst_rematch>/shaders"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_sst_ios_packs} "$<TARGET_FILE_DIR:sst_rematch>/shaders"
@@ -1172,7 +1180,7 @@ endif()
 # sign it with the player's Apple ID when installing
 if(SST_NATIVE_IOS)
   if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(_sst_min_ios "16.4")
+    set(_sst_min_ios "18.0") # (the Metal renderer needs residency sets)
   else()
     set(_sst_min_ios "${CMAKE_OSX_DEPLOYMENT_TARGET}")
   endif()

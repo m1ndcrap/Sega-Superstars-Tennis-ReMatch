@@ -6,7 +6,7 @@ if (APPLE)
   # Minimum iOS version
   if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(CMAKE_OSX_DEPLOYMENT_TARGET
-        "16.4"
+        "18.0"
         CACHE STRING "Minimum iOS version to build for"
     )
   else ()

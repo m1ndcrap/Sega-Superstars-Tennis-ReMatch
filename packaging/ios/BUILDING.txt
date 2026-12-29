@@ -46,11 +46,11 @@ Verify that the iOS SDK and Clang runtime were extracted:
 The project's SDK modifications in sdk/ are automatically applied to a separate copy during CMake configuration. The original SDK checkout remains unchanged. An existing ReXGlue v0.12.0 checkout can be reused.
 
 4. Prepare the shader packs
-Obtain the following files from the shaders/ directory of an existing Windows, Linux, or macOS Vulkan build:
+Build the Linux version of the same code first (preset linux-amd64-release). The iOS build takes these files from its out/build/linux-amd64-release/shaders folder:
     spirv.pack
     spirv_fast.pack
 
-Place both files in ~/sst_packs.
+Packs from another Windows, Linux, or macOS Vulkan build work too: point SST_SPIRV_PACK_DIR at their folder
 
 Ensure the project's generated/ directory is up to date. Code generation is skipped if a compatible host ReXGlue executable is unavailable.
 
@@ -60,7 +60,7 @@ WSL users: keep the project inside the Linux filesystem (e.g., ~/sst_rematch) ra
 From the SST Rematch repository:
     cmake --preset ios-arm64-linux-release \
       -DREXSDK_DIR=$HOME/rexglue-sdk \
-      -DSST_SPIRV_PACK_DIR=$HOME/sst_packs
+      -DSST_SPIRV_PACK_DIR=$PWD/out/build/linux-amd64-release/shaders
 
     cmake --build out/build/ios-arm64-linux-release
 
