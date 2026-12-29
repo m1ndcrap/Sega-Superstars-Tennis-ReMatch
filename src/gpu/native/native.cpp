@@ -56,6 +56,7 @@ SST_CVAR_DECLARE(int32_t, aspect);
 
 SST_CVAR(std::string, gpu_api, "d3d12", "Graphics API: d3d12 or vulkan on Windows; on macOS anything but vulkan means Metal where the renderer can run on it (Apple silicon, macOS 15), vulkan = MoltenVK (read at startup by the sst graphics driver)", rex::kRequiresRestart);
 SST_CVAR(int32_t, native_log_every, 600, "Native renderer: print a status line every N frames (0 = never)");
+SST_CVAR(bool, native_log_details, false, "With sst_native_log_every: the long statistics too (vertices by shader and model file, caches, memexport, render targets, the game thread's copies), for performance work");
 SST_CVAR(bool, native_save_light_shaders, false, "Phones: also save the shaders the game compiles for its lights (sst_native_generic_shaders draws those materials without them) to cache/containers. The build reads every shader it needs from the game's files, so this is only for comparing the two");
 SST_CVAR(bool, native_generic_shaders, true, "Phones (no shader compiler): when the game compiles a shader for its lights that isn't in the shader pack, keep it on the material's generic shader from the model file instead of leaving the draw out");
 SST_CVAR(bool, native_game_thread_priority, true, "Native renderer: raise the game's rendering thread (the one calling Swap) to above-normal priority, so background work (morphs, shader / pipeline compiles) never delays its frame");
@@ -747,7 +748,7 @@ namespace sst::native
         // macOS: the user-interactive QoS class (no privileges needed) keeps the thread on the performance cores
         const bool ok = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
 #elif defined(__ANDROID__)
-        // Android: the big cores and the display threads' priority (apps may raise their own threads)
+        // Android: the display threads' priority (apps may raise their own threads)
         sst::android::BoostCurrentThread("game rendering");
         const bool ok = true;
 #else

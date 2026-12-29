@@ -57,10 +57,10 @@ namespace sst::menu::scene_files
     return std::clamp(hud::ShiftFor(CameraAspect()) / 0.109f, 0.0f, 1.0f);
   }
 
-  // Phone swoosh horizontal offset. A screen without the extra width (16:10) no longer moves it further right (0.03 in a9 and 0.01 in a10 opened a gap at the panel's top; the 10% smaller labels clear it)
+  // Phone swoosh horizontal offset
   float SwooshDx()
   {
-    return float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05)) + 0.0f * (1.0f - PhoneRoom());
+    return float(std::clamp(sst::cvars::main_menu_swoosh_dx.Get(), 0.0, 0.05));
   }
 
   // The labels' row scissors reach this much further right: the labels' own extra shift (0.045 on 16:10) on top
@@ -75,80 +75,11 @@ namespace sst::menu::scene_files
     return kMainMenuTextDx - 0.045f * (1.0f - PhoneRoom());
   }
 
-  // Diagnostics: where the main menu's rows and the cursor's bar, arrow and ball are at each of their keys
-  void LogMainMenuCursor(Scene &s, const char *when)
-  {
-    scene::Scene parsed;
-    std::string error;
-
-    if (!scene::Parse(s.Dat(), s.dat_size, parsed, error))
-      return;
-
-    auto describe = [&](uint32_t h, const char *what)
-    {
-      const auto t = parsed.tracks.find(h);
-      const auto p = parsed.parent.find(h);
-      std::string text = std::format("{:08X} {} (in {:08X})", h, what, p == parsed.parent.end() ? 0 : p->second);
-
-      if (t == parsed.tracks.end())
-        text += " no keys";
-      else
-        for (int k = 0; k < t->second.count && k < 40; ++k)
-        {
-          const uint8_t *key = t->second.Key(k);
-          text += std::format(" [{:08X} f{} x{:.3f} y{:.4f} s{:.2f}/{:.2f}]", Rd32(key), Rd32(key + 4), RdF(key + 0xC), RdF(key + 0x10), RdF(key + 0x14), RdF(key + 0x18));
-        }
-
-      REXLOG_INFO("[sst-menu] cursor, {}: {}", when, text);
-    };
-
-    describe(kMainMenuBall, "ball");
-
-    for (uint32_t h = kMainMenuBall, i = 0; i < 3; ++i)
-    {
-      const auto p = parsed.parent.find(h);
-
-      if (p == parsed.parent.end())
-        break;
-
-      describe(h = p->second, "ball's group");
-    }
-
-    // Everything in the bar's and the arrow's groups (one of them may bounce)
-    std::function<void(uint32_t, int)> tree = [&](uint32_t h, int depth)
-    {
-      const auto o = parsed.objects.find(h);
-
-      if (o == parsed.objects.end() || depth > 4)
-        return;
-
-      const uint32_t t = o->second.type;
-      describe(h, std::format("{}part, type {}{}{}{}", std::string(size_t(depth), '-'), char(t >> 24), char(t >> 16), char(t >> 8), char(t)).c_str());
-
-      for (uint32_t c : o->second.children)
-        tree(c, depth + 1);
-    };
-
-    tree(0x67B9D635u, 0);
-    tree(0xE516A484u, 0);
-
-    for (uint32_t h : {0xB8D5494Fu, 0x64A6FB1Bu, quit::kParent, 0x4158933Fu, 0x512FBE5Bu, 0x244E79C8u, 0xADD85F3Fu})
-    {
-      describe(h, "row");
-
-      if (const auto o = parsed.objects.find(h); o != parsed.objects.end())
-        for (uint32_t c : o->second.children)
-          describe(c, " part");
-    }
-  }
-
   // Phones: enlarge and shift labels left (B7644FB8, 501460C2); move swoosh (52CB841F, ED29880F) and movie to the right edge.
   void ShiftSwoosh(Scene &s);
 
   void ZoomMainMenu(Scene &s)
-  {
-    LogMainMenuCursor(s, "before");
-    ShiftSwoosh(s);
+  {    ShiftSwoosh(s);
     // (10% smaller on a screen without a phone's extra width, so TOURNAMENT / ONLINE PLAY clear the swoosh)
     const float zoom = std::max(1.0f, float(std::clamp(sst::cvars::main_menu_zoom.Get(), 1.0, 1.4)) * (1.0f - 0.10f * (1.0f - PhoneRoom())));
     Bytes d, r;
@@ -201,8 +132,6 @@ namespace sst::menu::scene_files
     }
     else if (spacing > 1.0f)
       REXLOG_ERROR("[sst-menu] sstmainmenu.dat: main menu rows not spread ({})", error.empty() ? std::string("too large") : error);
-
-    LogMainMenuCursor(s, "after");
   }
 
   // Shift swoosh after widening so its tails move too (1DD3F6FF / 52CB841F, BF3C75CD / ED29880F). Match bars and movie to it.

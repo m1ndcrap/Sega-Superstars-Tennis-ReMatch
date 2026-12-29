@@ -59,7 +59,7 @@ namespace sst::menu::video
     constexpr PresetRows kPresets[kCustom] = {
         // SHADOWS, SHADOW RES, BLOOM, COURT DETAIL (3 VERY LOW, 1 LOW, 2 MEDIUM, 0 HIGH), MODEL DETAIL, REFLECTIONS, RESOLUTION, RENDER SCALE, ANTI-ALIASING
         {"VERY LOW", 0, 1, 0, 3, 0, 0, 1, 5, kAaOff, 1}, // no shadows, no crowd, 720p with the 3D at 75%
-        {"LOW", 1, 2, 0, 1, 0, 0, 1, 10, kAaOff, 1},     // 720p; what a Galaxy Tab A9+ (Snapdragon 695) holds 60 fps with (run 064)
+        {"LOW", 1, 2, 0, 1, 0, 0, 1, 10, kAaOff, 1},     // 720p; what a Galaxy Tab A9+ (Snapdragon 695) holds 60 fps with
         {"MEDIUM", 2, 3, 1, 2, 1, 1, 2, 10, kFxaa, 1},   // 1080p, FXAA, simpler courts and scenery
         {"HIGH", 3, 3, 1, 0, 2, 1, 2, 10, kFxaa, 1},     // 1080p, FXAA, everything the Xbox 360 shows
         {"ULTRA", 3, 4, 1, 0, 2, 1, 4, 10, kMsaa, 1},    // 2160p (or the most the monitor shows), 2048 shadows, MSAA 4x

@@ -1722,30 +1722,10 @@ namespace sst::native
       return file && file < model_names_.size() && !model_names_[file].empty() && model_names_[file][0] != '(';
     };
 
-    // Why a morph draw is decoded whole: the first few, for the log
-    auto miss = [&](const char *why, uint32_t i) -> const MorphSource *
-    {
-      if (morph_miss_logged_ < 12 && LogOnce(0xD600000000000000ull ^ (uint64_t(d.vs_entry ? d.vs_entry->hash : 0) >> 8) ^ uint64_t(i) << 50))
-      {
-        ++morph_miss_logged_;
-        std::string text;
-
-        for (uint32_t k = 0; k < d.fetch_stream_count; ++k)
-        {
-          const uint32_t phys = d.resolved[k].phys, file = phys ? ModelFileId(phys + d.first_vertex * d.fetch_streams[k].stride) : 0;
-          text += std::format(" [{:08X} stride {} {}]", phys, d.fetch_streams[k].stride, file < model_names_.size() ? model_names_[file] : std::string());
-        }
-
-        REXLOG_INFO("[sst-native] morph draw decoded whole: {} (stream {}), vertices {}+{}, streams{}", why, i, d.first_vertex, count, text);
-      }
-
-      return nullptr;
-    };
-
     for (uint32_t i = 0; i < d.fetch_stream_count; ++i)
     {
       if (!d.resolved[i].phys)
-        return miss("user memory", i);
+        return nullptr;
 
       const uint64_t begin = d.resolved[i].phys + uint64_t(d.first_vertex) * d.fetch_streams[i].stride;
       const uint64_t end = begin + uint64_t(count) * d.fetch_streams[i].stride;
@@ -1756,19 +1736,19 @@ namespace sst::native
         const MorphSource &s = it->second;
 
         if (found || d.fetch_streams[i].stride != 12 || (begin - it->first) % 12)
-          return miss(found ? "two morph outputs" : "another layout", i);
+          return nullptr;
 
         first = uint32_t((begin - it->first) / 12);
 
         if ((uint64_t(first) + count) * s.stride > s.src_bytes || !GuestPhysicalReadable(s.src, s.src_bytes))
-          return miss("its shapes can't be read", i);
+          return nullptr;
 
         found = &s;
         stream = i;
       }
       else if (!from_file(uint32_t(begin)) || !from_file(uint32_t(end - 1)))
       {
-        return miss("a stream that isn't in a loaded model file", i);
+        return nullptr;
       }
       else if (!file_base)
       {
@@ -1776,10 +1756,7 @@ namespace sst::native
       }
     }
 
-    if (!found)
-      return miss("no blend shape run wrote it", 0);
-
-    return file_base ? found : miss("nothing but the blend's output", 0);
+    return file_base ? found : nullptr; // (none, or nothing but the blend's output)
   }
 
   Renderer::LodEntry *Renderer::FindLod(DrawContext &d)

@@ -99,10 +99,7 @@ namespace sst::native
     bool WaitsAfter() const;
     void WaitPreviousFrame();
 
-    // For late_frames.h: the last frame's
-    double last_gpu_wait_ms() const { return last_gpu_wait_ms_; }
-    double last_gpu_frame_ms() const { return last_gpu_frame_ms_; }
-    double morph_wait_ms() const { return stats_.memexport_wait_ms; }
+    // Draws since the last stats line
     uint64_t draws() const { return stats_.draws; }
 
     // Game-thread copies of volatile texture data for this frame (native.cpp): physical [begin, end). Dropped at EndFrame
@@ -128,6 +125,7 @@ namespace sst::native
     // Render-target trace (--sst_native_rt_trace / F10): one frame's passes, clears, resolves and other events, logged at the frame's end
     void TraceEvent(const uint8_t *base, uint32_t device, const std::string &what);
     void LogStats(uint64_t frame);
+    void LogDetails(uint64_t frame, const std::string &driver); // (sst_native_log_details)
 
     // Render thread: the game created this shader
     void PrepareShader(ShaderEntry *entry);
@@ -284,36 +282,6 @@ namespace sst::native
 
     std::unordered_map<uint64_t, PassCost> pass_costs_;
 
-    // Diagnostics: the 3D scene's draws of a sampled frame timed one by one, and their pixels past the depth test counted; grouped by pixel shader, model file and state for the log
-    struct DrawMark
-    {
-      uint32_t mark;   // its timestamp: pass_marks_ index
-      uint32_t sample; // its pixel count (~0: none)
-      uint64_t ps = 0;
-      uint32_t model = 0; // ModelFileId
-      uint8_t state = 0;  // 1 blended, 2 alpha-tested, 4 writes depth, 8 skinned, 16 no depth test
-      uint32_t triangles = 0;
-    };
-
-    struct DrawCost
-    {
-      double ms = 0, order = 0;
-      uint64_t draws = 0, pixels = 0, triangles = 0;
-    };
-
-    static constexpr uint32_t kDrawMarkLimit = kPassMarks - 32;
-    gfx::TimestampPoolRef draw_samples_;
-    gfx::BufferRef draw_samples_readback_;
-    std::array<std::vector<DrawMark>, kSlots> draw_marks_;
-    std::array<uint32_t, kSlots> draw_samples_used_{};
-    std::array<uint32_t, kSlots> draw_pixels_{}; // the scene target's size in pixels
-    std::map<std::tuple<uint64_t, uint32_t, uint8_t>, DrawCost> draw_costs_;
-    uint64_t draw_cost_frames_ = 0, draw_screen_pixels_ = 0;
-    std::unordered_map<uint64_t, std::array<float, 96>> draw_constants_; // by pixel shader: the constants of a sampled draw (lights, fog: which of them do nothing)
-    std::unordered_set<uint64_t> draw_constants_logged_;
-    bool draw_sample_frame_ = false;
-    void ReadDrawCosts(uint32_t slot, const uint64_t *times);
-    void LogDrawCosts();
     uint64_t pass_frames_ = 0;
     void MarkPass(uint32_t rt, uint32_t w, uint32_t h, uint8_t kind);
     gfx::BufferRef timestamp_readback_;
@@ -770,8 +738,6 @@ namespace sst::native
       std::unordered_set<uint64_t> pass_texture_keys, pass_ps, surfaces_logged;
       std::unordered_set<uint64_t> shaders_dumped; // (HLSL logged for the small passes' shaders)
     } rt_trace_;
-    uint64_t scene_frames_ = 0; // frames that drew the 3D scene (the automatic trace: sst_native_rt_trace_auto)
-    bool frame_had_scene_ = false;
 
     void TraceBeginFrame();
     void TraceState(const uint8_t *base, uint32_t dev); // opens a new pass if the state changed
@@ -782,7 +748,6 @@ namespace sst::native
 
     // Draw: one step per function (renderer_draw.cpp), each filling in the draw's DrawContext (draw_context.h); false = not drawn
     struct DrawContext;
-    bool MarkDraw(const DrawContext &d, uint32_t pixels);
     void PublishLeftOut(DrawContext &d, bool skinned); // shadow_skip.h
     // The superstar transformation's backdrop: > 1 = scale this draw up evenly about the screen's centre (renderer_backdrop.cpp)
     float BackdropScale(DrawContext &d);
@@ -869,7 +834,6 @@ namespace sst::native
     std::unordered_map<uint64_t, bool> rigid_cache_;
     int rigid_logged_ = 0, rigid_probes_ = 0;
     uint32_t rigid_court_ = 0;                                // sst::court::CourtLoads() they are for
-    uint32_t afterburner_court_ = 0, afterburner_frames_ = 0; // (the After Burner court's automatic render-target trace)
     void LogMissionCaster(const DrawContext &d);
     std::unordered_set<uint32_t> mission_caster_logged_;
     void LogShadowCaster(const DrawContext &d, bool skinned);
@@ -955,7 +919,6 @@ namespace sst::native
       uint64_t frame = ~0ull;
     };
     std::map<uint32_t, MorphSource> morph_sources_;
-    uint32_t morph_miss_logged_ = 0;
     void NoteMorphSource(const uint32_t *ucode, uint32_t dwords, const float *constants, const uint32_t *fetch);
 
     // file_base: an address in the model file the draw's other vertex data comes from
@@ -973,7 +936,6 @@ namespace sst::native
     uint64_t MorphSourceContent(uint32_t phys, uint32_t bytes);
     LodEntry *FindLod(DrawContext &d); // the entry if it is ready, else null (starts building it)
     bool BindLod(DrawContext &d);
-    std::unordered_set<uint64_t> top_shaders_saved_; // The heaviest vertex shaders' containers written to cache/top_shaders
     bool draw_composite_ = false;
     bool draw_texture_deferred_ = false; // this draw samples a texture whose upload waits for a later frame (BindTextures): not drawn
     bool draw_movie_ = false;            // this draw samples a movie's Y plane (1280x720, k_8: CRI's textures)
@@ -1027,7 +989,6 @@ namespace sst::native
     bool recording_ = false;
     uint32_t frame_res_ = 0; // index into frames_
     bool wait_deferred_ = false;
-    double last_gpu_wait_ms_ = 0, last_gpu_frame_ms_ = 0;
     uint32_t target_ = 0; // output slot being rendered
 
     // Guest physical ranges written by memexport draws not run on the CPU this frame (--sst_native_memexport=false or failure); draws fetching from them are skipped
@@ -1274,7 +1235,6 @@ namespace sst::native
       uint64_t vtx_morph_reused = 0, vtx_morph_reused_vertices = 0; // (morph output decoded earlier in the frame, used again)
       uint64_t pipelines_remade = 0, pipelines_remade_in_time = 0;  // (freed earlier, asked for again: waited for / ready within the wait)
       double submit_targets_ms = 0, submit_call_ms = 0;             // (frame end: presenting the render targets / the driver's submit)
-      double submit_end_ms = 0, submit_uploads_ms = 0;
       double one_ahead_wait_ms = 0;
       uint64_t vtx_hash_bytes = 0, vtx_decoded_morph = 0, vtx_decoded_dynamic = 0, vtx_decoded_miss = 0, vtx_decoded_uncacheable = 0, vtx_decoded_computed = 0, vtx_decoded_fast = 0, vtx_decoded_left_out = 0, vtx_morph_whole = 0, flat_draws = 0, morph_source_hashes = 0, morph_source_changes = 0;
       uint64_t scissored_draws = 0;
@@ -1287,7 +1247,6 @@ namespace sst::native
       struct VsLoad
       {
         uint64_t draws = 0, vertices = 0;
-        const ShaderEntry *entry = nullptr;
       };
       std::unordered_map<uint64_t, VsLoad> scene_vs, shadow_vs;
       // (the same by the .gog file the vertices come from - key: file id << 1 | skinned; indices drawn and the vertex span vmin..vmax)
@@ -1302,6 +1261,7 @@ namespace sst::native
     } stats_;
 
     uint64_t last_stats_frame_ = 0;
+    bool log_details_ = false; // sst_native_log_details, read each frame
     std::unordered_set<uint64_t> logged_once_;
     bool LogOnce(uint64_t key) { return logged_once_.insert(key).second; }
   };

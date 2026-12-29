@@ -19,9 +19,6 @@ namespace sst::menu::touch_menus
   // Hide the main menu category highlight until touch or controller input
   bool MainMenuHideCursor(uint8_t *base, uint32_t vm, uint32_t &row, uint32_t &highlight);
 
-  // Diagnostics: where the cursor's ball is next to the row it stands on, once the list has settled
-  void MainMenuCursorSample(PPCContext &ctx, uint8_t *base, uint32_t vm, int level);
-
   // Main menu category list (level 0) before the first tap
   bool IsMainMenuVm(uint8_t *base, uint32_t vm);
 

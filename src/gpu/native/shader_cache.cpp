@@ -838,7 +838,7 @@ namespace sst::native
   {
     SetCompilePriority(false); // background
 #if defined(__ANDROID__)
-    sst::android::HelperThread("shader");
+    sst::android::KeepOffBigCores("shader");
 #endif
 #ifdef _WIN32
     // SetThreadDescription is Windows 10 1607+; look it up so older systems (and older SDK headers) still work

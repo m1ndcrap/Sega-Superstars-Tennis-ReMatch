@@ -33,10 +33,6 @@
 #include <windows.h>
 #endif
 
-#if defined(__ANDROID__)
-#include "platform/android_app.h"
-#endif
-
 namespace sst::native
 {
   // Background helper threads yield to the game's own threads when cores are busy
@@ -44,8 +40,6 @@ namespace sst::native
   {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#elif defined(__ANDROID__)
-    sst::android::HelperThread("memexport");
 #endif
   }
 

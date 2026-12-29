@@ -102,58 +102,6 @@ namespace sst::menu::touch_menus
     return true;
   }
 
-  void MainMenuCursorSample(PPCContext &ctx, uint8_t *base, uint32_t vm, int level)
-  {
-    // The list and an opened row are asked about in turn: one record each
-    struct Watch
-    {
-      int category = -1, frames = 0;
-      float lo[6], hi[6];
-    };
-    static int s_logged = 0;
-    static Watch s_watch[4];
-
-    if (s_logged >= 60 || !vm)
-      return;
-
-    const int category = Slot(base, vm, kMainCategory);
-
-    if (category < 0 || category >= kMainCategoryCount)
-      return;
-
-    Watch &w = s_watch[std::clamp(level, 0, 3)];
-
-    if (category != w.category)
-    {
-      w.category = category;
-      w.frames = 0;
-      return;
-    }
-
-    // From half a second after the change, for two seconds
-    if (++w.frames < 30 || w.frames > 150)
-      return;
-
-    const uint32_t objects[6] = {kMainMenuBall, 0xE516A484u, 0x67B9D635u, kMainCategories[category].parent, kMainCategories[category].row, kMainHighlights[category]};
-    float x[6] = {}, y[6] = {};
-
-    for (int i = 0; i < 6; ++i)
-    {
-      if (!ObjectXY(ctx, base, objects[i], x[i], y[i]))
-        y[i] = -9.0f;
-
-      w.lo[i] = w.frames == 30 ? y[i] : std::min(w.lo[i], y[i]);
-      w.hi[i] = w.frames == 30 ? y[i] : std::max(w.hi[i], y[i]);
-    }
-
-    if (w.frames != 150)
-      return;
-
-    ++s_logged;
-    REXLOG_INFO("[sst-menu] cursor on category {} (level {}), y over two seconds: ball {:.4f} to {:.4f}, arrow {:.4f} to {:.4f}, bar {:.4f} to {:.4f}, row's group {:.4f} to {:.4f}, row {:.4f} to {:.4f}, highlight {:.4f} to {:.4f}",
-                category, level, w.lo[0], w.hi[0], w.lo[1], w.hi[1], w.lo[2], w.hi[2], w.lo[3], w.hi[3], w.lo[4], w.hi[4], w.lo[5], w.hi[5]);
-  }
-
   void Install()
   {
     if (touch::Supported())

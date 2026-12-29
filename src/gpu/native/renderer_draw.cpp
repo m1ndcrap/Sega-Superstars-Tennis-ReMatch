@@ -1103,7 +1103,6 @@ namespace sst::native
   bool Renderer::SetConstantsAndViewport(DrawContext &d)
   {
     const uint8_t *base = d.base;
-    const DrawCall &call = d.call;
     const uint32_t dev = d.dev;
     PhaseClock &clk = d.clk;
     const ShaderEntry *vs_entry = d.vs_entry, *ps_entry = d.ps_entry;
@@ -1397,7 +1396,6 @@ namespace sst::native
       {
         const uint32_t rt0 = be32(base, dev + kDevRT0);
         const bool scene = scene_surfaces_.count(rt0) != 0;
-        frame_had_scene_ |= scene;
         MarkPass(rt0, color_rt->width, color_rt->height, scene ? 1 : shadow_surfaces_.count(rt0) ? 2
                                                                                                  : 0);
         pass_pair_ = pair;
@@ -1427,15 +1425,14 @@ namespace sst::native
       ++scene_draws_frame_;
     }
 
-    if (rt_mode && (in_scene_pass_ || in_shadow_pass_) && d.vs_entry)
+    if (log_details_ && rt_mode && (in_scene_pass_ || in_shadow_pass_) && d.vs_entry)
     {
       Stats::VsLoad &l = (in_scene_pass_ ? stats_.scene_vs : stats_.shadow_vs)[d.vs_entry->hash];
       ++l.draws;
       l.vertices += d.draw_count;
-      l.entry = d.vs_entry;
     }
 
-    if (rt_mode && (in_scene_pass_ || in_shadow_pass_) && sst::cvars::native_model_stats.Get())
+    if (log_details_ && rt_mode && (in_scene_pass_ || in_shadow_pass_))
     {
       const uint32_t key = ModelFileId(FirstStreamPhys(d)) << 1 | (Skinned(d.vs_entry) ? 1u : 0u);
       Stats::ModelLoad &l = (in_scene_pass_ ? stats_.scene_models : stats_.shadow_models)[key];
@@ -1448,8 +1445,6 @@ namespace sst::native
     list_->SetDrawConstants(d.vsc_gpu, d.psc_gpu, d.shared_gpu);
     DebugMarkDraw(d);
     NoteDraw(d.vs_entry ? d.vs_entry->hash : 0, d.ps_entry ? d.ps_entry->hash : 0);
-
-    const bool counted = draw_sample_frame_ && rt_mode && in_scene_pass_ && MarkDraw(d, color_rt ? color_rt->width * color_rt->height : 0);
 
     if (d.loose_quads && d.draw_indexed && d.convert)
     {
@@ -1473,9 +1468,6 @@ namespace sst::native
       list_->DrawIndexed(d.draw_count, 0, d.convert || d.rect_list ? 0 : -int32_t(d.vmin));
     else
       list_->Draw(d.draw_count, 0);
-
-    if (counted && list_->TookCount())
-      draw_marks_[frame_res_].back().sample = draw_samples_used_[frame_res_]++;
 
     ++stats_.drawn;
 

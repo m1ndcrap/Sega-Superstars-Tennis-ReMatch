@@ -157,16 +157,12 @@ namespace sst::gpu
     std::thread present_thread_;
     std::mutex present_mutex_;
     std::condition_variable present_cv_;
-    uint32_t direct_paints_ = 0; // frames painted straight from the renderer's image (vk_direct_paint)
     bool present_pending_ = false, present_quit_ = false;
-    uint32_t presents_coalesced_ = 0; // swaps that came while the previous one was still waiting to be presented
 
     // Swap pacing stats every 600 swaps: vblank intervals, frame timing, and swap duration
     uint64_t last_swap_ticks_ = 0;
     uint32_t swaps_ = 0, swaps_multi_vblank_ = 0, swaps_late_phase_ = 0;
     double phase_sum_ms_ = 0, phase_max_ms_ = 0, issue_sum_ms_ = 0, issue_max_ms_ = 0;
-    // "presenting" split: getting the native frame, the copy's fence wait and submit, and the presenter's own work (its submit, swapchain acquire, paint, present)
-    double split_frame_ms_ = 0, split_frame_max_ = 0, split_fence_ms_ = 0, split_fence_max_ = 0, split_submit_ms_ = 0, split_submit_max_ = 0, split_paint_ms_ = 0, split_paint_max_ = 0;
   };
 
   // Native frame with source locked until release

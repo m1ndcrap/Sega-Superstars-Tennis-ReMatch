@@ -1,13 +1,9 @@
 // Native graphics driver, guest vblanks, and frame presentation
 
 #include "sst_graphics_system.h"
-#if SST_DRIVER_VULKAN
-#include "gpu/native/gfx/vulkan/vulkan_gfx.h"
-#endif
 
 #include "platform/cvars.h"
 #include "gpu/frame_source.h"
-#include "platform/late_frames.h"
 #include "gpu/app_background.h"
 #if defined(SST_GPU_BACKGROUND_GATE)
 #include <SDL3/SDL_events.h>
@@ -1020,7 +1016,6 @@ namespace sst::gpu
     {
       rex::gpu::vulkan::SstSetDirectFrame(native_frame, eight_bits ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED);
       context.SetIs8bpc(true);
-      ++direct_paints_;
       return true;
     }
 
@@ -1028,11 +1023,7 @@ namespace sst::gpu
     const auto &dfn = device->GetFunctions();
     const uint32_t slot = uint32_t(present_frame_ % kFramesInFlight);
 
-    const int64_t fence_start = Ticks();
     dfn.vkWaitForFences(device->GetDevice(), 1, &vk_fences_[slot], VK_TRUE, UINT64_MAX);
-    const double fence_ms = double(Ticks() - fence_start) * 1000.0 / TicksPerSecond();
-    split_fence_ms_ += fence_ms;
-    split_fence_max_ = std::max(split_fence_max_, fence_ms);
     dfn.vkResetFences(device->GetDevice(), 1, &vk_fences_[slot]);
     dfn.vkResetCommandPool(device->GetDevice(), vk_pools_[slot], 0);
     VkCommandBuffer cb = vk_buffers_[slot];
@@ -1090,11 +1081,7 @@ namespace sst::gpu
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     auto queue = device->AcquireQueue(device->GetQueueFamilyGraphicsCompute(), 0);
-    const int64_t submit_start = Ticks();
     const VkResult result = dfn.vkQueueSubmit(queue.GetQueue(), 1, &si, vk_fences_[slot]);
-    const double submit_ms = double(Ticks() - submit_start) * 1000.0 / TicksPerSecond();
-    split_submit_ms_ += submit_ms;
-    split_submit_max_ = std::max(split_submit_max_, submit_ms);
 
     if (result != VK_SUCCESS)
     {
@@ -1120,7 +1107,6 @@ namespace sst::gpu
       {
         ++swaps_;
         swaps_multi_vblank_ += ticks - last_swap_ticks_ >= 2;
-        sst::android::late::Swap(ticks - last_swap_ticks_);
         phase_sum_ms_ += phase;
         phase_max_ms_ = std::max(phase_max_ms_, phase);
         swaps_late_phase_ += phase > 14.0;
@@ -1178,8 +1164,6 @@ namespace sst::gpu
                                       { PresentThread(); });
       {
         std::lock_guard lock(present_mutex_);
-        if (present_pending_)
-          ++presents_coalesced_;
         present_pending_ = true;
       }
       present_cv_.notify_one();
@@ -1232,22 +1216,10 @@ namespace sst::gpu
     if (!presenter)
       return;
     ++present_frame_;
-    const int64_t start = Ticks();
 
     // Acquire the latest native frame until its copy is submitted
     NativeFrame native = AcquireNativeFrame();
-
-#if SST_DRIVER_VULKAN
-    // vk_submit_thread: the frame's own submit reaches the queue before the copy below
-    if (vulkan_ && native.image)
-      sst::gfx::vulkan::FlushSubmits();
-#endif
     const uint32_t width = native.image ? native.width : kOutputWidth, height = native.image ? native.height : kOutputHeight;
-    const int64_t refresh_start = Ticks();
-    const double frame_ms = double(refresh_start - start) * 1000.0 / TicksPerSecond();
-    split_frame_ms_ += frame_ms;
-    split_frame_max_ = std::max(split_frame_max_, frame_ms);
-    double copy_ms = 0;
 
     if (present_frame_ == 1 || present_frame_ % 600 == 0)
       REXLOG_INFO("[sst-gpu] presented frame {} ({})", present_frame_, native.image ? "native renderer" : "placeholder");
@@ -1274,12 +1246,7 @@ namespace sst::gpu
 #endif
 #if SST_DRIVER_VULKAN
                                     if (vulkan_)
-                                    {
-                                      const int64_t copy_start = Ticks();
-                                      const bool ok = RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height, native.format == 28);
-                                      copy_ms = double(Ticks() - copy_start) * 1000.0 / TicksPerSecond();
-                                      return ok;
-                                    }
+                                      return RefreshVulkan(context, reinterpret_cast<VkImage>(native.image), width, height, native.format == 28);
 #if defined(_WIN32)
                                     using rex::gpu::d3d12::D3D12Presenter;
                                     auto &d3d12_context = static_cast<D3D12Presenter::D3D12GuestOutputRefreshContext &>(context);
@@ -1342,24 +1309,7 @@ namespace sst::gpu
 #endif
                                   });
 
-    // The presenter's share: RefreshGuestOutput minus the copy recorded above
-    const double paint_ms = std::max(0.0, double(Ticks() - refresh_start) * 1000.0 / TicksPerSecond() - copy_ms);
-    split_paint_ms_ += paint_ms;
-    split_paint_max_ = std::max(split_paint_max_, paint_ms);
-
     // Release the frame for reuse after copy submission
     ReleaseNativeFrame(native);
-
-    if (present_frame_ % 600 == 0)
-    {
-      uint32_t coalesced;
-      {
-        std::lock_guard lock(present_mutex_);
-        coalesced = presents_coalesced_;
-        presents_coalesced_ = 0;
-      }
-      REXLOG_INFO("[sst-gpu] presenting split, 600 presents (avg / max ms): getting the frame {:.2f} / {:.2f}, copy's fence wait {:.2f} / {:.2f}, copy's submit {:.2f} / {:.2f}, presenter (its submit, swapchain image, paint, present) {:.2f} / {:.2f}; swaps that replaced one not yet presented: {}; painted without the copy: {}", split_frame_ms_ / 600, split_frame_max_, split_fence_ms_ / 600, split_fence_max_, split_submit_ms_ / 600, split_submit_max_, split_paint_ms_ / 600, split_paint_max_, coalesced, std::exchange(direct_paints_, 0u));
-      split_frame_ms_ = split_frame_max_ = split_fence_ms_ = split_fence_max_ = split_submit_ms_ = split_submit_max_ = split_paint_ms_ = split_paint_max_ = 0;
-    }
   }
 }

@@ -203,10 +203,6 @@ namespace sst::gfx
     // Timestamps
     virtual void WriteTimestamp(TimestampPool &pool, uint32_t index) = 0;
 
-    // Counts samples passing the next draw's depth test (Vulkan). TookCount() indicates a result is available.
-    virtual void CountNextDraw(TimestampPool & /*pool*/, uint32_t /*index*/) {}
-    virtual bool TookCount() const { return false; }
-
     // What the passes from here on are (id < 16; name: a static string), for the GPU-by-encoder breakdown
     virtual void PassLabel(uint8_t /*id*/, const char * /*name*/) {}
 
@@ -297,7 +293,6 @@ namespace sst::gfx
 
     // Timestamps (null: unsupported)
     virtual TimestampPoolRef CreateTimestampPool(uint32_t count) = 0;
-    virtual TimestampPoolRef CreateSampleCountPool(uint32_t /*count*/) { return nullptr; }
     virtual uint64_t TimestampFrequency() = 0;
 
     // Command lists: 'slots' frames of recording memory

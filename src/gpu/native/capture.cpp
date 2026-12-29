@@ -2,7 +2,6 @@
 
 #include "gpu/native/capture.h"
 #include "gpu/native/write_watch.h"
-#include "platform/late_frames.h"
 
 #include <rex/logging/log_category.h>
 
@@ -154,9 +153,7 @@ namespace sst::native::capture
       q.free_arenas.pop_back();
     }
 
-    const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
-    perf.wait_ms += waited;
-    sst::android::late::GameFrame({waited});
+    perf.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count();
     start_ += Ticks() - wait_ticks; // not capture time
     ++perf.frames;
   }

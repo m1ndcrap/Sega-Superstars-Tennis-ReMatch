@@ -412,7 +412,7 @@ namespace sst::native
       if (big)
         sst::android::AnyCoreThread();
       else
-        sst::android::HelperThread("pipeline");
+        sst::android::KeepOffBigCores("pipeline");
 #endif
 
       (void)index;

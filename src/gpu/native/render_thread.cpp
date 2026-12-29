@@ -3,7 +3,6 @@
 #include <typeinfo>
 #include "gpu/native/capture_state.h"
 #include "menu/video_settings.h"
-#include "platform/late_frames.h"
 
 #include "platform/cvars.h"
 #include <rex/logging/log_category.h>
@@ -166,13 +165,14 @@ namespace sst::native::capture
       double frame_busy_ms = 0, window_busy_ms = 0;
       uint32_t window_frames = 0, slow_frames = 0;
 #elif defined(__ANDROID__)
-      // Android: the big cores and the display threads' priority, as the game's rendering thread
+      // Android: the display threads' priority, as the game's rendering thread
       sst::android::BoostCurrentThread("render");
 #endif
       CommandQueue &q = s->queue;
       s->renderer.DeferWait();
-      double idle_ms = 0, morphs_before = 0;
+#if defined(__ANDROID__)
       uint64_t draws_before = 0;
+#endif
 
       for (;;)
       {
@@ -184,11 +184,9 @@ namespace sst::native::capture
           if (!q.stop && q.batches.empty())
           {
             q.render_waiting = true;
-            const auto idle_from = std::chrono::steady_clock::now();
             q.work_cv.wait(lock, [&]
                            { return q.stop || !q.batches.empty(); });
             q.render_waiting = false;
-            idle_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - idle_from).count();
           }
 
           if (q.batches.empty())
@@ -287,13 +285,12 @@ namespace sst::native::capture
           if (g_active.load(std::memory_order_acquire) && s->renderer.WaitsAfter())
             s->renderer.WaitPreviousFrame();
 
-          // The sums start again at each stats line
-          const double morphs = s->renderer.morph_wait_ms();
+#if defined(__ANDROID__)
+          // The count starts again at each stats line
           const uint64_t draws = s->renderer.draws();
-          sst::android::late::RenderFrame({0, idle_ms, s->renderer.last_gpu_wait_ms(), morphs >= morphs_before ? morphs - morphs_before : morphs, s->renderer.last_gpu_frame_ms(), unsigned(draws >= draws_before ? draws - draws_before : draws)});
-          idle_ms = 0;
-          morphs_before = morphs;
+          sst::android::MatchFrame(draws >= draws_before ? draws - draws_before : draws);
           draws_before = draws;
+#endif
         }
       }
     }

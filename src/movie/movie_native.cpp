@@ -38,10 +38,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(__ANDROID__)
-#include "platform/android_app.h"
-#endif
-
 SST_CVAR(bool, movie_native, true, "Movies with a converted copy (tools/movie_convert.py: <name>.sstv next to the .sfd) are decoded by the video hardware instead of CRI's MPEG decoder on the CPU (Apple: VideoToolbox; Windows: Media Foundation, DXVA where it can; Linux: the system's FFmpeg; Android: MediaCodec)");
 
 namespace sst::movie::native
@@ -514,7 +510,6 @@ namespace sst::movie::native
 
       void Main()
       {
-        sst::android::HelperThread("movie");
         std::unique_lock lock(mutex_);
         uint32_t failed = 0;
         bool flush = false;

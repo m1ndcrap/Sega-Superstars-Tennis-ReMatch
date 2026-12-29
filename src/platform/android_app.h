@@ -26,11 +26,11 @@ namespace sst::android
   // The CPUs above the slowest cluster (Snapdragon 845: cpu4-7), as a mask; 0 when all clusters are alike
   uint64_t BigCores();
 
-  // Keeps the calling thread on the big cores (sst.android_big_cores) and raises its priority to nice -4 (as Android's display threads). 'what' names it in the log
+  // One of the two threads a frame waits for: raises its priority to nice -4 and adds it to the performance hint session. 'what' names it in the log
   void BoostCurrentThread(const char *what);
 
-  // Keeps a helper thread off the big cores when there are 2 or fewer (sst.android_helpers_little), leaving them to the game's and the render thread. 'what' names it in the log once
-  void HelperThread(const char *what);
+  // Keeps a compiling thread off the big cores when there are 2 or fewer, leaving them to the two hot threads. 'what' names it in the log
+  void KeepOffBigCores(const char *what);
 
   // A thread that runs only while the hot threads have little to do: any core, behind them in priority (it would otherwise inherit its maker's)
   void AnyCoreThread();
@@ -44,9 +44,8 @@ namespace sst::android
   // Raises the calling thread's priority to 'nice' (-20 .. 19, lower is sooner); a pacing thread uses -8 (Android's urgent display)
   void RaiseCurrentThreadPriority(int nice, const char *what);
 
-  // Thread plans: 0 = default, 1 = prioritize hot threads, 2 = also reserve big cores for critical threads.
-  // Run periodically outside frame-critical threads.
-  void ApplyThreadPlan(int plan);
+  // The render thread, once a frame with the frame's draws: tells matches from menus and sets the threads' priorities and cores for them
+  void MatchFrame(uint64_t draws);
 
   // Starts the app again: the activity's helper process waits for this one to end, then opens the game. False if the Java side can't
   bool Restart();

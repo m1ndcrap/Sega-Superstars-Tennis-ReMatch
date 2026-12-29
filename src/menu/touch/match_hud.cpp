@@ -115,29 +115,6 @@ namespace sst::menu::touch_menus::detail
       REXLOG_INFO("[sst-touch] superstar {} (meter {}, full {}, on {}, player {}, mode {})", ready ? "ready" : "not ready", meter, full, on, index, mode);
     }
 
-    static uint32_t s_tens = ~0u;
-    uint32_t tens = 0;
-    std::string all;
-
-    for (uint32_t i = 0; i < 4; ++i)
-    {
-      const uint32_t p = Load32(base, players + 4 * i);
-
-      if (!ok(p))
-        continue;
-
-      const int32_t m = static_cast<int32_t>(Load32(base, p + 2864));
-      const uint32_t on_i = Load32(base, p + 3172);
-      tens = tens * 31 + uint32_t(std::clamp(m, 0, 100) / 10) * 8 + (*GuestPtr(base, p + 3168) ? 1 : 0) + std::min(on_i, 3u) * 2;
-      all += std::format(" [{}: {} full {} on {} port {}]", i, m, *GuestPtr(base, p + 3168), on_i, Load32(base, p + 456));
-    }
-
-    if (tens != s_tens)
-    {
-      s_tens = tens;
-      REXLOG_INFO("[sst-touch] superstar meters (touch player {}, flag {}):{}", index, *GuestPtr(base, 0x82DB8174u), all);
-    }
-
     touch::SetSuperstarReady(ready);
   }
 

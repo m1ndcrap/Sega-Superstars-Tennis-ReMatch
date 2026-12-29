@@ -1,8 +1,5 @@
 // The Vulkan backend of gfx
 
-#if defined(__ANDROID__)
-#include "platform/android_app.h"
-#endif
 #include "gpu/native/gfx/vulkan/vulkan_gfx.h"
 #include "gpu/native/gfx/hlsl_kernels.h"
 #include "gpu/native/app_memory.h"
@@ -199,12 +196,7 @@ SST_CVAR(int32_t, vk_fence_poll_us, 500, "Vulkan fence thread: 0 waits in the dr
 SST_CVAR(int32_t, vk_fence_poll_us, 0, "Vulkan fence thread: 0 waits in the driver for each submit; above 0 asks without waiting and sleeps this long between asks");
 #endif
 #if defined(__ANDROID__)
-SST_CVAR(bool, vk_submit_thread, false, "Vulkan: vkQueueSubmit runs on a thread of its own, so the render thread goes on to the next frame");
-#else
-SST_CVAR(bool, vk_submit_thread, false, "Vulkan: vkQueueSubmit runs on a thread of its own, so the render thread goes on to the next frame");
-#endif
-#if defined(__ANDROID__)
-SST_CVAR(bool, vk_submit_fences, true, "Vulkan (with vk_fence_thread): each submit signals a fence of its own instead of the timeline semaphore. Turnip on KGSL emulates timeline semaphores, and its clean-up of finished points inside vkQueueSubmit waited for the GPU to finish the submit before (runs 014-017: 7-8 ms of each vkQueueSubmit)");
+SST_CVAR(bool, vk_submit_fences, true, "Vulkan (with vk_fence_thread): each submit signals a fence of its own instead of the timeline semaphore. Turnip on KGSL emulates timeline semaphores, and its clean-up of finished points inside vkQueueSubmit waited for the GPU to finish the submit before");
 #else
 SST_CVAR(bool, vk_submit_fences, false, "Vulkan (with vk_fence_thread): each submit signals a fence of its own instead of the timeline semaphore");
 #endif
@@ -282,8 +274,6 @@ namespace sst::gfx::vulkan
   X(vkCmdCopyBufferToImage)         \
   X(vkCmdCopyBuffer)                \
   X(vkCmdWriteTimestamp)            \
-  X(vkCmdBeginQuery)                \
-  X(vkCmdEndQuery)                  \
   X(vkCmdCopyQueryPoolResults)      \
   X(vkCmdResetQueryPool)
 
@@ -631,7 +621,6 @@ namespace sst::gfx::vulkan
     };
 
     class Dev;
-    std::atomic<Dev *> g_submit_flusher{nullptr}; // (the device whose queued submits FlushSubmits hands over)
 
     class VulkanTexture final : public Texture
     {
@@ -804,8 +793,6 @@ namespace sst::gfx::vulkan
       }
 
       TimestampPoolRef CreateTimestampPool(uint32_t count) override;
-      TimestampPoolRef CreateSampleCountPool(uint32_t count) override;
-      TimestampPoolRef CreateQueries(VkQueryType type, uint32_t count);
 
       uint64_t TimestampFrequency() override
       {
@@ -814,14 +801,6 @@ namespace sst::gfx::vulkan
 
       std::unique_ptr<CommandList> CreateCommandList(uint32_t slots) override;
       uint64_t Submit(CommandList &list, CommandList *first) override;
-
-      struct SubmitStats
-      {
-        double lock_ms = 0, call_ms = 0, call_max_ms = 0, gate_ms = 0, setup_lock_ms = 0, setup_ms = 0, collect_ms = 0, collect_max_ms = 0;
-        uint64_t behind = 0, behind_before = 0, freed = 0;
-        double queued_ms = 0, room_ms = 0; // (vk_submit_thread: a submit's time in the queue; the render thread's waits for room)
-        uint32_t count = 0;
-      } submit_stats_; // (Submit: the render thread only)
       uint64_t CompletedFence() override;
       void WaitFence(uint64_t value) override;
 
@@ -962,7 +941,7 @@ namespace sst::gfx::vulkan
       static inline const TargetView kNoTarget = {};
 
       bool Load();
-      size_t Collect(); // (returns how many it freed)
+      void Collect();
       VkShaderModule Module(const ShaderCode &code);
 
       const VulkanDevice &vk_;
@@ -1013,29 +992,6 @@ namespace sst::gfx::vulkan
       std::vector<VkFence> fences_spare_;                        // (fence_mutex_)
       std::condition_variable completed_cv_;                     // (fence_mutex_: WaitFence waits on it)
 
-      // vk_submit_thread: submits queued by Submit, handed to the driver in order by submit_thread_ (at most 2 waiting)
-      struct PendingSubmit
-      {
-        VkCommandBuffer cbs[3] = {};
-        uint32_t n = 0;
-        uint64_t value = 0;
-        std::chrono::steady_clock::time_point queued;
-      };
-      void SubmitThread();
-      void DriverSubmit(const PendingSubmit &p);
-      std::thread submit_thread_;
-      std::mutex submit_mutex_;
-      std::condition_variable submit_cv_, submit_room_cv_;
-      std::deque<PendingSubmit> pending_submits_;
-      bool submit_busy_ = false, submit_stop_ = false;
-      bool submit_thread_on_ = false;
-      std::mutex submit_stats_mutex_;
-
-    public:
-      // Every queued submit handed to the driver (before other work goes on graphics queue 0 that must follow it: the presenter's copy of the frame)
-      void FlushSubmits();
-
-    private:
       std::mutex garbage_mutex_;
       std::vector<std::pair<uint64_t, std::function<void()>>> garbage_;
 
@@ -1251,36 +1207,6 @@ namespace sst::gfx::vulkan
 
       void WriteTimestamp(TimestampPool &pool, uint32_t index) override;
 
-      void CountNextDraw(TimestampPool &pool, uint32_t index) override
-      {
-        auto &p = static_cast<VulkanTimestampPool &>(pool);
-        count_pool_ = index < p.count ? p.pool : VK_NULL_HANDLE;
-        count_index_ = index;
-        took_count_ = false;
-      }
-
-      bool TookCount() const override { return took_count_; }
-
-      // Around one draw, inside its render pass
-      void BeginCount()
-      {
-        if (count_pool_)
-          fn_.vkCmdBeginQuery(cb_, count_pool_, count_index_, dev_.vk().GetProperties().occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-      }
-
-      void EndCount()
-      {
-        if (!count_pool_)
-          return;
-
-        fn_.vkCmdEndQuery(cb_, count_pool_, count_index_);
-        count_pool_ = VK_NULL_HANDLE;
-        took_count_ = true;
-      }
-
-      VkQueryPool count_pool_ = VK_NULL_HANDLE;
-      uint32_t count_index_ = 0;
-      bool took_count_ = false;
       void ResolveTimestamps(TimestampPool &pool, uint32_t first, uint32_t count, Buffer &dst, uint64_t dst_offset) override;
 
       void Marker(std::string_view text) override;
@@ -1300,7 +1226,7 @@ namespace sst::gfx::vulkan
 
     private:
       void BeginRendering(uint32_t rtv, uint32_t dsv);
-      void EndRendering(int reason = 0);
+      void EndRendering();
       bool PrepareDraw();
 
       // Whole-target clears not done yet (sst_vk_deferred_clears): the next pass on the target loads with CLEAR; anything else touching images first runs them as passes
@@ -1330,7 +1256,6 @@ namespace sst::gfx::vulkan
       bool scissor_known_ = false;
       bool constants_pushed_ = false; // (draw_constants_ is what the list holds)
       uint64_t discarded_loads_ = 0;
-      bool big_pass_ = false; // the pass in progress covers at least 1024x512: the 3D scene's size class
 
       Dev &dev_;
       std::shared_ptr<std::atomic<bool>> alive_; // false once the device is gone (objects released after it are leaked)
@@ -1397,44 +1322,6 @@ namespace sst::gfx::vulkan
         dev.Retire([&dev, pool]
                    { dev.fn().vkDestroyCommandPool(dev.device(), pool, nullptr); });
       }
-    }
-
-    // Render passes of the 3D scene's size class (at least 1024x512) per submit: how often they start, what they load, and what ends them - on a tiler each restart stores and reloads the whole target
-    enum PassEnd
-    {
-      kEndOther,
-      kEndListEnd,
-      kEndTextureBarrier,
-      kEndBufferBarrier,
-      kEndClear,
-      kEndTargetChange,
-      kEndCopy,
-      kEndDispatch,
-      kEndTimestamps,
-      kEndCount
-    };
-    namespace
-    {
-      std::atomic<uint64_t> g_big_passes{0}, g_big_color_loads{0}, g_big_depth_loads{0}, g_big_draws{0}, g_passes{0}, g_clear_passes{0}, g_big_clear_passes{0};
-      std::atomic<uint64_t> g_big_ends[kEndCount] = {};
-    }
-
-    std::string TakePassStats(double submits)
-    {
-      static const char *const names[kEndCount] = {"other", "end of list", "texture barrier", "buffer barrier", "a clear", "target change", "copy", "compute dispatch", "timestamps"};
-      std::string ends;
-
-      for (int i = 0; i < kEndCount; ++i)
-      {
-        const uint64_t n = g_big_ends[i].exchange(0);
-
-        if (n)
-          ends += std::format("{}{} {:.1f}", ends.empty() ? "" : ", ", names[i], double(n) / submits);
-      }
-
-      return std::format("render passes per submit: {:.1f} ({:.1f} clear-only, {:.1f} of them big); big passes (1024x512 or more) {:.1f}, color loaded {:.1f}, depth loaded {:.1f}, {:.1f} draws in them; big passes ended by: {}",
-                         double(g_passes.exchange(0)) / submits, double(g_clear_passes.exchange(0)) / submits, double(g_big_clear_passes.exchange(0)) / submits,
-                         double(g_big_passes.exchange(0)) / submits, double(g_big_color_loads.exchange(0)) / submits, double(g_big_depth_loads.exchange(0)) / submits, double(g_big_draws.exchange(0)) / submits, ends.empty() ? "-" : ends);
     }
 
     bool VulkanCommandList::Create(uint32_t slots)
@@ -1518,7 +1405,7 @@ namespace sst::gfx::vulkan
 
     void VulkanCommandList::End()
     {
-      EndRendering(kEndListEnd);
+      EndRendering();
       FlushClears();
 
       // Compute output (memexport, vertex decode): read by the frame's draws, copies and dispatches after this list
@@ -1542,7 +1429,7 @@ namespace sst::gfx::vulkan
     {
       auto &t = static_cast<VulkanTexture &>(texture);
       const Sync a = MapState(before), b = MapState(after);
-      EndRendering(kEndTextureBarrier);
+      EndRendering();
       FlushClears(t.image);
       VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       ib.srcAccessMask = a.access;
@@ -1560,7 +1447,7 @@ namespace sst::gfx::vulkan
     {
       auto &bf = static_cast<VulkanBuffer &>(buffer);
       const Sync a = MapState(before), b = MapState(after);
-      EndRendering(kEndBufferBarrier);
+      EndRendering();
       VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
       bb.srcAccessMask = a.access;
       bb.dstAccessMask = b.access;
@@ -1681,34 +1568,15 @@ namespace sst::gfx::vulkan
       ri.pStencilAttachment = has_d && (d.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &stencil : nullptr;
       fn_.vkCmdBeginRendering(cb_, &ri);
       rendering_ = true;
-      g_passes.fetch_add(1, std::memory_order_relaxed);
-      big_pass_ = extent.width >= 1024 && extent.height >= 512;
-
-      if (big_pass_)
-      {
-        g_big_passes.fetch_add(1, std::memory_order_relaxed);
-
-        if (has_c && color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
-          g_big_color_loads.fetch_add(1, std::memory_order_relaxed);
-
-        if (has_d && (d.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
-          g_big_depth_loads.fetch_add(1, std::memory_order_relaxed);
-      }
-
       cur_rtv_ = has_c ? rtv : kNoView;
       cur_dsv_ = has_d ? dsv : kNoView;
       area_ = extent;
     }
 
-    void VulkanCommandList::EndRendering(int reason)
+    void VulkanCommandList::EndRendering()
     {
       if (!rendering_)
         return;
-
-      if (big_pass_)
-        g_big_ends[std::clamp(reason, 0, int(kEndCount) - 1)].fetch_add(1, std::memory_order_relaxed);
-
-      big_pass_ = false;
 
       fn_.vkCmdEndRendering(cb_);
       rendering_ = false;
@@ -1755,11 +1623,6 @@ namespace sst::gfx::vulkan
       ri.pStencilAttachment = c.depth && (c.target.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &stencil : nullptr;
       fn_.vkCmdBeginRendering(cb_, &ri);
       fn_.vkCmdEndRendering(cb_);
-      g_passes.fetch_add(1, std::memory_order_relaxed);
-      g_clear_passes.fetch_add(1, std::memory_order_relaxed);
-
-      if (c.target.extent.width >= 1024 && c.target.extent.height >= 512)
-        g_big_clear_passes.fetch_add(1, std::memory_order_relaxed);
     }
 
     void VulkanCommandList::FlushClears(VkImage image)
@@ -1776,7 +1639,7 @@ namespace sst::gfx::vulkan
         if (std::none_of(pending_clears_.begin(), pending_clears_.end(), mine))
           return;
 
-        EndRendering(kEndClear);
+        EndRendering();
 
         for (const PendingClear &c : pending_clears_)
         {
@@ -1788,7 +1651,7 @@ namespace sst::gfx::vulkan
         return;
       }
 
-      EndRendering(kEndClear);
+      EndRendering();
 
       for (const PendingClear &c : pending_clears_)
         RunClear(c);
@@ -1811,7 +1674,7 @@ namespace sst::gfx::vulkan
       const uint32_t dsv = want_dsv_ != kNoView && dev_.Dsv(want_dsv_).view ? want_dsv_ : kNoView;
 
       if (rendering_ && (cur_rtv_ != rtv || cur_dsv_ != dsv))
-        EndRendering(kEndTargetChange);
+        EndRendering();
 
       if (!rendering_)
         BeginRendering(rtv, dsv);
@@ -1904,7 +1767,7 @@ namespace sst::gfx::vulkan
 
       if (!inside)
       {
-        EndRendering(kEndClear);
+        EndRendering();
         FlushClears(tv.image);
         BeginRendering(rtv, kNoView);
       }
@@ -1921,7 +1784,7 @@ namespace sst::gfx::vulkan
       }
 
       if (!inside)
-        EndRendering(kEndClear);
+        EndRendering();
     }
 
     void VulkanCommandList::ClearDsv(uint32_t dsv, D3D12_CLEAR_FLAGS flags, float depth, uint8_t stencil, const D3D12_RECT *rects, uint32_t rect_count)
@@ -1969,7 +1832,7 @@ namespace sst::gfx::vulkan
 
       if (!inside)
       {
-        EndRendering(kEndClear);
+        EndRendering();
         FlushClears(d.image);
         BeginRendering(kNoView, dsv);
       }
@@ -1985,7 +1848,7 @@ namespace sst::gfx::vulkan
       }
 
       if (!inside)
-        EndRendering(kEndClear);
+        EndRendering();
     }
 
     void VulkanCommandList::SetViewport(const D3D12_VIEWPORT &v)
@@ -2174,34 +2037,20 @@ namespace sst::gfx::vulkan
     void VulkanCommandList::Draw(uint32_t vertices, uint32_t first_vertex)
     {
       if (vertices && PrepareDraw())
-      {
-        BeginCount();
         fn_.vkCmdDraw(cb_, vertices, 1, first_vertex, 0);
-        EndCount();
-
-        if (big_pass_)
-          g_big_draws.fetch_add(1, std::memory_order_relaxed);
-      }
     }
 
     void VulkanCommandList::DrawIndexed(uint32_t indices, uint32_t first_index, int32_t base_vertex)
     {
       if (indices && PrepareDraw())
-      {
-        BeginCount();
         fn_.vkCmdDrawIndexed(cb_, indices, 1, first_index, base_vertex, 0);
-        EndCount();
-
-        if (big_pass_)
-          g_big_draws.fetch_add(1, std::memory_order_relaxed);
-      }
     }
 
     void VulkanCommandList::CopyBufferToTexture(Texture &dst, uint32_t subresource, Buffer &src, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &footprint)
     {
       auto &t = static_cast<VulkanTexture &>(dst);
       auto &b = static_cast<VulkanBuffer &>(src);
-      EndRendering(kEndCopy);
+      EndRendering();
       FlushClears(t.image);
 
       // (subresources are numbered with the mip count asked for, which CreateTexture may have cut)
@@ -2229,7 +2078,7 @@ namespace sst::gfx::vulkan
       if (!size)
         return;
 
-      EndRendering(kEndCopy);
+      EndRendering();
       const VkBufferCopy r = {src_offset, dst_offset, size};
       fn_.vkCmdCopyBuffer(cb_, static_cast<VulkanBuffer &>(src).buffer, static_cast<VulkanBuffer &>(dst).buffer, 1, &r);
     }
@@ -2240,7 +2089,7 @@ namespace sst::gfx::vulkan
       if (!kernel || !threads || !count || count > 4)
         return;
 
-      EndRendering(kEndDispatch);
+      EndRendering();
 
       // (the first waits for the list's copies; later ones for earlier dispatches only when they read their output)
       if (!dispatched_ || barrier)
@@ -2284,7 +2133,7 @@ namespace sst::gfx::vulkan
       if (!count || first + count > p.count)
         return;
 
-      EndRendering(kEndTimestamps);
+      EndRendering();
       fn_.vkCmdCopyQueryPoolResults(cb_, p.pool, first, count, static_cast<VulkanBuffer &>(dst).buffer, dst_offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
 
       // Reset for their next use (D3D12 query heaps need no reset); after the copy has read them
@@ -2606,20 +2455,6 @@ namespace sst::gfx::vulkan
     {
       alive->store(false);
 
-      if (submit_thread_.joinable())
-      {
-        Dev *self = this;
-        g_submit_flusher.compare_exchange_strong(self, nullptr);
-
-        {
-          std::lock_guard lock(submit_mutex_);
-          submit_stop_ = true;
-        }
-
-        submit_cv_.notify_all();
-        submit_thread_.join(); // (hands what's queued to the driver first)
-      }
-
       if (fence_thread_.joinable())
       {
         {
@@ -2869,15 +2704,6 @@ namespace sst::gfx::vulkan
         fence_thread_ = std::thread([this]
                                     { FenceThread(); });
         REXLOG_INFO("[sst-native] Vulkan: the GPU's progress is followed on a thread of its own (vk_fence_thread){}", use_fences_ ? ", by a fence per submit (vk_submit_fences)" : "");
-      }
-
-      if (sst::cvars::vk_submit_thread.Get())
-      {
-        submit_thread_on_ = true;
-        submit_thread_ = std::thread([this]
-                                     { SubmitThread(); });
-        g_submit_flusher.store(this);
-        REXLOG_INFO("[sst-native] Vulkan: submits are handed to the driver on a thread of its own (vk_submit_thread)");
       }
 
       // D24S8 isn't a depth target everywhere (AMD): D32S8 stands in
@@ -3232,7 +3058,7 @@ namespace sst::gfx::vulkan
       garbage_.emplace_back(submitted_.load(std::memory_order_acquire) + 1, std::move(destroy));
     }
 
-    size_t Dev::Collect()
+    void Dev::Collect()
     {
       const uint64_t done = CompletedFence();
       std::vector<std::function<void()>> ready;
@@ -3262,8 +3088,6 @@ namespace sst::gfx::vulkan
 
       for (auto &f : ready)
         f();
-
-      return ready.size();
     }
 
     void Dev::FreeReleased()
@@ -4697,21 +4521,11 @@ namespace sst::gfx::vulkan
 
     TimestampPoolRef Dev::CreateTimestampPool(uint32_t count)
     {
-      return timestamp_bits_ ? CreateQueries(VK_QUERY_TYPE_TIMESTAMP, count) : nullptr;
-    }
-
-    TimestampPoolRef Dev::CreateSampleCountPool(uint32_t count)
-    {
-      return CreateQueries(VK_QUERY_TYPE_OCCLUSION, count);
-    }
-
-    TimestampPoolRef Dev::CreateQueries(VkQueryType type, uint32_t count)
-    {
-      if (!count)
+      if (!timestamp_bits_ || !count)
         return nullptr;
 
       VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-      qi.queryType = type;
+      qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
       qi.queryCount = count;
       auto pool = std::make_shared<VulkanTimestampPool>(*this);
 
@@ -4741,11 +4555,9 @@ namespace sst::gfx::vulkan
       const uint64_t value = submitted_.load(std::memory_order_relaxed) + 1;
       VkCommandBuffer cbs[3];
       uint32_t n = 0;
-      const auto t_setup = std::chrono::steady_clock::now();
 
       {
         auto lock = SetupLock();
-        submit_stats_.setup_lock_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_setup).count();
 
         if (setup_.cb)
         {
@@ -4761,73 +4573,13 @@ namespace sst::gfx::vulkan
         cbs[n++] = static_cast<VulkanCommandList &>(*first).cb();
 
       cbs[n++] = static_cast<VulkanCommandList &>(list).cb();
-      PendingSubmit p;
-      std::copy(cbs, cbs + n, p.cbs);
-      p.n = n;
-      p.value = value;
-      const auto t0 = std::chrono::steady_clock::now();
-
-      {
-        std::lock_guard stats(submit_stats_mutex_);
-        submit_stats_.setup_ms += std::chrono::duration<double, std::milli>(t0 - t_setup).count();
-      }
-
-      if (submit_thread_on_)
-      {
-        // (the submit thread hands it to the driver; at most 2 waiting, so a GPU-bound frame holds the render thread up here and no further)
-        std::unique_lock lock(submit_mutex_);
-        submit_room_cv_.wait(lock, [&]
-                             { return pending_submits_.size() < 2; });
-        const auto t_room = std::chrono::steady_clock::now();
-        p.queued = t_room;
-        pending_submits_.push_back(p);
-        lock.unlock();
-        submit_cv_.notify_one();
-        std::lock_guard stats(submit_stats_mutex_);
-        submit_stats_.room_ms += std::chrono::duration<double, std::milli>(t_room - t0).count();
-      }
-      else
-      {
-        p.queued = t0;
-        DriverSubmit(p);
-      }
-
-      submitted_.store(value, std::memory_order_release);
-
-      if (fence_thread_on_)
-      {
-        {
-          std::lock_guard lock(fence_mutex_);
-        }
-
-        fence_cv_.notify_one();
-      }
-
-      const auto t4 = std::chrono::steady_clock::now();
-      const uint32_t freed = Collect();
-      const double collect_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t4).count();
-
-      {
-        std::lock_guard stats(submit_stats_mutex_);
-        submit_stats_.freed += freed;
-        submit_stats_.collect_ms += collect_ms;
-        submit_stats_.collect_max_ms = std::max(submit_stats_.collect_max_ms, collect_ms);
-      }
-
-      return value;
-    }
-
-    // The driver's vkQueueSubmit for one submit (on the submit thread, or the caller's with vk_submit_thread off)
-    void Dev::DriverSubmit(const PendingSubmit &p)
-    {
-      const uint64_t value = p.value;
       VkTimelineSemaphoreSubmitInfo ts = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
       ts.signalSemaphoreValueCount = 1;
       ts.pSignalSemaphoreValues = &value;
       VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
       si.pNext = &ts;
-      si.commandBufferCount = p.n;
-      si.pCommandBuffers = p.cbs;
+      si.commandBufferCount = n;
+      si.pCommandBuffers = cbs;
       si.signalSemaphoreCount = 1;
       si.pSignalSemaphores = &timeline_;
       VkFence fence = VK_NULL_HANDLE;
@@ -4857,18 +4609,10 @@ namespace sst::gfx::vulkan
       }
 
       VkResult result;
-      uint64_t behind_before = 0;
-      // Where the submit's time goes (logged every 600 submits): waiting for the queue (the presenter holds it while presenting), the driver's vkQueueSubmit, and how far the GPU is behind
-      const auto t0 = std::chrono::steady_clock::now();
-      std::chrono::steady_clock::time_point t1, t2;
       {
         const sst::gpu::background::SubmitScope gate; // (iOS: no GPU work in the background - gpu/app_background.h)
         auto queue = vk_.AcquireQueue(family_, 0);
-        if (fence_thread_on_)
-          behind_before = value - 1 - std::min<uint64_t>(value - 1, completed_.load(std::memory_order_acquire)); // (unfinished submits as this one goes in: with "behind" after it near 0, the call waited for them)
-        t1 = std::chrono::steady_clock::now();
         result = fn_.vkQueueSubmit(queue.GetQueue(), 1, &si, fence);
-        t2 = std::chrono::steady_clock::now();
       }
 
       if (use_fences_)
@@ -4880,78 +4624,23 @@ namespace sst::gfx::vulkan
 
         fence_cv_.notify_one();
       }
-      const auto t3 = std::chrono::steady_clock::now(); // (after the background gate's exit)
 
       if (result != VK_SUCCESS)
         REXLOG_ERROR("[sst-native] Vulkan: vkQueueSubmit failed ({})", int32_t(result));
 
-      std::lock_guard stats(submit_stats_mutex_);
-      submit_stats_.behind_before += behind_before;
-      submit_stats_.queued_ms += std::chrono::duration<double, std::milli>(t0 - p.queued).count();
-      submit_stats_.lock_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-      submit_stats_.call_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-      submit_stats_.call_max_ms = std::max(submit_stats_.call_max_ms, std::chrono::duration<double, std::milli>(t2 - t1).count());
+      submitted_.store(value, std::memory_order_release);
+
       if (fence_thread_on_)
-        submit_stats_.behind += value - 1 - std::min<uint64_t>(value - 1, completed_.load(std::memory_order_acquire)); // (submits the GPU hasn't finished yet; asking the driver here waited for the GPU on Turnip / KGSL)
-      submit_stats_.gate_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
-
-      if (++submit_stats_.count == 600)
       {
-        const double n = double(submit_stats_.count);
-        REXLOG_INFO("[sst-native] Vulkan submits: setup list {:.2f} ms avg (waiting for its lock {:.2f}), {}waiting for the queue {:.2f} ms avg, vkQueueSubmit {:.2f} ms avg / {:.2f} max, leaving the background gate {:.2f} ms avg, freeing finished resources {:.2f} ms avg ({:.1f} a submit, {:.2f} ms max), GPU behind by {:.2f} submits avg before the call / {:.2f} after it (fence thread {})",
-                    submit_stats_.setup_ms / n, submit_stats_.setup_lock_ms / n,
-                    submit_thread_on_ ? std::format("on the submit thread: queued {:.2f} ms avg (render thread waited for room {:.2f}), ", submit_stats_.queued_ms / n, submit_stats_.room_ms / n) : std::string(),
-                    submit_stats_.lock_ms / n, submit_stats_.call_ms / n, submit_stats_.call_max_ms, submit_stats_.gate_ms / n, submit_stats_.collect_ms / n, double(submit_stats_.freed) / n, submit_stats_.collect_max_ms, double(submit_stats_.behind_before) / n, double(submit_stats_.behind) / n,
-                    !fence_thread_on_ ? "off" : sst::cvars::vk_fence_poll_us.Get() > 0 ? std::format("polling every {} us", sst::cvars::vk_fence_poll_us.Get())
-                                                                                       : std::string("waiting in the driver"));
-        REXLOG_INFO("[sst-native] Vulkan {}", TakePassStats(n));
-        submit_stats_ = {};
-      }
-    }
-
-    void Dev::SubmitThread()
-    {
-#if defined(__ANDROID__)
-      sst::android::HelperThread("Vulkan submit");
-#endif
-
-      for (;;)
-      {
-        PendingSubmit p;
-
         {
-          std::unique_lock lock(submit_mutex_);
-          submit_cv_.wait(lock, [&]
-                          { return submit_stop_ || !pending_submits_.empty(); });
-
-          if (pending_submits_.empty())
-            return; // stopping, all handed over
-
-          p = pending_submits_.front();
-          pending_submits_.pop_front();
-          submit_busy_ = true;
+          std::lock_guard lock(fence_mutex_);
         }
 
-        submit_room_cv_.notify_all();
-        DriverSubmit(p);
-
-        {
-          std::lock_guard lock(submit_mutex_);
-          submit_busy_ = false;
-        }
-
-        submit_room_cv_.notify_all();
+        fence_cv_.notify_one();
       }
-    }
 
-    void Dev::FlushSubmits()
-    {
-      if (!submit_thread_on_)
-        return;
-
-      std::unique_lock lock(submit_mutex_);
-      submit_room_cv_.wait(lock, [&]
-                           { return pending_submits_.empty() && !submit_busy_; });
+      Collect();
+      return value;
     }
 
     void Dev::NoteCompleted(uint64_t value)
@@ -4966,9 +4655,6 @@ namespace sst::gfx::vulkan
     // Waits for each submit in turn (vkWaitSemaphores may be called from any thread) and publishes it in completed_
     void Dev::FenceThread()
     {
-#if defined(__ANDROID__)
-      sst::android::HelperThread("GPU progress");
-#endif
       bool failed_logged = false;
 
       while (use_fences_)
@@ -5102,12 +4788,6 @@ namespace sst::gfx::vulkan
       wi.pValues = &value;
       fn_.vkWaitSemaphores(device_, &wi, UINT64_MAX);
     }
-  }
-
-  void FlushSubmits()
-  {
-    if (Dev *dev = g_submit_flusher.load())
-      dev->FlushSubmits();
   }
 
   std::unique_ptr<Device> CreateDevice(const VulkanProvider &provider)

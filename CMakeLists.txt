@@ -286,7 +286,7 @@ endif()
 
 # Android: the phone's GPU driver choice (stock or Turnip through adrenotools) and the launch glue
 if(SST_NATIVE_ANDROID)
-  list(APPEND SSTREMATCH_SOURCES src/platform/android_app.cpp src/platform/android_profile.cpp src/platform/late_frames.cpp src/gpu/driver/android_vulkan.cpp)
+  list(APPEND SSTREMATCH_SOURCES src/platform/android_app.cpp src/gpu/driver/android_vulkan.cpp)
 endif()
 
 if(WIN32)

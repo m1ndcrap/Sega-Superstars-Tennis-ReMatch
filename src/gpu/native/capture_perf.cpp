@@ -10,6 +10,7 @@
 #include <string>
 
 SST_CVAR_DECLARE(int32_t, native_log_every);
+SST_CVAR_DECLARE(bool, native_log_details);
 
 namespace sst::native::capture
 {
@@ -175,12 +176,15 @@ namespace sst::native::capture
     p.period_t0 = now;
     const double frames = double(p.frames);
 
-    LogTotals(s, frames, tick_ms);
-    LogVertexCopies(s.vertices, frames);
-    LogTextureCopies(s.textures, frames);
+    if (sst::cvars::native_log_details.Get())
+    {
+      LogTotals(s, frames, tick_ms);
+      LogVertexCopies(s.vertices, frames);
+      LogTextureCopies(s.textures, frames);
 
-    if (s.microcode.reused_by_watch)
-      REXLOG_INFO("[sst-native] perf: VS microcode reused without comparing (write watch): {:.1f}/frame", double(s.microcode.reused_by_watch) / frames);
+      if (s.microcode.reused_by_watch)
+        REXLOG_INFO("[sst-native] perf: VS microcode reused without comparing (write watch): {:.1f}/frame", double(s.microcode.reused_by_watch) / frames);
+    }
 
     ResetPeriod(s);
   }
