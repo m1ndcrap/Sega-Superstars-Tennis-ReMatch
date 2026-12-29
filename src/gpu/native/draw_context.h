@@ -111,6 +111,7 @@ namespace sst::native
     const uint8_t *shared_cpu = nullptr;
     uint32_t loose_quads = 0; // quads of a converted QUADLIST drawn with loose_gpu's constants instead of shared_gpu's
     gfx::GpuAddress loose_gpu = 0;
+    uint8_t fringe = 0; // FringeDepthPass: 0 not for this draw, 1 depth written, 2 its shader drew nothing solid yet, 3 not ready
     float half_x = 0, half_y = 0; // half-pixel offset (F9 capture)
   };
 }

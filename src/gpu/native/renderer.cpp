@@ -123,6 +123,7 @@ SST_CVAR(bool, native_bloom_smooth_half, true, "Native renderer (battery): the s
 SST_CVAR(bool, native_depth_copy_reduce, true, "Native renderer (battery): the 3D scene's depth copy (read by the glow layer) made at 1/2 or 1/4 of the frame's size while nothing larger than that samples it");
 SST_CVAR(bool, native_bloom_smooth, true, "Native renderer: store the game's final bloom image at the frame's size, upscaled with a smooth (cubic) filter, so bloom halos fade without the rings of a 320x180 image magnified with plain bilinear filtering");
 SST_CVAR(bool, native_fringe_depth, true, "Native renderer: soft-edged see-through parts of models (Eggman's moustache, hair) also write depth where they are mostly opaque, so see-through scenery drawn after them (a waterfall behind) no longer shows over them. false = the game's own behaviour");
+SST_CVAR(bool, native_fringe_keep, true, "Native renderer, with sst_native_fringe_depth: a vertex shader that drew a solid part of a model counts as a model's for the whole court, not only in the frames where that solid part is drawn (Green Hill's sunflower petals stopped writing depth whenever it was out of view, and farther flowers showed over them). false = per frame");
 SST_CVAR(bool, present_dither, true, "Native renderer: add a faint noise (+-1 8-bit step) when presenting, hiding banding in smooth gradients on 8-bit displays");
 SST_CVAR(bool, native_scissor, true, "Native renderer: apply the game's scissor rectangle (menus clip panels with it)");
 
@@ -790,8 +791,14 @@ namespace sst::native
     list_->SetTargets(OutRtv(), kOutputDsv);
 
     bloom_small_seen_ = false;
-    solid_vs_.clear();
-    solid_seen_.fill(0);
+
+    // Kept for the court: a model's solid part may be out of view while its see-through parts are not
+    if (const uint32_t loads = sst::court::CourtLoads(); loads != solid_court_ || !sst::cvars::native_fringe_keep.Get())
+    {
+      solid_court_ = loads;
+      solid_vs_.clear();
+      solid_seen_.fill(0);
+    }
 
     // Start each frame defined (the game clears explicitly too)
     static constexpr float kBlack[4] = {0, 0, 0, 1};

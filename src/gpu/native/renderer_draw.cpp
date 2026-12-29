@@ -125,8 +125,16 @@ namespace sst::native
     const bool alpha_test = ((d.colorcontrol >> 3) & 1) && (d.colorcontrol & 7) == 6; // GEQUAL
     const bool alpha_blend = (key.blend & 0xFFFF) == 0x0706;                          // src alpha, inv src alpha
 
-    if (!sst::cvars::native_fringe_depth.Get() || !key.depth_enable || key.depth_write || !key.color_mask || !alpha_test || !alpha_blend || !solid_vs_.count(vs_hash))
+    if (!sst::cvars::native_fringe_depth.Get() || !key.depth_enable || key.depth_write || !key.color_mask || !alpha_test || !alpha_blend)
       return;
+
+    if (!solid_vs_.count(vs_hash))
+    {
+      d.fringe = 2;
+      return;
+    }
+
+    d.fringe = 3;
 
     PipelineKey depth_key = key;
     depth_key.color_mask = 0;
@@ -157,6 +165,7 @@ namespace sst::native
     else
       list_->Draw(d.draw_count, 0);
 
+    d.fringe = 1;
     ++stats_.fringe_depth;
   }
 

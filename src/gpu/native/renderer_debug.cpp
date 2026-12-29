@@ -1083,6 +1083,7 @@ namespace sst::native
       c.rt0 = d.rt0;
       c.alpha_ref = RegF(d.base, d.dev, RB_ALPHA_REF);
       c.scene = scene_surfaces_.count(d.rt0) != 0;
+      c.fringe = d.fringe;
     };
 
     if (d.host_elements.empty() || d.call.up_data)
@@ -1236,7 +1237,7 @@ namespace sst::native
       if (++listed > 150)
         continue;
 
-      REXLOG_INFO("[sst-native]   #{} VS {:016X} PS {:016X} prim {} x{} blend {:08X} depth {:08X} colour {:08X} ref {:.3f} mask {:X}: {}", c.seq, c.vs_hash, c.ps_hash, c.prim, c.count, c.blend, c.depth, c.colour, c.alpha_ref, c.color_mask, where);
+      REXLOG_INFO("[sst-native]   #{} VS {:016X} PS {:016X} prim {} x{} blend {:08X} depth {:08X} colour {:08X} ref {:.3f} mask {:X}{}: {}", c.seq, c.vs_hash, c.ps_hash, c.prim, c.count, c.blend, c.depth, c.colour, c.alpha_ref, c.color_mask, c.fringe == 1 ? " + depth pass" : c.fringe == 2 ? " NO depth pass (nothing solid drawn with this VS yet)" : c.fringe == 3 ? " NO depth pass (not ready)" : "", where);
     }
 
     REXLOG_INFO("[sst-native] pick: {} of {} 3D scene draws listed{}", std::min<uint32_t>(listed, 150), scene_draws, listed > 150 ? std::format(" ({} more not shown)", listed - 150) : std::string());

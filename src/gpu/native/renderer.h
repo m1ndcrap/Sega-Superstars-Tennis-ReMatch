@@ -819,7 +819,8 @@ namespace sst::native
     bool bloom_small_seen_ = false;
     std::unordered_set<uint32_t> bloom_final_pages_, bloom_early_pages_;
     std::array<uint64_t, 256> solid_seen_{}; // The ones just put in, by their low bits
-    std::unordered_set<uint64_t> solid_vs_;  // vertex shaders that drew solid geometry into the 3D scene this frame (FringeDepthPass)
+    std::unordered_set<uint64_t> solid_vs_;  // vertex shaders that drew solid geometry into the 3D scene on this court (FringeDepthPass; sst_native_fringe_keep)
+    uint32_t solid_court_ = 0;               // sst::court::CourtLoads() they are for
     void FringeDepthPass(DrawContext &d);
     bool shadows_off_ = false;                             // no shadow map at all (CHAR SHADOWS and COURT SHADOWS both off)
     bool char_shadows_off_ = false;                        // SHADOWS OFF: skinned casters (characters, NPCs) left out of the shadow map
@@ -1088,6 +1089,7 @@ namespace sst::native
       uint32_t blend = 0, depth = 0, colour = 0, rt0 = 0, color_mask = 0;
       float alpha_ref = 0;
       bool scene = false, immediate = false;
+      uint8_t fringe = 0; // DrawContext::fringe
     };
 
     bool pick_valid_ = false;

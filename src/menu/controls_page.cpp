@@ -14,7 +14,9 @@
 #include <rex/logging/log_category.h>
 #include <rex/ppc/recompiled_code.h>
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 
@@ -113,6 +115,149 @@ namespace sst::menu::controls
     {
       for (Dim &d : dims)
         DimText(ctx, base, d, dim);
+    }
+
+    // Pause menu VIBRATION row: alpha set by hand doesn't follow the menu's own fade, so fade the row here
+    constexpr int64_t kPauseFadeMs = 500;        // The menu's fade (30 frames)
+    constexpr int64_t kPauseReadGapMs = 250;     // No input read for this long: closed some other way
+    constexpr int64_t kPauseHoldMs = 1500;       // Kept hidden this long after closing
+    constexpr uint32_t kNativePageEnter = 0x402; // 4:2, the menu's first native when it opens
+    constexpr uint32_t kNativeAnimate = 0x40A;
+
+    struct PauseRowText
+    {
+      bool held = false;   // Alpha set by hand, not by the game
+      uint8_t full = 0xFF; // Alpha when not greyed
+      uint8_t shown = 0;   // Alpha while the menu is up
+      uint8_t set = 0;     // Last alpha set
+    };
+
+    struct PauseRow
+    {
+      PauseRowText texts[std::size(g_dim_pause)];
+      int64_t last_read = 0, closing = 0, opened = 0;
+      bool faded = false;
+    } g_pause_row;
+
+    int64_t SteadyMs()
+    {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // CONTINUE, RETRY / QUIT and a mission's RETRY
+    bool IsPauseClosing(PPCContext &ctx, uint8_t *base, uint32_t id)
+    {
+      static constexpr uint32_t kClosing[][3] = {{0x26F7E3DD, 0x58FCC9F2, 0x3E3460A8}, {0xE93E1BB3, 0x7D1E2FE1, 0x0C128FB7}, {0xB4C101D3, 0xFBC94A42, 0xFBC94A42}};
+
+      if (id != kNativeAnimate || ctx.r10.u32 < 3 || !ctx.r8.u32)
+        return false;
+
+      for (const auto &c : kClosing)
+      {
+        if (Load32(base, ctx.r8.u32) == c[0] && Load32(base, ctx.r8.u32 + 4) == c[1] && Load32(base, ctx.r8.u32 + 8) == c[2])
+          return true;
+      }
+
+      return false;
+    }
+
+    void PauseRowRead(PPCContext &ctx, uint8_t *base)
+    {
+      PauseRow &p = g_pause_row;
+
+      // Up again: undo the fade, unless the game has set the alpha since
+      for (size_t i = 0; p.faded && i < std::size(g_dim_pause); ++i)
+      {
+        PauseRowText &t = p.texts[i];
+        const uint32_t obj = t.held ? FindObject(ctx, base, g_dim_pause[i].hash) : 0;
+
+        if (obj && *GuestPtr(base, obj + 0xB) == t.set)
+          SetAlpha(ctx, base, g_dim_pause[i].hash, t.full);
+
+        g_dim_pause[i].active = false;
+      }
+
+      p.last_read = SteadyMs();
+      p.closing = p.opened = 0;
+      p.faded = false;
+
+      DimTexts(ctx, base, g_dim_pause, KeyboardInUse());
+
+      for (size_t i = 0; i < std::size(g_dim_pause); ++i)
+      {
+        const Dim &d = g_dim_pause[i];
+        PauseRowText &t = p.texts[i];
+
+        if (d.active)
+        {
+          t = {true, d.original, d.written, d.written};
+        }
+        else if (t.held) // Restored by hand: held until the game sets it
+        {
+          const uint32_t obj = FindObject(ctx, base, d.hash);
+          t.held = obj && *GuestPtr(base, obj + 0xB) == t.full;
+          t.shown = t.set = t.full;
+        }
+      }
+    }
+
+    void PauseRowFrame(PPCContext &ctx, uint8_t *base, uint32_t id)
+    {
+      PauseRow &p = g_pause_row;
+      const bool from_pause = (id == kNativePauseInput || id == kNativePageEnter || id == kNativeAnimate) && ctx.r4.u32 && IsPauseMenuModule(Load32(base, ctx.r4.u32 + 8));
+
+      if (id == kNativePauseInput && sst::input::InMatch())
+      {
+        if (from_pause)
+          PauseRowRead(ctx, base);
+
+        return;
+      }
+
+      if (std::none_of(std::begin(p.texts), std::end(p.texts), [](const PauseRowText &t) { return t.held; }))
+        return;
+
+      const int64_t now = SteadyMs();
+
+      if (from_pause && id == kNativePageEnter && p.faded && !p.opened)
+        p.opened = now;
+      else if (from_pause && !p.closing && !p.opened && IsPauseClosing(ctx, base, id))
+        p.closing = now;
+
+      if (!p.closing && !p.opened && now - p.last_read >= kPauseReadGapMs)
+        p.closing = p.last_read;
+
+      const int64_t since = p.opened ? p.opened : p.closing;
+
+      if (!since || now - since > kPauseHoldMs)
+        return;
+
+      const float t = std::min(1.0f, float(now - since) / float(kPauseFadeMs));
+      const float level = p.opened ? t : 1.0f - t;
+      p.faded = true;
+
+      for (size_t i = 0; i < std::size(g_dim_pause); ++i)
+      {
+        PauseRowText &text = p.texts[i];
+
+        if (!text.held)
+          continue;
+
+        const uint32_t obj = FindObject(ctx, base, g_dim_pause[i].hash);
+        const uint8_t a = obj ? *GuestPtr(base, obj + 0xB) : 0, want = uint8_t(float(text.shown) * level);
+
+        // Gone, or the game fades it in itself
+        if (!obj || (p.opened && a != text.set))
+        {
+          text.held = false;
+          continue;
+        }
+
+        if (p.opened ? a != want : a > want)
+          SetAlpha(ctx, base, g_dim_pause[i].hash, want);
+
+        text.set = p.opened ? want : std::min(a, want);
+      }
     }
 
     // Navbar native (2:5): add Y to the button list (second argument)
@@ -326,12 +471,11 @@ namespace sst::menu::controls
     if (((g.open && g.keys_hint) || keys_page) && IsNavbarCall(ctx, base, id))
       AddNavbarButton(ctx, base, keys_page);
 
-    // Dim VIBRATION for keyboard input on controls and pause menus (3:18)
+    // Dim VIBRATION for keyboard input on the controls page and the pause menu
     if (IsInputRead(ctx, base, id))
       DimTexts(ctx, base, g_dim_controls, KeyboardInUse());
 
-    if (id == kNativePauseInput && sst::input::InMatch())
-      DimTexts(ctx, base, g_dim_pause, KeyboardInUse());
+    PauseRowFrame(ctx, base, id);
 
     if (g.keys_hint && IsInputRead(ctx, base, id) && HandleY(ctx, base))
       return true;
