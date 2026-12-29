@@ -75,6 +75,12 @@ namespace sst::window
       if (w <= 0 || h <= 0)
         return;
 
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+      // Phones: the game is always landscape, but SDL can report the display in portrait. PS in iOS 27, the app's scene starts upright and the display mode isn't turned with it
+      if (w < h)
+        std::swap(w, h);
+#endif
+
       if (w != g_monitor_w.load() || h != g_monitor_h.load())
         REXLOG_INFO("[sst-window] monitor {}x{}", w, h);
 
