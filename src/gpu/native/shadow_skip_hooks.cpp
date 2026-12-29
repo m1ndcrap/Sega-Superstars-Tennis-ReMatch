@@ -10,6 +10,8 @@
   extern "C" void __imp__sub_##ADDR(PPCContext &__restrict, uint8_t *); \
   extern "C" REX_FUNC(sub_##ADDR)                                       \
   {                                                                     \
+    if (0x##ADDR == 0x8212B550 && sst::native::shadow_skip::WhollyOutside(ctx, base)) \
+      return;                                                           \
     if (!sst::native::shadow_skip::Enter(0x##ADDR, ctx, base))          \
       return;                                                           \
     __imp__sub_##ADDR(ctx, base);                                       \
@@ -22,6 +24,9 @@ SST_OBJECT_DRAW_HOOK(8212B550)
 extern "C" void __imp__sub_8212B6E8(PPCContext &__restrict, uint8_t *);
 extern "C" REX_FUNC(sub_8212B6E8)
 {
+  if (sst::native::shadow_skip::WhollyOutside(ctx, base))
+    return;
+
   if (!sst::native::shadow_skip::Enter(0x8212B6E8, ctx, base))
     return;
 

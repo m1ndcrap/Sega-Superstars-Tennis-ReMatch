@@ -46,6 +46,11 @@ namespace sst::native::model_lod
     uint32_t vertex_count = 0, vmin = 0;
     std::vector<Element> elements;
     int position = -1; // POSITION element index
+
+    // Compare all morph targets and other streams, excluding the blended output
+    std::vector<uint8_t> shapes;
+    uint32_t shape_bytes = 0;
+    int morph_stream = -1;
     std::vector<Stream> streams;
   };
 

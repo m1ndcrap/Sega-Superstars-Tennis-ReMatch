@@ -56,6 +56,9 @@ SST_CVAR_DECLARE(int32_t, aspect);
 
 SST_CVAR(std::string, gpu_api, "d3d12", "Graphics API: d3d12 or vulkan on Windows; on macOS anything but vulkan means Metal where the renderer can run on it (Apple silicon, macOS 15), vulkan = MoltenVK (read at startup by the sst graphics driver)", rex::kRequiresRestart);
 SST_CVAR(int32_t, native_log_every, 600, "Native renderer: print a status line every N frames (0 = never)");
+SST_CVAR(bool, native_log_details, false, "With sst_native_log_every: the long statistics too (vertices by shader and model file, caches, memexport, render targets, the game thread's copies), for performance work");
+SST_CVAR(bool, native_save_light_shaders, false, "Phones: also save the shaders the game compiles for its lights (sst_native_generic_shaders draws those materials without them) to cache/containers. The build reads every shader it needs from the game's files, so this is only for comparing the two");
+SST_CVAR(bool, native_generic_shaders, true, "Phones (no shader compiler): when the game compiles a shader for its lights that isn't in the shader pack, keep it on the material's generic shader from the model file instead of leaving the draw out");
 SST_CVAR(bool, native_game_thread_priority, true, "Native renderer: raise the game's rendering thread (the one calling Swap) to above-normal priority, so background work (morphs, shader / pipeline compiles) never delays its frame");
 SST_CVAR(bool, native_write_watch, true, "Native renderer: watch the game's writes to vertex buffers that many 3D draws read, so an unchanged buffer's copy is reused without comparing it (false = compare every time)");
 SST_CVAR(bool, native_draw_copies, true, "Native renderer: copy the textures / vertex data of UI draws when the game issues them, for the render thread (false = the render thread reads guest memory as it is when it gets to the draw; for testing)");
@@ -123,6 +126,8 @@ namespace sst::native
       return nullptr;
 #endif
     }
+
+    uint32_t FormatThunk(void *user, uint32_t slot) { return static_cast<Renderer *>(user)->OutputFormat(slot); }
 
     void ReleaseThunk(void *user, uint32_t slot)
     {
@@ -462,7 +467,7 @@ namespace sst::native
       return;
     }
 
-    const sst::gpu::FrameSource source = {&state->renderer, AcquireThunk, ReleaseThunk, DisplayAspectThunk};
+    const sst::gpu::FrameSource source = {&state->renderer, AcquireThunk, ReleaseThunk, DisplayAspectThunk, FormatThunk};
     sst::gpu::SetFrameSource(&source);
     const bool threaded = sst::cvars::native_render_thread.Get();
 
@@ -522,6 +527,27 @@ namespace sst::native
         },
         [&](Capture &cap, Command &c)
         { c.data = cap.Bytes(host, size); }); // the container may be a temporary buffer
+  }
+
+  bool KeepGenericShader(const uint8_t *base, uint32_t container)
+  {
+    if (!Active() || !container || !sst::cvars::native_generic_shaders.Get() || (Be32(base, container) & 0xFFFFFF00u) != 0x102A1100u)
+      return false;
+
+    const uint32_t size = Be32(base, container + 4) + Be32(base, container + 8);
+
+    if (size < 36 || size > (1u << 20) || g_state->shaders.CanDraw(HostPtr(base, container), size))
+      return false;
+
+    if (sst::cvars::native_save_light_shaders.Get())
+      OnCreateShader(base, container, 0); // (saved to cache/containers)
+
+    static std::atomic<uint32_t> s_kept{0};
+
+    if (const uint32_t n = s_kept.fetch_add(1) + 1; n <= 3 || n % 25 == 0)
+      REXLOG_INFO("[sst-native] {} shader(s) the game compiled for its lights are not in the shader pack: it draws those materials with their generic shaders", n);
+
+    return true;
   }
 
   bool OnDrawIndexedHook(const uint8_t *base, const HookArgs &a, const PPCContext &ctx)
@@ -722,7 +748,7 @@ namespace sst::native
         // macOS: the user-interactive QoS class (no privileges needed) keeps the thread on the performance cores
         const bool ok = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
 #elif defined(__ANDROID__)
-        // Android: the big cores and the display threads' priority (apps may raise their own threads)
+        // Android: the display threads' priority (apps may raise their own threads)
         sst::android::BoostCurrentThread("game rendering");
         const bool ok = true;
 #else

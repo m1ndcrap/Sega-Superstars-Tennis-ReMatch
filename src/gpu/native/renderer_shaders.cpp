@@ -1,5 +1,6 @@
 // The bound shaders (objects the hooks missed are rebuilt) and CPU runs of a draw's vertex shader (debug checks, computed fetch indices)
 
+#include "gpu/native/ui_quads.h"
 #include "gpu/native/draw_context.h"
 #include "gpu/native/renderer_debug.h"
 
@@ -22,9 +23,19 @@ namespace sst::native
     // The microcode can change under an unchanged header (variants): when the microcode pointer changes, compare it with the bound entry's (skipping vertex fetches D3D patches at bind)
     const uint32_t ucode_ptr = be32(base, object + (vertex ? 0x20 : 0x18));
 
+    // The same, found in an array first: twice a draw
+    ResolvedSlot &slot = resolved_slots_[(object >> 4) & (resolved_slots_.size() - 1)];
+    const uint32_t binds = shaders_->bind_version();
+
+    if (slot.object == object && slot.frame == submitted_ && slot.ucode == ucode_ptr && slot.binds == binds)
+      return slot.entry;
+
     // Already validated this frame with the same microcode: skip re-hashing (shader objects aren't re-created mid-frame)
     if (auto it = resolved_objects_.find(object); it != resolved_objects_.end() && it->second.frame == submitted_ && it->second.ucode == ucode_ptr && it->second.entry && shaders_->FindObject(object) == it->second.entry)
+    {
+      slot = {submitted_, object, ucode_ptr, binds, it->second.entry};
       return it->second.entry;
+    }
 
     ShaderEntry *resolved = ResolveShaderSlow(base, object, vertex, vcopy, vsize, ucode_ptr);
     resolved_objects_[object] = {submitted_, ucode_ptr, resolved};
@@ -316,6 +327,8 @@ namespace sst::native
     MemexportStats ignored;
     bool any = false, flat = true;
     float x0 = FLT_MAX, x1 = -FLT_MAX, y0 = FLT_MAX, y1 = -FLT_MAX;
+    const bool quads = vertex_count % 4 == 0 && vertex_count <= 4 * ui_quads::kMax;
+    std::array<ui_quads::Box, ui_quads::kMax> boxes;
 
     // Runs the shader for check_indices_ and folds the positions into the extent
     auto run = [&]() -> bool
@@ -340,6 +353,9 @@ namespace sst::native
 
         const float x = p[0] / p[3], y = p[1] / p[3];
         x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+
+        if (quads)
+          boxes[(check_indices_[v] - first_vertex) / 4].Add(x, y);
       }
 
       return true;
@@ -400,7 +416,7 @@ namespace sst::native
     if (!any)
       return e;
 
-    e = {true, flat, x0, x1, y0, y1};
+    e = {true, flat, x0, x1, y0, y1, quads && flat ? ui_quads::Loose(boxes, vertex_count / 4) : 0};
     return e;
   }
 

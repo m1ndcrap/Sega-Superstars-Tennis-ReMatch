@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 
 #include "gpu/xenos/xenos_export.h"
@@ -87,7 +88,13 @@ namespace rex::gpu
 
     void Present();
 
-    void RequestPaint() override {}
+    /**
+     * Allows direct painting on the guest output thread when no overlay is active.
+     * Thread-safe.
+     */
+    static void SetDirectWhenIdle(bool enabled) { direct_when_idle_.store(enabled, std::memory_order_relaxed); }
+
+    void RequestPaint() override { paint_requested_.store(true, std::memory_order_release); }
     void OnPresenterDetached() override {}
     void Draw(OverlayDrawContext &context) override;
 
@@ -100,6 +107,9 @@ namespace rex::gpu
     std::unique_ptr<OverlayDrawer> drawer_;
     std::unique_ptr<ImGuiOverlay> overlay_;
     ImDrawData *draw_data_ = nullptr;
+    bool layer_added_ = false;
+    std::atomic<bool> paint_requested_{false}; // the presenter wants a paint from this thread (new window, stale swapchain)
+    static inline std::atomic<bool> direct_when_idle_{false};
     bool attached_ = false;
   };
 

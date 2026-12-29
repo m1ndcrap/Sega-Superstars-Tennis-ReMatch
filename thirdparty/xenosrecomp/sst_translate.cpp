@@ -6,6 +6,7 @@
 
 #include "shader_common.h"
 #include "shader_recompiler.h"
+#include "sst_shine.h"
 
 #include <exception>
 #include <memory>
@@ -25,6 +26,7 @@ namespace sst::xenos
 
   static_assert(kSpecR11G11B10Normal == SPEC_CONSTANT_R11G11B10_NORMAL);
   static_assert(kSpecAlphaTest == SPEC_CONSTANT_ALPHA_TEST);
+  static_assert(kSpecFlat == SPEC_CONSTANT_FLAT && kSpecSoft == SPEC_CONSTANT_SOFT);
 
   TranslateResult Translate(const uint8_t *container)
   {
@@ -37,6 +39,10 @@ namespace sst::xenos
       result.spec_constants_mask = recompiler->specConstantsMask;
       result.hlsl = std::move(recompiler->out);
       result.ok = !result.hlsl.empty();
+
+      if (shine::Count n; result.ok && result.pixel_shader && shine::Mark(result.hlsl, &n))
+        result.spec_constants_mask |= n.reflections ? kSpecFlat | kSpecSoft : kSpecFlat;
+
       if (!result.ok)
         result.error = "translator produced no output";
     }

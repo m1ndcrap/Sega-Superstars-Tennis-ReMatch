@@ -41,6 +41,9 @@ namespace sst::native::shadow_skip
   // True skips objects outside the view.
   bool OutsideView(PPCContext &ctx, uint8_t *base);
 
+  // Every mesh outside the camera's view (shadow map or scene): the engine's call would draw nothing (object_cull.h)
+  bool WhollyOutside(const PPCContext &ctx, uint8_t *base);
+
   // Return 10-second stats and reset counters
   std::string TakeReport();
 }

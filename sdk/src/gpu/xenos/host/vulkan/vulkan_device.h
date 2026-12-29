@@ -161,6 +161,10 @@ namespace rex
 
           // VK_EXT_robustness2
           bool nullDescriptor = false;
+
+          // VK_EXT_graphics_pipeline_library: shader stages compiled on their own, linked into pipelines later
+          bool graphicsPipelineLibrary = false;
+          bool graphicsPipelineLibraryFastLinking = false;
         };
 
         // Core properties and enabled extensions and features.
@@ -182,6 +186,8 @@ namespace rex
           bool ext_EXT_memory_budget = false;
           bool ext_EXT_custom_border_color = false;
           bool ext_EXT_robustness2 = false;
+          bool ext_KHR_pipeline_library = false;
+          bool ext_EXT_graphics_pipeline_library = false;
           bool ext_1_3_KHR_maintenance4 = false;
           bool ext_1_3_KHR_dynamic_rendering = false;
         };

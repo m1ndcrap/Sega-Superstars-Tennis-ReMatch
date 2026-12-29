@@ -3,6 +3,7 @@
 #if defined(__ANDROID__)
 #include "platform/android_app.h"
 #endif
+#include <algorithm>
 #include <bit>
 #include "menu/graphics_menu.h"
 #include "menu/extras_settings.h"
@@ -102,49 +103,50 @@ namespace sst::menu
     if (g_loaded_from_file)
       return;
 
-    // First boot (no sst_settings.ini): a preset from the GPU's memory
-    const int preset = video_memory_mb < 3000 ? video::kLow : video_memory_mb < 7000 ? video::kMedium
-                                                                                     : video::kHigh;
-
+    // First boot (no sst_settings.ini)
     video::Settings &s = video::Current();
-    video::ApplyPreset(s, preset);
+    bool fast_shaders = false;
 
 #if defined(__ANDROID__)
-    // Android: 1080p at 60 fps on a Snapdragon 845 (Pixel 3) is the floor to hold, so the first boot is 1080p, full scale, no AA, with the cheaper shadows and models (the VIDEO page changes any of it)
-    video::ApplyPreset(s, video::kMedium);
-    s.v[video::kAaType] = video::kAaOff;
-    s.v[video::kShadows] = 2;       // 512
-    s.v[video::kShadowQuality] = 1; // LOW: the players' and COM's
-    s.v[video::kModelDetail] = 1;   // MEDIUM: simpler court models
-    s.v[video::kCourtDetail] = 2;   // MEDIUM: the PS2's courts with the singles court's crowd
-    s.v[video::kPreset] = video::kCustom;
-
-    // For devices with 2 big cores or fewer, the LOW preset at 720p with the LOW courts, which this class of phone holds near 60
+    // By the processor: 2 big cores or fewer (Snapdragon 6-series: Galaxy Tab A9+) get LOW, which that tablet holds 60 fps with
     const int big_cores = std::popcount(sst::android::BigCores());
 
     if (big_cores > 0 && big_cores <= 2)
     {
       video::ApplyPreset(s, video::kLow);
-      s.v[video::kAaType] = video::kAaOff;
+    }
+    else
+    {
+      // More: MEDIUM with the cheaper shadows and no AA (not measured on such a phone yet)
+      video::ApplyPreset(s, video::kMedium);
+      s.v[video::kShadowQuality] = 1; // LOW: the players' and COM's
       s.v[video::kShadows] = 2;       // 512
-      s.v[video::kShadowQuality] = 1; // LOW
-      s.v[video::kBloom] = 0;
-      s.v[video::kModelDetail] = 0; // LOW
-      s.v[video::kCourtDetail] = 1; // LOW
+      s.v[video::kAaType] = video::kAaOff;
+    }
+#else
+    // By the GPU's memory
+    if (video_memory_mb < 3000)
+    {
+      // Integrated GPUs, small video memory: HIGH's courts and models at 720p with 512 shadows and no AA (an UHD 620 runs it near 60 with the FAST shaders)
+      video::ApplyPreset(s, video::kHigh);
+      s.v[video::kResolution] = 1; // 720p
+      s.v[video::kShadows] = 2;    // 512
+      s.v[video::kAaType] = video::kAaOff;
+      fast_shaders = !video::kPhone;
+    }
+    else
+    {
+      video::ApplyPreset(s, video_memory_mb < 7000 ? video::kHigh : video::kUltra);
+      s.v[video::kResolution] = std::min(s.v[video::kResolution], 3);
     }
 #endif
 
-    // LOW (integrated GPUs, small video memory): FAST shaders too, set before the renderer starts so this run uses them
-    s.v[video::kShaderPrecision] = preset == video::kLow && !video::kPhone ? 1 : 0;
+    // Set before the renderer starts, so this run uses them
+    s.v[video::kShaderPrecision] = fast_shaders ? 1 : 0;
     video::Boot().precision = s.v[video::kShaderPrecision];
     video::Apply(s);
     video::Save(s);
     g_loaded_from_file = true;
-#if defined(__ANDROID__)
-    REXLOG_INFO("[sst-menu] first boot: {} with {} MB video memory -> Android's 1080p defaults ({})", name, video_memory_mb, video::Describe(s));
-#else
-    static const char *kNames[] = {"LOW", "MEDIUM", "HIGH"};
-    REXLOG_INFO("[sst-menu] first boot: {} with {} MB video memory -> {} preset ({})", name, video_memory_mb, kNames[preset], video::Describe(s));
-#endif
+    REXLOG_INFO("[sst-menu] first boot: {} with {} MB video memory -> {}", name, video_memory_mb, video::Describe(s));
   }
 }

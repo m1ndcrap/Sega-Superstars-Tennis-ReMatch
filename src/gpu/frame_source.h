@@ -21,6 +21,9 @@ namespace sst::gpu
 
     // Display aspect ratio for the frames (VIDEO > ASPECT RATIO), e.g. 21:9
     void (*display_aspect)(void *user, uint32_t *x, uint32_t *y) = nullptr;
+
+    // The DXGI format of the frame acquired in 'slot'
+    uint32_t (*format)(void *user, uint32_t slot) = nullptr;
   };
 
   // nullptr detaches the source (the driver presents black). The struct is copied; waits for a copy in progress

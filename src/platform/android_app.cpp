@@ -1,6 +1,5 @@
 // Android: the phone, its big CPU cores, thread priorities and the Java activity's services
 
-#include <cstring>
 #include "platform/android_app.h"
 
 #include "platform/cvars.h"
@@ -19,29 +18,29 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <bit>
 #include <atomic>
+#include <bit>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
-#include <mutex>
 #include <format>
+#include <map>
+#include <mutex>
 #include <thread>
-#include <string_view>
-#include <unordered_map>
 #include <vector>
 
-SST_CVAR(int32_t, android_helpers_little, -1, "Android: helper threads (morph / memexport workers, vertex decoding, pipeline and shader workers, the GPU progress thread) stay off the big cores so the game's and the render thread have them; -1 = when the phone has 2 big cores or fewer, 0 = never, 1 = always");
 SST_CVAR(bool, android_perf_hint, true, "Android 13+: tell the system's power manager (ADPF performance hints) how long each game frame's work took against 1/60 s, so it raises the CPU clocks when frames run long");
-SST_CVAR(int32_t, android_own_core, -1, "Android: the render thread and the game's rendering thread each get a big core of their own, so a wake-up of one never lands on the other's core and takes turns with it (run 009: the game thread ran only 57% of its frame); -1 = when the phone has 2 or more big cores, 0 = never (both on all big cores), 1 = always");
-SST_CVAR(bool, android_big_cores, true, "Android: the game's rendering thread and the render thread stay on the phone's big CPU cores (Snapdragon 845: cpu4-7); false leaves them to the scheduler");
+SST_CVAR(bool, android_match_threads, true, "Android, in matches: the game's and the render thread run far ahead of the others in priority, and the others keep off the big cores, except the audio and pacing threads. false = every thread as it set itself up");
 
 namespace sst::android
 {
   namespace
   {
-    void RegisterHotThread();             // (below, with the ADPF session)
-    std::atomic<uint64_t> g_hot_cores{0}; // the cores the hot threads were pinned to
-    std::atomic<int32_t> g_ui_tid{0};     // SDL_main's thread (the UI / event loop)
+    void RegisterHotThread(); // (below, with the ADPF session)
+
+    // The hot threads' priority: always (as Android's display threads), and in matches
+    constexpr int kHotNice = -4, kMatchNice = -10;
 
     // A CPU's top clock in kHz, 0 if unknown
     uint64_t MaxFreq(unsigned cpu)
@@ -140,7 +139,6 @@ namespace sst::android
 
   void LogDevice()
   {
-    g_ui_tid.store(int32_t(gettid()));
     const std::string model = Property("ro.product.model"), maker = Property("ro.product.manufacturer");
     std::string soc = Property("ro.soc.model");
 
@@ -160,40 +158,8 @@ namespace sst::android
 
   void BoostCurrentThread(const char *what)
   {
-    RaiseCurrentThreadPriority(-4, what);
+    RaiseCurrentThreadPriority(kHotNice, what);
     RegisterHotThread();
-    const uint64_t big = BigCores();
-
-    if (!big || !sst::cvars::android_big_cores.Get())
-      return;
-
-    // One big core each: the render thread the highest, the game's rendering thread the next (both wake each other every batch; sharing a core they'd take turns)
-    uint64_t mask = big;
-    const int own = sst::cvars::android_own_core.Get();
-
-    if (own != 0 && std::popcount(big) >= 2)
-    {
-      const unsigned top = 63u - unsigned(std::countl_zero(big));
-      const uint64_t rest = big & ~(1ull << top);
-      const unsigned next = 63u - unsigned(std::countl_zero(rest));
-      mask = std::strcmp(what, "render") == 0 ? (1ull << top) : (1ull << next);
-    }
-
-    cpu_set_t set;
-    CPU_ZERO(&set);
-
-    for (unsigned i = 0; i < 64; ++i)
-    {
-      if (mask & (1ull << i))
-        CPU_SET(i, &set);
-    }
-
-    const bool ok = sched_setaffinity(0, sizeof(set), &set) == 0;
-
-    if (ok)
-      g_hot_cores.fetch_or(mask);
-
-    REXLOG_INFO("[sst-android] {} thread on {} ({}){}", what, mask == big ? "the big cores" : "a big core of its own", CoreList(mask), ok ? "" : ": refused");
   }
 
   namespace
@@ -306,14 +272,153 @@ namespace sst::android
     std::atomic<uint32_t> g_render_frames{0};
   }
 
-  void HelperThread(const char *what)
+  namespace
+  {
+    // Every thread of the process as it set itself up, or (match) the hot ones far ahead in priority and the rest kept off the big cores
+    void SetMatchThreads(bool match)
+    {
+      struct Own
+      {
+        int nice = 0;
+        cpu_set_t cores;
+        bool applied = false;
+      };
+
+      static std::mutex s_mutex;
+      static std::map<int32_t, Own> s_threads;
+      static int s_lines = 0;
+      std::lock_guard lock(s_mutex);
+      std::vector<int32_t> hot;
+      {
+        std::lock_guard hot_lock(g_hot_mutex);
+        hot = g_hot_tids;
+      }
+
+      const uint64_t big = BigCores();
+      const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
+      DIR *dir = opendir("/proc/self/task");
+
+      if (!dir)
+        return;
+
+      int refused = 0;
+      std::map<int32_t, Own> seen;
+
+      while (const dirent *e = readdir(dir))
+      {
+        const int32_t tid = std::atoi(e->d_name);
+
+        if (tid <= 0)
+          continue;
+
+        Own own;
+
+        if (const auto it = s_threads.find(tid); it != s_threads.end())
+          own = it->second;
+        else
+        {
+          errno = 0;
+          own.nice = getpriority(PRIO_PROCESS, id_t(tid));
+
+          if (errno || sched_getaffinity(tid, sizeof(own.cores), &own.cores) != 0)
+            continue; // (gone)
+
+          // Made by a hot thread during a match: its priority inherited
+          if (own.nice == kMatchNice)
+            own.nice = kHotNice;
+        }
+
+        const bool is_hot = std::find(hot.begin(), hot.end(), tid) != hot.end();
+
+        if (match || own.applied)
+        {
+          // kHotNice: only the hot threads set it, the rest have it from the thread that made them. Below that: the vblank, the audio
+          const bool critical = !is_hot && own.nice < kHotNice;
+          int want = own.nice;
+
+          if (match && !critical)
+            want = is_hot ? kMatchNice : own.nice == kHotNice ? 0
+                                                              : own.nice;
+
+          // The pipeline threads change their own as they go
+          if ((is_hot || own.nice == kHotNice) && getpriority(PRIO_PROCESS, id_t(tid)) != want)
+            refused += setpriority(PRIO_PROCESS, id_t(tid), want) != 0;
+
+          cpu_set_t cores = own.cores;
+
+          if (match && !is_hot && !critical && big)
+          {
+            CPU_ZERO(&cores);
+
+            for (unsigned i = 0; i < n; ++i)
+            {
+              if (!(big >> i & 1) && CPU_ISSET(i, &own.cores))
+                CPU_SET(i, &cores);
+            }
+
+            if (!CPU_COUNT(&cores))
+              cores = own.cores;
+          }
+
+          cpu_set_t current;
+
+          if (sched_getaffinity(tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &cores))
+            refused += sched_setaffinity(tid, sizeof(cores), &cores) != 0;
+
+          own.applied = match;
+        }
+
+        seen.emplace(tid, own);
+      }
+
+      closedir(dir);
+      s_threads = std::move(seen);
+
+      if (refused && s_lines++ < 4)
+        REXLOG_INFO("[sst-android] match threads: {} changes refused by the system", refused);
+    }
+  }
+
+  void MatchFrame(uint64_t draws)
+  {
+    constexpr uint64_t kMatchDraws = 200;                              // a frame of a match, not of a menu or a loading screen
+    constexpr unsigned kLeaveFrames = 60, kRepeatFrames = 600;         // (again every 10 s, for threads made since)
+    static unsigned s_since_match = kLeaveFrames, s_since_applied = 0; // (the render thread only)
+    static bool s_match = false;
+
+    s_since_match = draws >= kMatchDraws ? 0 : std::min(s_since_match + 1, kLeaveFrames);
+    const bool match = s_since_match < kLeaveFrames && sst::cvars::android_match_threads.Get();
+
+    if (match == s_match && !(match && ++s_since_applied >= kRepeatFrames))
+      return;
+
+    s_match = match;
+    s_since_applied = 0;
+    std::thread([match]
+                { SetMatchThreads(match); })
+        .detach();
+  }
+
+  void AnyCoreThread()
+  {
+    const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
+    cpu_set_t set;
+    CPU_ZERO(&set);
+
+    for (unsigned i = 0; i < n; ++i)
+      CPU_SET(i, &set);
+
+    sched_setaffinity(0, sizeof(set), &set);
+    setpriority(PRIO_PROCESS, 0, 6);
+  }
+
+  void KeepOffBigCores(const char *what)
   {
     const uint64_t big = BigCores();
-    const int32_t mode = sst::cvars::android_helpers_little.Get();
     const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
     const uint64_t all = n >= 64 ? ~0ull : (1ull << n) - 1;
 
-    if (!big || mode == 0 || (mode < 0 && std::popcount(big) > 2) || !(all & ~big))
+    if (!big || std::popcount(big) > 2 || !(all & ~big))
       return;
 
     cpu_set_t set;
@@ -325,170 +430,162 @@ namespace sst::android
         CPU_SET(i, &set);
     }
 
-    const bool ok = sched_setaffinity(0, sizeof(set), &set) == 0;
-
-    static std::mutex logged_mutex;
-    static std::vector<std::string> logged;
-    std::lock_guard lock(logged_mutex);
-
-    if (std::find(logged.begin(), logged.end(), what) == logged.end())
-    {
-      logged.emplace_back(what);
-      REXLOG_INFO("[sst-android] {} threads off the big cores (on {}){}", what, CoreList(all & ~big), ok ? "" : ": refused");
-    }
+    if (sched_setaffinity(0, sizeof(set), &set) != 0)
+      REXLOG_INFO("[sst-android] {} thread: keeping off the big cores refused", what);
   }
 
   namespace
   {
-    // Every thread of the process: its CPU time since the last census (top ones logged), and threads confined to the hot threads' cores (they inherited the pin from the thread that made them, e.g. the game's own threads made by its rendering thread) moved to the other cores
-    void ThreadCensus(double frames)
+    // The clocks the hot cores and the GPU ran at, sampled about once a second: a warm phone, or one saving power, lowers them long before the thermal state says so
+    struct Clocks
     {
-      std::vector<int32_t> hot;
-
-      {
-        std::lock_guard lock(g_hot_mutex);
-        hot = g_hot_tids;
-      }
-
-      const uint64_t hot_cores = g_hot_cores.load();
-      const long ncpu = std::clamp<long>(sysconf(_SC_NPROCESSORS_CONF), 1, 64);
-      const uint64_t all = ncpu >= 64 ? ~0ull : (1ull << ncpu) - 1;
-      const uint64_t others = all & ~hot_cores;
-      const double tick_ms = 1000.0 / std::max(1L, sysconf(_SC_CLK_TCK));
-      static std::unordered_map<int, uint64_t> prev;
-      std::unordered_map<int, uint64_t> now;
       struct Row
       {
-        double ms;
-        std::string name;
-        int tid, cpu;
-        bool hot;
+        std::string label, now_path, cap_path;
+        double scale = 1, sum = 0;
+        long low = 0, cap_low = 0, top = 0;
+        unsigned count = 0;
       };
+
       std::vector<Row> rows;
-      std::string moved;
-      unsigned moved_count = 0;
+      bool ready = false;
 
-      DIR *dir = opendir("/proc/self/task");
-
-      if (!dir)
-        return;
-
-      while (dirent *e = readdir(dir))
+      static long Read(const std::string &path)
       {
-        const int tid = std::atoi(e->d_name);
+        long v = -1;
 
-        if (tid <= 0)
-          continue;
-
-        std::string stat;
-
-        if (FILE *f = std::fopen(std::format("/proc/self/task/{}/stat", tid).c_str(), "r"))
+        if (FILE *f = path.empty() ? nullptr : std::fopen(path.c_str(), "r"))
         {
-          char buf[1024];
-          const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+          if (std::fscanf(f, "%ld", &v) != 1)
+            v = -1;
+
           std::fclose(f);
-          stat.assign(buf, n);
         }
 
-        const size_t open = stat.find('('), close = stat.rfind(')');
+        return v;
+      }
 
-        if (open == std::string::npos || close == std::string::npos || close < open)
-          continue;
-
-        const std::string name = stat.substr(open + 1, close - open - 1);
-
-        // Fields after the name, from field 3 (state): utime is field 14, stime 15, processor 39
-        std::vector<std::string_view> fields;
-        std::string_view rest(stat.c_str() + close + 2);
-
-        while (!rest.empty())
+      void Init()
+      {
+        ready = true;
+        const uint64_t big = BigCores();
+        const unsigned n = std::min(64u, std::max(1u, std::thread::hardware_concurrency()));
+        auto cpu = [&](unsigned i, const char *what)
         {
-          const size_t sp = rest.find(' ');
-          fields.push_back(rest.substr(0, sp));
-          rest = sp == std::string_view::npos ? std::string_view() : rest.substr(sp + 1);
-        }
+          const std::string dir = std::format("/sys/devices/system/cpu/cpu{}/cpufreq/", i);
+          Row r;
+          r.label = std::format("{} (cpu{})", what, i);
+          r.now_path = dir + "scaling_cur_freq";
+          r.cap_path = dir + "scaling_max_freq";
+          r.scale = 1e-3;
+          r.top = Read(dir + "cpuinfo_max_freq");
 
-        if (fields.size() < 37)
-          continue;
+          if (Read(r.now_path) > 0)
+            rows.push_back(r);
+        };
 
-        const uint64_t ticks = std::strtoull(std::string(fields[11]).c_str(), nullptr, 10) + std::strtoull(std::string(fields[12]).c_str(), nullptr, 10);
-        const int cpu = std::atoi(std::string(fields[36]).c_str());
-        now[tid] = ticks;
-        const auto it = prev.find(tid);
-        const bool is_hot = std::find(hot.begin(), hot.end(), tid) != hot.end();
-        rows.push_back({double(ticks - (it != prev.end() ? it->second : ticks)) * tick_ms / std::max(1.0, frames), name, tid, cpu, is_hot});
+        cpu(big ? unsigned(63 - std::countl_zero(big)) : n - 1, "big cores");
 
-        if (!is_hot && hot_cores && others)
+        if (big && !(big & 1))
+          cpu(0, "small cores");
+
+        for (const char *path : {"/sys/class/kgsl/kgsl-3d0/gpuclk", "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"})
         {
-          cpu_set_t set;
-          CPU_ZERO(&set);
-
-          if (sched_getaffinity(tid, sizeof(set), &set) == 0)
+          if (Read(path) > 0)
           {
-            uint64_t mask = 0;
-
-            for (unsigned i = 0; i < 64; ++i)
-            {
-              if (CPU_ISSET(i, &set))
-                mask |= 1ull << i;
-            }
-
-            // The UI loop's thread too: it pumps SDL's events and can land on a hot core
-            const bool ui = tid == g_ui_tid.load() && (mask & hot_cores) != 0;
-
-            if (mask && ((mask & ~hot_cores) == 0 || ui))
-            {
-              CPU_ZERO(&set);
-
-              for (unsigned i = 0; i < 64; ++i)
-              {
-                if (others & (1ull << i))
-                  CPU_SET(i, &set);
-              }
-
-              if (sched_setaffinity(tid, sizeof(set), &set) == 0)
-              {
-                ++moved_count;
-
-                if (moved.size() < 400)
-                  moved += std::format("{}{}({})", moved.empty() ? "" : ", ", name, tid);
-              }
-            }
+            Row r;
+            r.label = "GPU";
+            r.now_path = path;
+            r.cap_path = "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq";
+            r.scale = 1e-6;
+            r.top = Read("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
+            rows.push_back(r);
+            break;
           }
+        }
+
+        if (rows.empty())
+          REXLOG_INFO("[sst-android] clocks: this device doesn't let apps read them");
+      }
+
+      void Sample()
+      {
+        if (!ready)
+          Init();
+
+        for (Row &r : rows)
+        {
+          const long now = Read(r.now_path), cap = Read(r.cap_path);
+
+          if (now <= 0)
+            continue;
+
+          r.sum += double(now);
+          r.low = r.count ? std::min(r.low, now) : now;
+
+          if (cap > 0)
+            r.cap_low = r.cap_low ? std::min(r.cap_low, cap) : cap;
+
+          ++r.count;
         }
       }
 
-      closedir(dir);
-      prev = std::move(now);
+      void Log()
+      {
+        std::string text;
 
-      if (moved_count)
-        REXLOG_INFO("[sst-android] {} thread(s) were confined to the hot threads' cores ({}), made by them: moved to {}: {}", moved_count, CoreList(hot_cores), CoreList(others), moved);
+        for (Row &r : rows)
+        {
+          if (!r.count)
+            continue;
 
-      std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b)
-                { return a.ms > b.ms; });
-      std::string top;
+          text += std::format("{}{} {:.0f} MHz avg, {:.0f} lowest", text.empty() ? "" : "; ", r.label, r.sum / r.count * r.scale, double(r.low) * r.scale);
 
-      for (size_t i = 0; i < rows.size() && i < 10 && rows[i].ms >= 0.05; ++i)
-        top += std::format("{}{}({}{}) {:.2f} ms on cpu{}", i ? "; " : "", rows[i].name, rows[i].tid, rows[i].hot ? ", hot" : "", rows[i].ms, rows[i].cpu);
+          if (r.top > 0)
+            text += std::format(" of {:.0f}", double(r.top) * r.scale);
 
-      if (!top.empty())
-        REXLOG_INFO("[sst-android] busiest threads (CPU per game frame, the core they last ran on): {}", top);
-    }
+          if (r.cap_low > 0 && r.top > 0 && r.cap_low < r.top)
+            text += std::format(" (the system allowed {:.0f})", double(r.cap_low) * r.scale);
+
+          r.sum = 0;
+          r.count = 0;
+          r.low = r.cap_low = 0;
+        }
+
+        // Thermal headroom (Android 12+): 1.0 is where the system starts to throttle hard
+        using Acquire = void *(*)();
+        using Headroom = float (*)(void *, int);
+        static void *lib = dlopen("libandroid.so", RTLD_NOW);
+        static auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
+        static auto headroom = lib ? reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom")) : nullptr;
+        static void *manager = acquire && headroom ? acquire() : nullptr;
+
+        if (manager)
+        {
+          if (const float h = headroom(manager, 0); h == h && h > 0) // (NaN: not supported)
+            text += std::format("{}heat {:.2f} of 1.00", text.empty() ? "" : "; ", h);
+        }
+
+        if (!text.empty())
+          REXLOG_INFO("[sst-android] clocks: {}", text);
+      }
+    };
+
+    Clocks g_clocks; // The game's rendering thread only
   }
 
   void GameFrameDone()
   {
+    static unsigned clock_frames = 0;
+
+    if (++clock_frames % 60 == 0)
+      g_clocks.Sample();
+
     const int64_t cpu_ns = g_game_clock.Tick();
 
     if (cpu_ns > 0)
       if (void *session = HintSession())
         g_hints.report(session, std::clamp<int64_t>(cpu_ns, 1, 1'000'000'000));
-
-    // (an early census too: threads the game made from its pinned rendering thread are let go 2 s in, not 10)
-    static unsigned early = 0;
-
-    if (early < 120 && ++early == 120)
-      ThreadCensus(120);
 
     if (g_game_clock.frames >= 600)
     {
@@ -496,7 +593,7 @@ namespace sst::android
       const double rc = g_render_cpu_ms.exchange(0) / rf, rw = g_render_wall_ms.exchange(0) / rf;
       REXLOG_INFO("[sst-android] thread load per frame: game thread {:.2f} ms on a CPU of {:.2f} ms ({:.0f}%), render thread {:.2f} ms of {:.2f} ms ({:.0f}%) - the rest waiting, or ready but not running",
                   g_game_clock.cpu_ms / f, g_game_clock.wall_ms / f, 100.0 * g_game_clock.cpu_ms / std::max(1e-6, g_game_clock.wall_ms), rc, rw, 100.0 * rc / std::max(1e-6, rw));
-      ThreadCensus(f);
+      g_clocks.Log();
       g_game_clock.cpu_ms = g_game_clock.wall_ms = 0;
       g_game_clock.frames = 0;
     }
