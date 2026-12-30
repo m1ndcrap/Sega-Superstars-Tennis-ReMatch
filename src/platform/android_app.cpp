@@ -1,6 +1,7 @@
 // Android: the phone, its big CPU cores, thread priorities and the Java activity's services
 
 #include "platform/android_app.h"
+#include "game/frame_rate.h"
 
 #include "platform/cvars.h"
 #include "platform/paths.h"
@@ -585,7 +586,8 @@ namespace sst::android
 
     if (cpu_ns > 0)
       if (void *session = HintSession())
-        g_hints.report(session, std::clamp<int64_t>(cpu_ns, 1, 1'000'000'000));
+        // The session's target is 1/60 s; drawing at 30 the game has two of those per frame
+        g_hints.report(session, std::clamp<int64_t>(cpu_ns / std::max(sst::frame_rate::SwapInterval(), 1), 1, 1'000'000'000));
 
     if (g_game_clock.frames >= 600)
     {

@@ -105,15 +105,11 @@ namespace sst::native::capture
         break;
 
       case Command::kClear:
-        if (!s.renderer.SkippingFrame())
-          s.renderer.Clear(base, c.device, c.flags, c.color, c.z, c.stencil);
-
+        s.renderer.Clear(base, c.device, c.flags, c.color, c.z, c.stencil);
         break;
 
       case Command::kResolve:
-        if (!s.renderer.SkippingFrame())
-          s.renderer.Resolve(base, c.resolve);
-
+        s.renderer.Resolve(base, c.resolve);
         break;
 
       case Command::kEvent:

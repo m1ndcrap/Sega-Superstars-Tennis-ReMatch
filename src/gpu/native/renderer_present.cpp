@@ -1,6 +1,7 @@
 // Native renderer: blits, presentation and FPS counter
 
 #include "gpu/native/renderer_internal.h"
+#include "game/frame_rate.h"
 #include "input/touch_controls.h"
 #include "menu/video_settings.h"
 
@@ -525,8 +526,8 @@ namespace sst::native
     if (latest_ < 0)
       return nullptr;
 
-    // Threaded: present in order, wait briefly for late frames, catch up if >2 queued. FPS LIMIT 30: repeat latest frame twice.
-    const bool queued = threaded_ && sst::cvars::native_present_queue.Get() && !fps30_.load(std::memory_order_relaxed);
+    // Threaded: present in order, wait briefly for late frames, catch up if >2 queued.
+    const bool queued = threaded_ && sst::cvars::native_present_queue.Get();
     uint64_t want = latest_seq_;
 
     if (queued && acquired_seq_)
@@ -535,7 +536,10 @@ namespace sst::native
 
       if (latest_seq_ < want)
       {
-        const int wait_ms = sst::cvars::native_present_wait_ms.Get();
+        // At 30 a repeat holds the picture for 67 ms: wait longer for the late frame (within one 60 Hz refresh)
+        const bool game30 = sst::frame_rate::SwapInterval() >= 2;
+        const int set_ms = sst::cvars::native_present_wait_ms.Get();
+        const int wait_ms = game30 && set_ms > 0 ? std::max(set_ms, 12) : set_ms;
 
         if (wait_ms > 0)
         {

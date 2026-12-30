@@ -123,7 +123,6 @@ SST_CVAR_DECLARE(int32_t, resolution);
 SST_CVAR_DECLARE(int32_t, render_scale);
 SST_CVAR_DECLARE(int32_t, shadow_size);
 SST_CVAR_DECLARE(int32_t, brightness);
-SST_CVAR_DECLARE(int32_t, fps_limit);
 SST_CVAR_DECLARE(int32_t, aa_type);
 SST_CVAR_DECLARE(int32_t, aa_level);
 SST_CVAR_DECLARE(bool, bloom);

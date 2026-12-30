@@ -850,8 +850,7 @@ namespace sst::native
     bool ShimmerSurface(const HostRT &rt, uint32_t surface) const; // (After Burner's heat shimmer layer, 320x240)
     int frame16_supported_ = -1;
     bool Frame16Supported();
-    float gamma_ = 1;                // present: output = colour ^ gamma_ (sst_brightness)
-    std::atomic<bool> fps30_{false}; // read by Acquire (driver thread)
+    float gamma_ = 1; // present: output = colour ^ gamma_ (sst_brightness)
     std::unordered_set<uint32_t> scene_surfaces_, shadow_surfaces_;
 
     // VIDEO > ASPECT RATIO: the camera uses the chosen aspect and the presenter stretches the 16:9 frame to it; the UI is squeezed by ui_fit_ to keep its proportions; full-screen composites stay stretched
@@ -945,15 +944,7 @@ namespace sst::native
     uint32_t traced_draws_ = 0;
     std::array<Scale2, kOutputs> output_scale_{};
     Scale2 depth_scale_;
-    // FPS LIMIT 30: this frame is left undrawn (decided at the last frame's EndFrame); the last swap's time; frames left so far
-    bool skip_frame_ = false;
-    std::chrono::steady_clock::time_point fps30_swap_{};
-    uint64_t frames_fps30_skipped_ = 0;
 
-  public:
-    bool SkippingFrame() const { return skip_frame_; }
-
-  private:
     bool ApplyScale(); // (re)creates the current output / depth at scale_
     Scale2 SurfaceScale(const uint8_t *base, uint32_t dev, uint32_t color, uint32_t depth);
     int DisplayAspect() const;    // VIDEO > ASPECT RATIO in effect (0-4)

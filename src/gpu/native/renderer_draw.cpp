@@ -50,10 +50,6 @@ namespace sst::native
     if (RunMemexportDraw(d))
       return; // Morph pass: no rendering
 
-    // FPS LIMIT 30: skip rendering, but keep memexport output
-    if (skip_frame_)
-      return;
-
     if (!SelectRenderTarget(d) || !ChooseTopology(d) || !ResolvePixelShader(d) || !DebugFilterDraw(d))
       return;
 

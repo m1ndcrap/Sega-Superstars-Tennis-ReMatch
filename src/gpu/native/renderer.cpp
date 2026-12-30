@@ -613,7 +613,6 @@ namespace sst::native
       // Brightness 0-100 (50 = as rendered): the game's curve x^(1 / (0.9 + 0.006 b)) relative to its default b = 50 (its gamma ramp isn't emulated)
       const int b = std::clamp(sst::cvars::brightness.Get(), 0, 100);
       gamma_ = (0.9f + 0.006f * 50) / (0.9f + 0.006f * float(b));
-      fps30_ = sst::cvars::fps_limit.Get() <= 30 || sst::perf::thermal::Thirty(); // (THERMAL MODE 30 FPS while hot)
       CheckReflections();
       const int aa_type = sst::cvars::aa_type.Get();
       const uint32_t msaa = aa_type == 2 ? uint32_t(std::clamp(sst::cvars::aa_level.Get(), 2, 8)) : 1;
@@ -1014,22 +1013,6 @@ namespace sst::native
     // Loading hold: the court's arrival (the first frame with many pipelines after a loading screen) opens kArrivalFrames; there a frame missing compiling pipelines isn't shown and the game waits in HoldForPipelines
     bool publish = true;
 
-    // VIDEO > FPS LIMIT 30: a frame whose draws were left out (render_thread.cpp) isn't shown. Only while the game swaps at ~60 (under 25 ms apart); at its own 30 every frame is drawn
-    const bool skipped = skip_frame_;
-    {
-      const auto now = std::chrono::steady_clock::now();
-      const bool fast = fps30_swap_.time_since_epoch().count() != 0 && now - fps30_swap_ < std::chrono::milliseconds(25);
-      fps30_swap_ = now;
-      skip_frame_ = fps30_.load(std::memory_order_relaxed) && !skipped && fast;
-
-      if (skipped)
-      {
-        publish = false;
-        ++frames_fps30_skipped_;
-      }
-    }
-
-    if (!skipped)
     {
       constexpr uint32_t kLoadingSet = 24, kLoadingFrames = 30;
       constexpr uint64_t kArrivalFrames = 900; // (15 s: the court intro and the first serve)
@@ -1164,9 +1147,9 @@ namespace sst::native
 
     if (pipeline_workers_)
     {
-      REXLOG_INFO("[sst-native]   pipelines: {} ready ({} from the pipeline cache), {} compiling, {:.1f} ms of background work this period, draws skipped while compiling {}, UI-like pipelines built at once {} ({:.1f} ms), cache file {} KB; loading holds so far {} ({} frames not shown; {} mid-match frames with a draw missing kept off screen; FPS LIMIT 30: {} frames left undrawn); freed earlier and asked for again {} ({} ready within the wait){}",
+      REXLOG_INFO("[sst-native]   pipelines: {} ready ({} from the pipeline cache), {} compiling, {:.1f} ms of background work this period, draws skipped while compiling {}, UI-like pipelines built at once {} ({:.1f} ms), cache file {} KB; loading holds so far {} ({} frames not shown; {} mid-match frames with a draw missing kept off screen); freed earlier and asked for again {} ({} ready within the wait){}",
                   s.pipelines_created, s.pipelines_from_cache, pending_pipelines_.size(), s.pipeline_ms, s.skip_pipeline_pending, s.pipelines_urgent, s.pipeline_urgent_ms, pipeline_workers_->saved_bytes >> 10,
-                  holds_, frames_held_, frames_skip_hidden_, frames_fps30_skipped_, s.pipelines_remade, s.pipelines_remade_in_time, hold_loading_ ? " - on a loading screen" : submitted_ < hold_arrival_until_ ? " - a court just came on"
+                  holds_, frames_held_, frames_skip_hidden_, s.pipelines_remade, s.pipelines_remade_in_time, hold_loading_ ? " - on a loading screen" : submitted_ < hold_arrival_until_ ? " - a court just came on"
                                                                                                                                                                                                                 : "");
 
       pipeline_workers_->SaveInBackground();

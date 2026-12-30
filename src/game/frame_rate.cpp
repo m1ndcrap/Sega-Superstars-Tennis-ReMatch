@@ -4,13 +4,12 @@
 // - Logic runs at 60.001 Hz with 1-4 ticks per frame (sub_822C8ED8).
 // - Each tick updates logic, UI, scripts, and input (sub_8213C118).
 // - Rendering and swapping occur once per frame, normally every vblank or every two during intros/loading.
-// - Frame-based updates include the frame counter, AI predictions, lighting transitions, and ambient sound.
+// - Frame-based updates include the frame counter, AI predictions, lighting transitions, camera cross-fades, and ambient sound.
 // - At native 30 FPS, these updates run at half speed while logic remains at 60 Hz.
 //
 // FPS limit behavior:
 // - 60 FPS: force single-vblank swaps, including intros/loading with sst_intro_60.
-// - 30 FPS (sst_fps30_true): render every two vblanks and synchronize frame-based updates with ticks.
-// - Otherwise, run at 60 FPS and display every other frame.
+// - 30 FPS: render every two vblanks and synchronize frame-based updates with ticks.
 // - Log frame pacing statistics every 10 seconds.
 
 #include "perf/thermal.h"
@@ -31,8 +30,6 @@
 
 SST_CVAR_DECLARE(int32_t, fps_limit);
 SST_CVAR(bool, intro_60, true, "FPS LIMIT 60: what the game draws at 30 by its own choice (intros, loading) drawn at 60 too");
-SST_CVAR(bool, fps30_true, false, "FPS LIMIT 30: the game draws 30 frames a second (its swaps every 2 vblanks; its logic still ticks at 60, the steps it counts in drawn frames follow the ticks). Off: the game runs as at 60 and every other frame is drawn and shown");
-SST_CVAR(bool, fps30_tick_steps, true, "FPS LIMIT 30 (true 30): the game's steps that count drawn frames (frame counter, fog / glare transitions, match sound) follow its ticks");
 
 extern "C" void __imp__sub_8230E470(PPCContext &__restrict, uint8_t *);
 extern "C" void __imp__sub_8213C118(PPCContext &__restrict, uint8_t *);
@@ -49,14 +46,22 @@ namespace sst::frame_rate
     constexpr uint32_t kFrameCounter = 0x82645E9C;     // Drawn frame counter
     constexpr uint32_t kTransitionFrames = 0x82DB7F50; // Remaining lighting transition frames
 
+    // Camera cross-fades during match transitions, advanced once per drawn frame.
+    constexpr uint32_t kFadeCamera = 0x82DB8030; // Target camera (0: no fade)
+    constexpr uint32_t kFadeLength = 0x82DB8034;
+    constexpr uint32_t kFadeStep = 0x82DB8038; // 0: capture the old frame on the next draw
+    constexpr uint32_t kFadeHold = 0x82DB803D; // Hold old frame
+
     thread_local int t_tick = 0;        // Active game tick
     thread_local int t_frame_ticks = 0; // Current frame's tick count
     std::atomic<uint32_t> g_used{1}, g_asked{1};
-    std::atomic<int> g_last_ticks{1}; // Last tick loop count
+    std::atomic<bool> g_limit30{false}; // FPS Limit 30 or Thermal Mode set to FPS
+    std::atomic<int> g_last_ticks{1};   // Last tick loop count
     std::atomic<uint64_t> g_frames{0}, g_ticks{0}, g_natives{0};
     std::atomic<uint64_t> g_spread[4]{};                                // Tick distribution per frame
     std::atomic<uint64_t> g_counter_extra{0};                           // Extra frame counter steps
     std::atomic<uint64_t> g_transition_steps{0}, g_transition_extra{0}; // Lighting transition steps
+    std::atomic<uint64_t> g_fade_extra{0};                              // Extra camera cross-fade steps
     std::atomic<uint64_t> g_sound_extra{0};                             // Extra sound updates
     std::atomic<uint64_t> g_predictions{0};                             // AI ball path predictions
 
@@ -68,13 +73,36 @@ namespace sst::frame_rate
     // Synchronize frame-based updates with ticks at forced 30 FPS
     bool TickSteps()
     {
-      return sst::cvars::fps30_tick_steps.Get() && g_used.load(std::memory_order_relaxed) > g_asked.load(std::memory_order_relaxed);
+      return g_used.load(std::memory_order_relaxed) > g_asked.load(std::memory_order_relaxed);
     }
 
     // Number of update steps for the current frame
     int StepsThisFrame()
     {
       return TickSteps() ? std::clamp(g_last_ticks.load(std::memory_order_relaxed), 1, 4) : 1;
+    }
+
+    // Keep cross-fade duration consistent between 30 and 60 FPS
+    bool FadeTickSteps()
+    {
+      return g_limit30.load(std::memory_order_relaxed) && g_used.load(std::memory_order_relaxed) >= 2;
+    }
+
+    // Advance the cross-fade between ticks; the main loop handles the first step
+    void StepCrossFade(uint8_t *base)
+    {
+      const uint32_t step = sst::menu::Load32(base, kFadeStep);
+
+      if (!sst::menu::Load32(base, kFadeCamera) || !step || *sst::menu::GuestPtr(base, kFadeHold))
+        return;
+
+      const bool done = step + 1 >= sst::menu::Load32(base, kFadeLength);
+
+      if (done)
+        sst::menu::Store32(base, kFadeCamera, 0);
+
+      sst::menu::Store32(base, kFadeStep, done ? 0 : step + 1);
+      g_fade_extra.fetch_add(1, std::memory_order_relaxed);
     }
 
     void Report()
@@ -97,8 +125,8 @@ namespace sst::frame_rate
 
       REXLOG_INFO("[sst-gpu] frame pacing: the game drew {} frames, {} ticks ({:.2f} a frame; frames of 1/2/3/4 ticks: {}/{}/{}/{}), swaps every {} vblank(s) (it asked for {}), {} script natives", frames, ticks, frames ? double(ticks) / double(frames) : 0.0, spread[0], spread[1], spread[2],
                   spread[3], g_used.load(), g_asked.load(), natives);
-      REXLOG_INFO("[sst-gpu] frame pacing: drawn-frame steps {} - frame counter +{} for ticks, fog/glare transition steps {} (+{}), match sound steps +{}, ball path predictions {}", TickSteps() ? "follow the ticks" : "once a drawn frame", g_counter_extra.exchange(0),
-                  g_transition_steps.exchange(0), g_transition_extra.exchange(0), g_sound_extra.exchange(0), g_predictions.exchange(0));
+      REXLOG_INFO("[sst-gpu] frame pacing: drawn-frame steps {} - frame counter +{} for ticks, fog/glare transition steps {} (+{}), camera cross-fade steps +{}, match sound steps +{}, ball path predictions {}", TickSteps() ? "follow the ticks" : "once a drawn frame", g_counter_extra.exchange(0),
+                  g_transition_steps.exchange(0), g_transition_extra.exchange(0), g_fade_extra.exchange(0), g_sound_extra.exchange(0), g_predictions.exchange(0));
     }
   }
 
@@ -110,6 +138,11 @@ namespace sst::frame_rate
   void NoteScriptNative()
   {
     g_natives.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  int SwapInterval()
+  {
+    return int(g_used.load(std::memory_order_relaxed));
   }
 }
 
@@ -128,11 +161,16 @@ extern "C" REX_FUNC(sub_822C8ED8)
 // Advance the frame counter for extra ticks at forced 30 FPS
 extern "C" REX_FUNC(sub_8213C118)
 {
-  if (t_frame_ticks++ > 0 && TickSteps())
+  const bool extra_tick = t_frame_ticks++ > 0;
+
+  if (extra_tick && TickSteps())
   {
     sst::menu::Store32(base, kFrameCounter, sst::menu::Load32(base, kFrameCounter) + 1);
     g_counter_extra.fetch_add(1, std::memory_order_relaxed);
   }
+
+  if (extra_tick && FadeTickSteps())
+    StepCrossFade(base);
 
   ++t_tick;
   g_ticks.fetch_add(1, std::memory_order_relaxed);
@@ -201,16 +239,12 @@ extern "C" REX_FUNC(sub_8230E470)
   const uint32_t arg = ctx.r3.u32, asked_raw = (arg >> 8) & 0xF, asked = asked_raw ? asked_raw : 1;
   const bool limit30 = sst::cvars::fps_limit.Get() <= 30 || sst::perf::thermal::Thirty(); // Limit FPS when hot
   uint32_t used = asked;
+  g_limit30.store(limit30, std::memory_order_relaxed);
 
   if (limit30)
-  {
-    if (sst::cvars::fps30_true.Get() && used < 2)
-      used = 2;
-  }
-  else if (sst::cvars::intro_60.Get() && used > 1)
-  {
+    used = std::max(used, 2u);
+  else if (sst::cvars::intro_60.Get())
     used = 1;
-  }
 
   if (used != asked)
     ctx.r3.u64 = (arg & ~0xF00u) | (used << 8);
@@ -220,7 +254,7 @@ extern "C" REX_FUNC(sub_8230E470)
 
   if ((prev_used != used || prev_asked != asked) && s_logged.fetch_add(1, std::memory_order_relaxed) < 60)
     REXLOG_INFO("[sst-gpu] the game's swaps: every {} vblank(s) (FPS LIMIT {}; the game asked for {}){}{}", used, limit30 ? 30 : 60, asked, sst::input::InMatch() ? ", in a match" : "",
-                limit30 && used == 1 ? " - every other frame drawn and shown" : (used > asked ? " - its drawn-frame steps follow the ticks" : ""));
+                used > asked ? " - its drawn-frame steps follow the ticks" : "");
 
   __imp__sub_8230E470(ctx, base);
 }
