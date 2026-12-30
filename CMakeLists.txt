@@ -152,6 +152,7 @@ set(SSTREMATCH_SOURCES
   src/game/court_detail.cpp
   src/game/heap_guard.cpp
   src/game/hit_history_guard.cpp
+  src/game/ball_trail.cpp
   src/debug/crash_log.cpp
   src/debug/thread_dump.cpp
   src/debug/guest_heaps.cpp
