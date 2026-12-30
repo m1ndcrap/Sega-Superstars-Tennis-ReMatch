@@ -33,7 +33,7 @@ SST_CVAR(bool, bloom, true, "Bloom / glow (VIDEO page)");
 SST_CVAR(bool, court_shadows, true, "(old: SHADOWS - sst_shadow_quality - replaced it) court shadows");
 SST_CVAR(bool, fps_counter, false, "FPS counter in the top-left corner (VIDEO page)");
 SST_CVAR_DECLARE(bool, fast_shaders);
-SST_CVAR(int32_t, reflections, 1, "REFLECTIONS (VIDEO page): 1 ON, 0 OFF - materials without their highlights and reflections, courts and characters (flat, as in the PS2 / Wii versions; Eggman's glasses keep theirs)");
+SST_CVAR(int32_t, reflections, 1, "SURFACE SHINE (VIDEO page): 1 ON, 0 OFF - materials without their highlights and reflections, courts and characters (flat, as in the PS2 / Wii versions; Eggman's glasses keep theirs)");
 SST_CVAR(int32_t, model_detail, 2, "MODEL DETAIL (VIDEO page): 0 LOW - simpler court and character models, 1 MEDIUM - simpler court models, 2 HIGH - the Xbox 360's models (gpu/native/model_lod.h)");
 SST_CVAR_DECLARE(int32_t, court_detail); // (game/court_detail.cpp) // SHADER PRECISION (gpu/native/shader_cache.cpp)
 
@@ -57,7 +57,7 @@ namespace sst::menu::video
     };
 
     constexpr PresetRows kPresets[kCustom] = {
-        // SHADOWS, SHADOW RES, BLOOM, COURT DETAIL (3 VERY LOW, 1 LOW, 2 MEDIUM, 0 HIGH), MODEL DETAIL, REFLECTIONS, RESOLUTION, RENDER SCALE, ANTI-ALIASING
+        // SHADOWS, SHADOW RES, BLOOM, COURT DETAIL (3 VERY LOW, 1 LOW, 2 MEDIUM, 0 HIGH), MODEL DETAIL, SURFACE SHINE, RESOLUTION, RENDER SCALE, ANTI-ALIASING
         {"VERY LOW", 0, 1, 0, 3, 0, 0, 1, 5, kAaOff, 1}, // no shadows, no crowd, 720p with the 3D at 75%
         {"LOW", 1, 2, 0, 1, 0, 0, 1, 10, kAaOff, 1},     // 720p; what a Galaxy Tab A9+ (Snapdragon 695) holds 60 fps with
         {"MEDIUM", 2, 3, 1, 2, 1, 1, 2, 10, kFxaa, 1},   // 1080p, FXAA, simpler courts and scenery

@@ -30,7 +30,7 @@ namespace sst::menu::video
     kBloom,
     kCourtDetail,
     kModelDetail, // MODEL DETAIL: LOW simpler court and character models, MEDIUM simpler court models, HIGH the 360's (gpu/native/model_lod.h)
-    kReflections, // REFLECTIONS: the materials' highlights and reflections, on courts and characters (thirdparty/xenosrecomp/sst_shine.h)
+    kReflections, // SURFACE SHINE: the materials' highlights and reflections, on courts and characters (thirdparty/xenosrecomp/sst_shine.h)
     kShaderPrecision,
     kResolution,
     kAspect,
@@ -61,7 +61,7 @@ namespace sst::menu::video
       {"bloom", "BLOOM", 2, false},
       {"court_detail", "COURT DETAIL", 4, false}, // (0 HIGH, 1 LOW, 2 MEDIUM, 3 VERY LOW - shown VERY LOW, LOW, MEDIUM, HIGH: Change)
       {"model_detail", "MODEL DETAIL", 3, false},
-      {"reflections", "REFLECTIONS", 2, false},
+      {"reflections", "SURFACE SHINE", 2, false},
       {"shader_precision", "SHADER QUALITY", 2, false}, // "SHADER PRECISION" is wider than the label column was made for
       {"resolution", "RESOLUTION", 5, false},
       {"aspect_ratio", "ASPECT RATIO", 5, false},
